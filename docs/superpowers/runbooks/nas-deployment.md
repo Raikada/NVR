@@ -154,10 +154,13 @@ source after the first migration to the pull-based compose:
 
 ```bash
 # The script cd's to its own directory, so the full path alone works.
-# On the Flower_Cloud NAS the repo tarball lives under
-# ~/raikada/NVR-consumer-foundation:
-~/raikada/NVR-consumer-foundation/docker/update.sh   # pull → restart → prune → prints running version
+# On the Flower_Cloud NAS it lives next to its compose file in ~/raikada:
+~/raikada/update.sh   # pull → restart → prune → prints running version
 ```
+
+From a workstation, `scripts/deploy-nas.sh vX.Y.Z` does the same over
+ssh without a password prompt, once `docker/install-nas-sudo-update.sh`
+has been run on the NAS (see `CLAUDE.md`).
 
 (update.sh wraps `docker compose -f docker-compose.nas.yml pull && up -d`.)
 To release: `git tag v1.4.0 && git push origin v1.4.0` — CI builds and
