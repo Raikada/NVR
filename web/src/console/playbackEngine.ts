@@ -39,12 +39,32 @@ export interface EngineCallbacks {
   // MSE unusable for this stream (codec unsupported, fatal error) —
   // caller should fall back to the progressive <video src> path.
   onFatal: (reason: string) => void;
+  // The engine moved the playhead forward on its own to the next
+  // footage that actually exists (a hole in the recording, or a seek
+  // that landed just before the first available frame). The caller
+  // should move its clock to `toMs` without re-seeking the engine.
+  onSkip?: (toMs: number) => void;
 }
 
 const WINDOW_SECS = 15; // per-fetch media window
 const PREFETCH_AHEAD_SECS = 25; // keep at least this much buffered ahead
 const EVICT_BEHIND_SECS = 45; // drop footage further behind than this
 const MAX_FORWARD_GAP = 0.75; // buffered-range stitch tolerance (parts are ~1s)
+// Each sequential window re-requests the last second of the previous
+// one. Recordings carry a presentation offset (PTS runs up to ~0.3s
+// after DTS on some cameras) while the server addresses windows by
+// DTS, so back-to-back windows would otherwise leave a small hole at
+// every boundary — and a <video> does not play across holes.
+const WINDOW_OVERLAP_MS = 1000;
+// A window that covers less than this much short of what was asked
+// means the footage (or this run of joinable segments) ended there.
+const SHORT_WINDOW_SLACK_MS = 1500;
+// A jump this small is not worth telling the caller about.
+const SILENT_SKIP_SECS = 1.5;
+// Holes are only jumped when the far side is already buffered, which
+// bounds them by the window length; this is a sanity cap.
+const MAX_HOLE_SECS = 30;
+const TICK_MS = 250;
 
 function playbackWindowURL(path: string, startMs: number, durationSecs: number): string {
   const qs = new URLSearchParams({
@@ -57,6 +77,8 @@ function playbackWindowURL(path: string, startMs: number, durationSecs: number):
   if (t) qs.set('access_token', t);
   return `/playback/get?${qs}`;
 }
+
+interface Range { start: number; end: number }
 
 /* ---------- init-segment codec sniffing ---------- */
 
@@ -92,8 +114,9 @@ function parseCodecs(buf: Uint8Array): string[] {
 
   const sampleEntry = (type: string, body: number, bodyEnd: number) => {
     if (type === 'avc1' || type === 'avc3') {
-      // sample entry header: 78 bytes before child boxes
-      walk(body + 70, bodyEnd, (t, b) => {
+      // VisualSampleEntry: 78 bytes of fixed fields after the 8-byte
+      // box header (which `body` already skips) before child boxes.
+      walk(body + 78, bodyEnd, (t, b) => {
         if (t === 'avcC' && b + 4 <= bodyEnd) {
           codecs.push(`avc1.${hexByte(buf[b + 1])}${hexByte(buf[b + 2])}${hexByte(buf[b + 3])}`);
         }
@@ -174,9 +197,16 @@ export class PlaybackEngine {
   // short; Infinity while footage keeps flowing.
   private footageEndT = Infinity;
   private endReported = false;
-  // Highest wall-ms a window fetch has covered (next sequential fetch
-  // starts here).
-  private fetchedToMs = 0;
+  // Wall-ms start of the most recent window fetch, and whether its
+  // bytes have been appended yet — together they tell whether a window
+  // came back short of what was asked.
+  private lastWindowStartMs: number | null = null;
+  // Buffered end (media seconds) past which a follow-up fetch has
+  // already been tried after a short window.
+  private probedPastT: number | null = null;
+  private tickHandle = 0;
+  // A failed fetch is waiting out its retry delay.
+  private retrying = false;
 
   constructor(video: HTMLVideoElement, path: string, startMs: number, cb: EngineCallbacks) {
     this.video = video;
@@ -197,6 +227,9 @@ export class PlaybackEngine {
     video.addEventListener('timeupdate', this.onTimeUpdate);
     video.addEventListener('loadedmetadata', this.onLoadedMetadata);
     this.armFrameCallback();
+    // Events alone are not enough: a playhead parked in a hole fires
+    // `waiting` once and then nothing.
+    this.tickHandle = window.setInterval(this.onTick, TICK_MS);
 
     this.cb.onState('loading');
     this.seek(startMs);
@@ -206,11 +239,15 @@ export class PlaybackEngine {
 
   seek(ms: number): void {
     if (this.destroyed) return;
+    // Whole milliseconds: the request URL carries ms precision, and
+    // the append offset must match the requested start exactly.
+    ms = Math.round(ms);
     const t = Math.max(0, this.toT(ms));
     this.endReported = false;
-    if (this.isBuffered(t)) {
+    const r = this.rangeAt(t);
+    if (r && r.end - t > 0.05) {
       this.pendingSeekT = null;
-      this.video.currentTime = t;
+      this.video.currentTime = Math.max(t, r.start);
       return;
     }
     // Outside the buffer: drop all in-flight work and start fresh at
@@ -218,7 +255,7 @@ export class PlaybackEngine {
     this.abortFetch();
     this.appendQueue = [];
     this.footageEndT = Infinity;
-    this.fetchedToMs = ms + WINDOW_SECS * 1000;
+    this.probedPastT = null;
     this.pendingSeekT = t;
     try { this.video.currentTime = t; } catch { /* applied after metadata */ }
     this.cb.onState('loading');
@@ -240,6 +277,7 @@ export class PlaybackEngine {
 
   destroy(): void {
     this.destroyed = true;
+    window.clearInterval(this.tickHandle);
     this.abortFetch();
     this.appendQueue = [];
     this.video.removeEventListener('waiting', this.onWaiting);
@@ -322,6 +360,7 @@ export class PlaybackEngine {
   private async fetchWindow(startMs: number, durationSecs: number): Promise<void> {
     if (this.destroyed || this.fetching) return;
     this.fetching = true;
+    this.lastWindowStartMs = startMs;
     const ctl = new AbortController();
     this.fetchCtl = ctl;
     try {
@@ -352,10 +391,13 @@ export class PlaybackEngine {
       this.fetching = false;
       this.fetchCtl = null;
       this.cb.onState('failed');
-      // Transient server/mux failure: retry from the playhead after a
-      // beat rather than wedging.
+      // Transient server/mux failure: retry after a beat rather than
+      // wedging — from the seek target if one was still pending.
+      const backT = this.pendingSeekT ?? this.video.currentTime;
+      this.retrying = true;
       window.setTimeout(() => {
-        if (!this.destroyed) this.seek(this.fromT(this.video.currentTime));
+        this.retrying = false;
+        if (!this.destroyed) this.seek(this.fromT(backT));
       }, 3000);
       void e;
     }
@@ -401,37 +443,108 @@ export class PlaybackEngine {
 
   /* ----- steady-state prefetch ---- */
 
-  private bufferedEndAt(t: number): number | null {
+  private ranges(): Range[] {
     const sb = this.sb;
-    if (!sb) return null;
+    const out: Range[] = [];
+    if (!sb) return out;
     try {
       const b = sb.buffered;
-      for (let i = 0; i < b.length; i++) {
-        if (t >= b.start(i) - MAX_FORWARD_GAP && t <= b.end(i) + MAX_FORWARD_GAP) return b.end(i);
-      }
+      for (let i = 0; i < b.length; i++) out.push({ start: b.start(i), end: b.end(i) });
     } catch { /* detached */ }
+    return out;
+  }
+
+  // The buffered range the element can actually play `t` from. Only a
+  // frame's worth of slack: the element itself will not start playing
+  // from a position that is merely near a range.
+  private rangeAt(t: number): Range | null {
+    for (const r of this.ranges()) {
+      if (t >= r.start - 0.05 && t < r.end) return r;
+    }
     return null;
   }
 
-  private isBuffered(t: number): boolean {
-    const end = this.bufferedEndAt(t);
-    return end != null && end - t > 0.05;
+  // First buffered range that begins after `t`.
+  private rangeAfter(t: number): Range | null {
+    for (const r of this.ranges()) {
+      if (r.start > t) return r;
+    }
+    return null;
+  }
+
+  private bufferedEndAt(t: number): number | null {
+    for (const r of this.ranges()) {
+      if (t >= r.start - MAX_FORWARD_GAP && t <= r.end + MAX_FORWARD_GAP) return r.end;
+    }
+    return null;
+  }
+
+  private busy(): boolean {
+    return this.fetching || this.retrying || this.appendQueue.length > 0 || (this.sb?.updating ?? false);
   }
 
   private ensureAhead(): void {
-    if (this.destroyed || this.fetching || this.appendQueue.length > 0) return;
+    if (this.destroyed || this.busy()) return;
     const t = this.video.currentTime;
     const end = this.bufferedEndAt(t);
     if (end == null) return;
     if (end >= this.footageEndT - 0.5) return; // nothing more to fetch
     const aheadWanted = PREFETCH_AHEAD_SECS * Math.max(1, this.video.playbackRate);
     if (end - t >= aheadWanted) return;
-    // Continue from wherever coverage actually reaches (the server may
-    // have returned less than requested).
-    const nextMs = Math.max(this.fromT(end), this.fetchedToMs - 2000);
-    this.fetchedToMs = nextMs + WINDOW_SECS * 1000;
+
+    const endMs = this.fromT(end);
+    const last = this.lastWindowStartMs;
+    const cameBackShort =
+      last != null &&
+      endMs >= last - 1000 &&
+      endMs < last + WINDOW_SECS * 1000 - SHORT_WINDOW_SLACK_MS;
+    let nextMs: number;
+    if (cameBackShort) {
+      // The server stopped early: the recording has a hole here, or
+      // the next segment can't be joined onto this one. Ask once for
+      // what lies just past the end. A joinable neighbour extends this
+      // range and playback carries on; if the range hasn't grown the
+      // footage really does stop here (the server answers 404, or a
+      // sliver of trailing audio, for a start inside a hole) and the
+      // caller decides where to go next.
+      if (this.probedPastT != null && end - this.probedPastT < 0.5) {
+        this.footageEndT = Math.min(this.footageEndT, end);
+        this.maybeEndOfFootage();
+        return;
+      }
+      this.probedPastT = end;
+      nextMs = Math.round(endMs) + 100;
+    } else {
+      nextMs = Math.round(endMs) - WINDOW_OVERLAP_MS;
+    }
     void this.fetchWindow(nextMs, WINDOW_SECS);
   }
+
+  // Playhead parked where nothing is buffered while footage exists
+  // further on: move to it. Covers a seek that landed just before the
+  // first frame the server had, and real holes in the recording.
+  private jumpHole(): void {
+    if (this.destroyed || this.busy() || this.pendingSeekT != null) return;
+    const t = this.video.currentTime;
+    const here = this.rangeAt(t);
+    if (here && here.end - t > 0.1) return; // playable where we are
+    const next = this.rangeAfter(here ? here.end - 0.05 : t);
+    if (!next || next.start - t > MAX_HOLE_SECS) return;
+    this.moveTo(next.start, t);
+  }
+
+  private moveTo(target: number, from: number): void {
+    try { this.video.currentTime = target + 0.001; } catch { return; }
+    if (target - from > SILENT_SKIP_SECS) this.cb.onSkip?.(this.fromT(target));
+  }
+
+  private onTick = () => {
+    if (this.destroyed) return;
+    this.applyPendingSeek();
+    this.ensureAhead();
+    this.jumpHole();
+    this.maybeEndOfFootage();
+  };
 
   // A window resolved to less media than requested → footage ends
   // where the buffer does (near the live edge this is the normal
@@ -452,9 +565,20 @@ export class PlaybackEngine {
   private applyPendingSeek(): void {
     if (this.pendingSeekT == null) return;
     const t = this.pendingSeekT;
-    if (this.isBuffered(t)) {
+    const r = this.rangeAt(t);
+    if (r && r.end - t > 0.05) {
       this.pendingSeekT = null;
-      try { this.video.currentTime = t; } catch { /* retried on next updateend */ }
+      try { this.video.currentTime = Math.max(t, r.start); } catch { this.pendingSeekT = t; }
+      return;
+    }
+    // The window for this seek is fully appended and still nothing
+    // covers the target: the footage the server had starts later
+    // (presentation offset, or the seek landed in a hole). Start there.
+    if (this.busy()) return;
+    const next = this.rangeAfter(t);
+    if (next && next.start - t <= MAX_HOLE_SECS) {
+      this.pendingSeekT = null;
+      this.moveTo(next.start, t);
     }
   }
 

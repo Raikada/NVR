@@ -236,6 +236,12 @@ export function Playback({ camera, initialAt }: {
     }
   }, [seekAbs]);
 
+  // The engine found no footage exactly at the playhead and moved to
+  // the next frames that exist; follow it so timeline and video agree.
+  const onMediaSkip = useCallback((toMs: number) => {
+    seekAbs(toMs);
+  }, [seekAbs]);
+
   // Playing into a gap: skip ahead to the next recorded range on the
   // active track rather than crawling through dead air.
   useEffect(() => {
@@ -378,6 +384,7 @@ export function Playback({ camera, initialAt }: {
             onTime={onTime}
             onMediaState={onMediaState}
             onMediaEnded={onMediaEnded}
+            onMediaSkip={onMediaSkip}
             buffering={buffering}
             audioOn={audioOn}
           />
@@ -551,6 +558,8 @@ interface PlaybackVideoProps {
   onTime: (ms: number) => void;
   onMediaState: (s: DriverMediaState) => void;
   onMediaEnded: (endMs: number) => void;
+  // The engine skipped forward to the next footage that exists.
+  onMediaSkip: (toMs: number) => void;
 }
 
 // PlaybackVideo — route to the right media layer: live HLS at the
@@ -581,7 +590,7 @@ function PlaybackVideo(props: PlaybackVideoProps) {
 }
 
 // EngineVideo — recorded playback through PlaybackEngine (MSE).
-function EngineVideo({ path, absMs, playing, speed, driver, muted, onTime, onMediaState, onMediaEnded, onFatal }: PlaybackVideoProps & {
+function EngineVideo({ path, absMs, playing, speed, driver, muted, onTime, onMediaState, onMediaEnded, onMediaSkip, onFatal }: PlaybackVideoProps & {
   onFatal: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -604,6 +613,7 @@ function EngineVideo({ path, absMs, playing, speed, driver, muted, onTime, onMed
         onMediaState(s === 'idle' ? 'none' : s === 'buffering' ? 'loading' : s);
       },
       onEndOfFootage: (endMs) => { if (driverRef.current) onMediaEnded(endMs); },
+      onSkip: (toMs) => { if (driverRef.current) onMediaSkip(toMs); },
       onFatal,
     });
     engineRef.current = engine;
@@ -751,7 +761,7 @@ function ProgressiveVideo({ path, absMs, live, playing, speed, gap, driver, mute
 
 /* ---------- synced multi-track grid ---------- */
 
-function SyncedGrid({ tracks, activeId, setActiveId, absMs, pos, live, playing, speed, phTime, inGap, trackEvents, onTime, onMediaState, onMediaEnded, buffering, audioOn }: {
+function SyncedGrid({ tracks, activeId, setActiveId, absMs, pos, live, playing, speed, phTime, inGap, trackEvents, onTime, onMediaState, onMediaEnded, onMediaSkip, buffering, audioOn }: {
   tracks: string[];
   activeId: string;
   setActiveId: (id: string) => void;
@@ -766,6 +776,7 @@ function SyncedGrid({ tracks, activeId, setActiveId, absMs, pos, live, playing, 
   onTime: (ms: number) => void;
   onMediaState: (s: DriverMediaState) => void;
   onMediaEnded: (endMs: number) => void;
+  onMediaSkip: (toMs: number) => void;
   buffering: boolean;
   audioOn: boolean;
 }) {
@@ -809,6 +820,7 @@ function SyncedGrid({ tracks, activeId, setActiveId, absMs, pos, live, playing, 
                     onTime={onTime}
                     onMediaState={onMediaState}
                     onMediaEnded={onMediaEnded}
+                    onMediaSkip={onMediaSkip}
                   />
                 }
               />
