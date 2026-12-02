@@ -57,31 +57,38 @@ func parseSegment(seg *recordstore.Segment) (*parsedSegment, error) {
 	}, nil
 }
 
-func parseSegments(segments []*recordstore.Segment) ([]*parsedSegment, error) {
-	parsed := make([]*parsedSegment, len(segments))
-	ch := make(chan error)
+// parseSegments reads the header of every segment. A segment that
+// cannot be read (zero-byte or truncated file left behind by a crash
+// or power loss, file removed by retention mid-listing) is dropped:
+// one bad file must not hide every other recording in the window.
+func parseSegments(segments []*recordstore.Segment) []*parsedSegment {
+	all := make([]*parsedSegment, len(segments))
+	ch := make(chan struct{})
 
 	// process segments in parallel.
 	// parallel random access should improve performance in most cases.
 	// ref: https://pkolaczk.github.io/disk-parallelism/
 	for i, seg := range segments {
 		go func(i int, seg *recordstore.Segment) {
-			var err error
-			parsed[i], err = parseSegment(seg)
-			ch <- err
+			if p, err := parseSegment(seg); err == nil {
+				all[i] = p
+			}
+			ch <- struct{}{}
 		}(i, seg)
 	}
 
-	var err error
-
 	for range segments {
-		err2 := <-ch
-		if err2 != nil {
-			err = err2
+		<-ch
+	}
+
+	parsed := make([]*parsedSegment, 0, len(all))
+	for _, p := range all {
+		if p != nil {
+			parsed = append(parsed, p)
 		}
 	}
 
-	return parsed, err
+	return parsed
 }
 
 func urlScheme(ctx *gin.Context, trustedProxies conf.IPNetworks, encryption bool) string {
@@ -136,10 +143,7 @@ func parseAndConcatenate(
 	segments []*recordstore.Segment,
 ) ([]listEntry, error) {
 	if recordFormat == conf.RecordFormatFMP4 {
-		parsed, err := parseSegments(segments)
-		if err != nil {
-			return nil, err
-		}
+		parsed := parseSegments(segments)
 
 		out := concatenateSegments(parsed)
 		return out, nil
