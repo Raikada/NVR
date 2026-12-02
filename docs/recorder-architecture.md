@@ -53,6 +53,12 @@ never test for a manufacturer themselves.
   takes the first driver that has the capability and says the camera
   supports it; `camvendor.ErrUnsupported` means "try the next".
 
+A camera added by its stream URL has no make on record. For those the
+registry asks each vendor driver that implements `camvendor.Identifier`
+whether the camera is one of its own (`Registry.Identified`), and
+remembers the answer while the recorder runs. The camera's stored
+record is not changed.
+
 Adding a vendor: a package under `internal/camvendor/` implementing
 `Driver` and whichever capabilities it has, listed in
 `drivers.Default()`. Adding a capability: an interface in

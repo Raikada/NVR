@@ -19,6 +19,8 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/bluenviron/mediamtx/internal/talk"
 )
@@ -72,10 +74,33 @@ type Talker interface {
 	OpenTalk(ctx context.Context, cam Camera) (TalkSession, error)
 }
 
+// Identifier is implemented by a vendor driver that can recognise its
+// own cameras by asking them, for cameras whose make was never
+// recorded (added by stream URL rather than found through ONVIF).
+type Identifier interface {
+	// Identify returns the make and model the camera reports, or
+	// ErrUnsupported when the camera is not one of this driver's.
+	Identify(ctx context.Context, cam Camera) (manufacturer, model string, err error)
+}
+
+const (
+	identifyTimeout = 6 * time.Second
+	// How long "none of our vendors" is believed before asking again.
+	unknownFor = 10 * time.Minute
+)
+
+type identity struct {
+	manufacturer, model string
+	at                  time.Time
+}
+
 // Registry holds the drivers the recorder knows.
 type Registry struct {
 	vendors []Driver
 	generic Driver
+
+	mu     sync.Mutex
+	learnt map[string]identity
 }
 
 // NewRegistry builds a registry. generic applies to every camera and is
@@ -96,6 +121,64 @@ func (r *Registry) For(cam Camera) []Driver {
 		out = append(out, r.generic)
 	}
 	return out
+}
+
+// Identified returns cam with its make filled in when the camera's
+// record does not name a vendor the recorder has a driver for: each
+// vendor driver that can is asked whether the camera is one of its own.
+// What is learnt is remembered for as long as the recorder runs; a
+// camera that could not be asked is asked again next time.
+func (r *Registry) Identified(ctx context.Context, cam Camera) Camera {
+	for _, d := range r.vendors {
+		if d.Matches(cam.Manufacturer, cam.Model) {
+			return cam
+		}
+	}
+	if cam.ID == "" || cam.Host == "" || cam.Credentials == nil {
+		return cam
+	}
+	r.mu.Lock()
+	known, found := r.learnt[cam.ID]
+	r.mu.Unlock()
+	if found && (known.manufacturer != "" || time.Since(known.at) < unknownFor) {
+		if known.manufacturer != "" {
+			cam.Manufacturer, cam.Model = known.manufacturer, known.model
+		}
+		return cam
+	}
+
+	certain := true
+	var got identity
+	for _, d := range r.vendors {
+		id, can := d.(Identifier)
+		if !can {
+			continue
+		}
+		ictx, cancel := context.WithTimeout(ctx, identifyTimeout)
+		manufacturer, model, err := id.Identify(ictx, cam)
+		cancel()
+		if err == nil && manufacturer != "" {
+			got = identity{manufacturer: manufacturer, model: model}
+			break
+		}
+		if err != nil && !errors.Is(err, ErrUnsupported) {
+			certain = false
+		}
+	}
+	if got.manufacturer == "" && !certain {
+		return cam
+	}
+	got.at = time.Now()
+	r.mu.Lock()
+	if r.learnt == nil {
+		r.learnt = map[string]identity{}
+	}
+	r.learnt[cam.ID] = got
+	r.mu.Unlock()
+	if got.manufacturer != "" {
+		cam.Manufacturer, cam.Model = got.manufacturer, got.model
+	}
+	return cam
 }
 
 // ByID finds a driver by its ID, or returns nil.

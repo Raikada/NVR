@@ -1,7 +1,8 @@
 // Package amcrest is the driver for Amcrest cameras and the Dahua
 // cameras they are built from, which share one HTTP API ("CGI").
 //
-// Capabilities: two-way audio (audio.cgi?action=postAudio).
+// Capabilities: recognising its own cameras (magicBox.cgi), two-way
+// audio (audio.cgi?action=postAudio).
 package amcrest
 
 import (
@@ -92,6 +93,42 @@ func get(ctx context.Context, c *http.Client, host, pathAndQuery string) (body s
 		return "", false, nil
 	}
 	return string(byts), true, nil
+}
+
+// value finds `key=value` in a CGI answer.
+func value(body, key string) string {
+	for _, line := range strings.Split(body, "\n") {
+		if v, found := strings.CutPrefix(strings.TrimSpace(line), key+"="); found {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// Identify implements camvendor.Identifier. Only this family of
+// cameras answers magicBox.cgi with a device type.
+func (*Driver) Identify(ctx context.Context, cam camvendor.Camera) (string, string, error) {
+	c, err := client(ctx, cam, nil)
+	if err != nil {
+		return "", "", err
+	}
+	body, ok, err := get(ctx, c, cam.Host, "/cgi-bin/magicBox.cgi?action=getDeviceType")
+	if err != nil {
+		return "", "", err
+	}
+	model := value(body, "type")
+	if !ok || model == "" {
+		return "", "", camvendor.ErrUnsupported
+	}
+	// The brand on the box, when the camera says; it is a Dahua inside
+	// either way.
+	manufacturer := "Dahua"
+	if body, ok, err = get(ctx, c, cam.Host, "/cgi-bin/magicBox.cgi?action=getVendor"); err == nil && ok {
+		if v := value(body, "vendor"); camvendor.MakeIs(v, "amcrest", "dahua") {
+			manufacturer = v
+		}
+	}
+	return manufacturer, model, nil
 }
 
 // hasSpeaker asks the camera whether it has an audio output. Two pages

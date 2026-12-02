@@ -240,10 +240,13 @@ func (a *API) talkCamera(ctx *gin.Context) (cam camvendor.Camera, name string, o
 }
 
 func (a *API) vendors() *camvendor.Registry {
-	if a.Vendors != nil {
-		return a.Vendors
+	a.talk.mu.Lock()
+	defer a.talk.mu.Unlock()
+	if a.Vendors == nil {
+		// Kept: the registry remembers what it learns about cameras.
+		a.Vendors = drivers.Default()
 	}
-	return drivers.Default()
+	return a.Vendors
 }
 
 // talkResolve finds the driver that can talk to the camera, asking the
@@ -253,6 +256,8 @@ func (a *API) talkResolve(ctx context.Context, cam camvendor.Camera) talkProbeRe
 	if r, fresh := a.talk.cached(cam.ID, time.Now()); fresh {
 		return r
 	}
+	// A camera added by its stream URL has no make on record: find out.
+	cam = a.vendors().Identified(ctx, cam)
 	var notes []string
 	certain := true
 	for _, d := range a.vendors().For(cam) {

@@ -36,6 +36,10 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch {
+	case r.URL.Path == "/cgi-bin/magicBox.cgi" && r.URL.Query().Get("action") == "getDeviceType":
+		io.WriteString(w, "type=AD410\r\n") //nolint:errcheck
+	case r.URL.Path == "/cgi-bin/magicBox.cgi" && r.URL.Query().Get("action") == "getVendor":
+		io.WriteString(w, "vendor=Amcrest\r\n") //nolint:errcheck
 	case r.URL.Path == "/cgi-bin/devAudioOutput.cgi":
 		if f.volumeOnly {
 			http.Error(w, "Error\r\nBad Request!", http.StatusBadRequest)
@@ -181,4 +185,44 @@ func TestTalkRefusedByTheCamera(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "username or password")
 	require.Zero(t, f.heardBytes())
+}
+
+func TestIdentify(t *testing.T) {
+	d := &Driver{}
+	make_, model, err := d.Identify(context.Background(), camFor(t, &fakeCamera{}, "pw"))
+	require.NoError(t, err)
+	require.Equal(t, "Amcrest", make_)
+	require.Equal(t, "AD410", model)
+
+	// Some other make's web server: it has no such page.
+	other := httptest.NewServer(http.NotFoundHandler())
+	t.Cleanup(other.Close)
+	cam := camFor(t, &fakeCamera{}, "pw")
+	cam.Host = strings.TrimPrefix(other.URL, "http://")
+	_, _, err = d.Identify(context.Background(), cam)
+	require.ErrorIs(t, err, camvendor.ErrUnsupported)
+}
+
+// A camera with no make on record is asked what it is, once, and then
+// gets its maker's driver.
+func TestRegistryIdentifiesUnknownCameras(t *testing.T) {
+	f := &fakeCamera{speaker: true}
+	cam := camFor(t, f, "pw")
+	cam.Manufacturer, cam.Model = "", ""
+	reg := camvendor.NewRegistry(nil, &Driver{})
+	require.Empty(t, reg.For(cam), "not matched by what is on record")
+
+	cam = reg.Identified(context.Background(), cam)
+	require.Equal(t, "Amcrest", cam.Manufacturer)
+	require.Len(t, reg.For(cam), 1)
+
+	// Remembered: the camera can go away and the answer stands.
+	again := camFor(t, f, "pw")
+	again.Manufacturer, again.Host = "", "127.0.0.1:1"
+	require.Equal(t, "Amcrest", reg.Identified(context.Background(), again).Manufacturer)
+
+	// A camera that could not be asked stays unknown and is not remembered.
+	gone := camFor(t, f, "pw")
+	gone.ID, gone.Manufacturer, gone.Host = "other", "", "127.0.0.1:1"
+	require.Empty(t, reg.Identified(context.Background(), gone).Manufacturer)
 }
