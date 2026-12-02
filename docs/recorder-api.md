@@ -70,13 +70,14 @@ This document is the recorder-side overview; the spec is the contract.
 ## Two-way audio (talk)
 
 Speaking through a camera's loudspeaker. Implemented in
-`internal/api/api_v1_talk.go` and `internal/talk`. Not yet in
+`internal/api/api_v1_talk.go`, on top of the camera drivers in
+`internal/camvendor` (see `recorder-architecture.md`, "Camera drivers"). Not yet in
 `api/openapi.yaml` (none of the `/v1/cameras/:id/…` client endpoints
 are) and not yet in the platform docs.
 
 | Endpoint | Permission | What |
 |---|---|---|
-| `GET /v1/cameras/:id/talk` | `camera.talk` | `{camera_id, supported, codec?, sample_rate?}`. Asks the camera whether it offers an ONVIF audio back channel; the answer is remembered (10 min yes, 2 min no). |
+| `GET /v1/cameras/:id/talk` | `camera.talk` | `{camera_id, supported, codec?, sample_rate?, via?, detail?}`. Asks the camera's drivers in order whether it can be talked to. `via` is the driver that can (`amcrest`, `onvif`); `detail` says, per driver tried, why not. The answer is remembered (10 min yes, 2 min no); a camera that could not be asked is not remembered. |
 | `GET /v1/cameras/:id/talk/stream` | `camera.talk` | WebSocket carrying the operator's voice. |
 
 `camera.talk` is granted to the admin and operator roles.
@@ -91,22 +92,31 @@ this route, like `/v1/events/stream`, also accepts the bearer token as
 - server → `{"type":"error","message":"…"}` or
   `{"type":"ended","reason":"time_limit"}` before closing
 
-One talker per camera (a second gets `409`). A talk ends after 15 s
+A camera that cannot be talked to gets `409` before the upgrade. One
+talker per camera (a second gets `409`). A talk ends after 15 s
 without audio and after 5 minutes at most. Error messages never contain
 the camera's address or credentials.
 
-**How the audio reaches the camera.** A separate RTSP session to the
-camera's own stream URL with `Require: www.onvif.org/ver20/backchannel`,
-set up for the back channel only and held only while someone is
-talking. G.711 (A-law or mu-law) mono is supported. The session that
-ingests and records the camera is not involved.
+**How the audio reaches the camera.** Through the first of the
+camera's drivers that says it can, held only while someone is talking:
+
+- `amcrest` (cameras reporting Amcrest or Dahua as manufacturer): one
+  long `POST /cgi-bin/audio.cgi?action=postAudio&httptype=singlepart&channel=1`
+  to the camera's web service with digest auth, body G.711 A-law at
+  8 kHz. Whether the camera has a loudspeaker is read from
+  `devAudioOutput.cgi?action=getCollect`, else `AudioOutputVolume`.
+- `onvif` (every camera, tried last): a separate RTSP session to the
+  camera's stream URL with `Require: www.onvif.org/ver20/backchannel`,
+  set up for the back channel only. G.711 A-law or mu-law mono.
+
+The session that ingests and records the camera is not involved.
 
 **What a talk leaves behind.**
 
 - An event of type `talk` on the camera (`source: "user"`), with
   `payload: {user_id, duration_ms, audio}`. Retention is per type like
   any other event (seeded at 90 days). Talks under 300 ms leave nothing.
-- An audit entry, action `camera.talk`.
+- An audit entry, action `camera.talk`, naming the driver used.
 - When the system setting `talk_record_audio` is `"true"` (default
   `"false"`): the operator's audio as a WAV file beside the event's
   snapshots, `<snapshot root>/<camera name>/<date>/<event id>-talk.wav`,

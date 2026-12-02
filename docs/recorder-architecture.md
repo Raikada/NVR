@@ -37,3 +37,31 @@ For higher-level orientation, see:
   apply → ingest → playback.
 - Graceful shutdown: in-flight segment seal, telemetry flush, identity
   save.
+
+## Camera drivers (`internal/camvendor`)
+
+Where behaviour that depends on a camera's make plugs in, so callers
+never test for a manufacturer themselves.
+
+- A **driver** (`camvendor.Driver`) is one family of cameras: `amcrest`
+  (Amcrest and Dahua, one HTTP API), and `generic`, which is what any
+  camera does through standards (ONVIF, RTSP) and applies to all.
+- A **capability** is a small interface a driver may implement.
+  Today: `camvendor.Talker` (two-way audio).
+- The **registry** (`drivers.Default()`) returns the drivers that apply
+  to a camera, its maker's first and the generic one last. A caller
+  takes the first driver that has the capability and says the camera
+  supports it; `camvendor.ErrUnsupported` means "try the next".
+
+Adding a vendor: a package under `internal/camvendor/` implementing
+`Driver` and whichever capabilities it has, listed in
+`drivers.Default()`. Adding a capability: an interface in
+`camvendor.go`, implemented by the drivers that can do it.
+
+Rules for drivers: errors must be safe to log and show (no URLs, no
+credentials); secrets come from the `Camera`'s closures and are not
+stored.
+
+Not yet on this layer, and still choosing by manufacturer on their own:
+vendor event channels (`internal/vendorevents`, Amcrest vs ONVIF) and
+event snapshots (`internal/snapshots/fetch.go`).

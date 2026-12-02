@@ -1,0 +1,184 @@
+package amcrest
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/bluenviron/mediamtx/internal/camvendor"
+)
+
+// fakeCamera speaks enough of the Amcrest HTTP API to be talked to.
+type fakeCamera struct {
+	speaker bool
+	// volumeOnly: the model answers the volume page but not getCollect.
+	volumeOnly bool
+
+	mu    sync.Mutex
+	heard []byte
+	posts int
+	ctype string
+}
+
+func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Digest: challenge once, then accept the signed request.
+	auth := r.Header.Get("Authorization")
+	if !strings.HasPrefix(auth, `Digest username="admin"`) || !strings.Contains(auth, `response="`) {
+		w.Header().Set("WWW-Authenticate", `Digest realm="Login to cam", qop="auth", nonce="abc123", opaque="x"`)
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	switch {
+	case r.URL.Path == "/cgi-bin/devAudioOutput.cgi":
+		if f.volumeOnly {
+			http.Error(w, "Error\r\nBad Request!", http.StatusBadRequest)
+			return
+		}
+		if f.speaker {
+			io.WriteString(w, "result=1\r\n") //nolint:errcheck
+		} else {
+			io.WriteString(w, "result=0\r\n") //nolint:errcheck
+		}
+	case r.URL.Path == "/cgi-bin/configManager.cgi":
+		if f.speaker {
+			io.WriteString(w, "table.AudioOutputVolume[0]=80\r\n") //nolint:errcheck
+		} else {
+			http.Error(w, "Error", http.StatusBadRequest)
+		}
+	case r.URL.Path == "/cgi-bin/audio.cgi" && r.URL.Query().Get("action") == "postAudio":
+		f.mu.Lock()
+		f.posts++
+		f.ctype = r.Header.Get("Content-Type")
+		f.mu.Unlock()
+		// Like the camera: play what arrives, say nothing meanwhile.
+		buf := make([]byte, 1024)
+		for {
+			n, err := r.Body.Read(buf)
+			f.mu.Lock()
+			f.heard = append(f.heard, buf[:n]...)
+			f.mu.Unlock()
+			if err != nil {
+				return
+			}
+		}
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeCamera) heardBytes() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.heard)
+}
+
+func camFor(t *testing.T, f *fakeCamera, password string) camvendor.Camera {
+	t.Helper()
+	srv := httptest.NewServer(f)
+	t.Cleanup(srv.Close)
+	return camvendor.Camera{
+		ID: "cam", Manufacturer: "Amcrest", Model: "AD410",
+		Host: strings.TrimPrefix(srv.URL, "http://"),
+		Credentials: func(context.Context) (string, string, error) {
+			return "admin", password, nil
+		},
+	}
+}
+
+func TestMatchesAmcrestAndDahua(t *testing.T) {
+	d := &Driver{}
+	require.True(t, d.Matches("Amcrest", "AD410"))
+	require.True(t, d.Matches("Dahua Technology", "IPC-HDW5442"))
+	require.True(t, d.Matches("AMCREST", ""))
+	require.False(t, d.Matches("Hikvision", "DS-2CD"))
+	require.False(t, d.Matches("", ""))
+}
+
+func TestProbeTalk(t *testing.T) {
+	d := &Driver{}
+	ctx := context.Background()
+
+	info, err := d.ProbeTalk(ctx, camFor(t, &fakeCamera{speaker: true}, "pw"))
+	require.NoError(t, err)
+	require.Equal(t, "PCMA", info.Codec)
+	require.Equal(t, 8000, info.SampleRate)
+
+	// A model that only shows its loudspeaker on the volume page.
+	_, err = d.ProbeTalk(ctx, camFor(t, &fakeCamera{speaker: true, volumeOnly: true}, "pw"))
+	require.NoError(t, err)
+
+	_, err = d.ProbeTalk(ctx, camFor(t, &fakeCamera{}, "pw"))
+	require.ErrorIs(t, err, camvendor.ErrUnsupported)
+
+	// A camera that is not there is "could not ask", not "no".
+	gone := camFor(t, &fakeCamera{speaker: true}, "pw")
+	gone.Host = "127.0.0.1:1"
+	_, err = d.ProbeTalk(ctx, gone)
+	require.Error(t, err)
+	require.NotErrorIs(t, err, camvendor.ErrUnsupported)
+	require.NotContains(t, err.Error(), "127.0.0.1", "errors are safe to show")
+}
+
+func TestTalkStreamsALawToTheCamera(t *testing.T) {
+	f := &fakeCamera{speaker: true}
+	s, err := (&Driver{}).OpenTalk(context.Background(), camFor(t, f, "pw"))
+	require.NoError(t, err)
+	defer s.Close()
+	require.Equal(t, 8000, s.Info().SampleRate)
+
+	// Half a second of audio in 20 ms frames: silence, then a loud sample.
+	frame := make([]byte, 320)
+	for i := 0; i < 24; i++ {
+		require.NoError(t, s.Write(frame))
+		time.Sleep(time.Millisecond)
+	}
+	loud := make([]byte, 320)
+	for i := 0; i < len(loud); i += 2 {
+		loud[i], loud[i+1] = 0xff, 0x7f // 32767, little-endian
+	}
+	require.NoError(t, s.Write(loud))
+
+	require.Eventually(t, func() bool { return f.heardBytes() == 25*160 }, 3*time.Second, 10*time.Millisecond,
+		"one A-law byte per sample reaches the camera")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Equal(t, 1, f.posts, "the signed request is sent once; the challenge is not counted")
+	require.Equal(t, "Audio/G.711A", f.ctype)
+	require.Equal(t, byte(0xd5), f.heard[0], "A-law silence")
+	require.Equal(t, byte(0xaa), f.heard[len(f.heard)-1], "A-law full scale")
+}
+
+func TestTalkEndsWhenTheCameraHangsUp(t *testing.T) {
+	f := &fakeCamera{speaker: true}
+	srv := httptest.NewServer(f)
+	cam := camvendor.Camera{
+		Manufacturer: "Amcrest", Host: strings.TrimPrefix(srv.URL, "http://"),
+		Credentials: func(context.Context) (string, string, error) { return "admin", "pw", nil },
+	}
+	s, err := (&Driver{}).OpenTalk(context.Background(), cam)
+	require.NoError(t, err)
+	defer s.Close()
+
+	srv.CloseClientConnections()
+	require.Eventually(t, func() bool { return s.Write(make([]byte, 320)) != nil }, 3*time.Second, 20*time.Millisecond)
+	srv.Close()
+}
+
+func TestTalkRefusedByTheCamera(t *testing.T) {
+	// The fake only accepts the user "admin"; anyone else is challenged
+	// again, which is how a wrong password looks.
+	f := &fakeCamera{speaker: true}
+	cam := camFor(t, f, "pw")
+	cam.Credentials = func(context.Context) (string, string, error) { return "guest", "pw", nil }
+	_, err := (&Driver{}).OpenTalk(context.Background(), cam)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "username or password")
+	require.Zero(t, f.heardBytes())
+}

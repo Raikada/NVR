@@ -14,9 +14,10 @@
 //	client -> binary frames: signed 16-bit little-endian mono PCM at sample_rate
 //	server -> {"type":"error","message":"..."} or {"type":"ended","reason":"..."} before closing
 //
-// The audio goes to the camera over its ONVIF back channel in a
-// session of its own (internal/talk); nothing here touches the
-// session that ingests and records the camera.
+// How the audio reaches the camera is up to the camera's drivers
+// (internal/camvendor): its maker's API where the recorder has one,
+// else the ONVIF back channel. Nothing here touches the session that
+// ingests and records the camera.
 //
 // Every talk leaves a `talk` event on the camera saying who spoke and
 // for how long. When the talk_record_audio setting is on, what was
@@ -31,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -41,6 +43,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
 
+	"github.com/bluenviron/mediamtx/internal/camvendor"
+	"github.com/bluenviron/mediamtx/internal/camvendor/drivers"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/rbac"
@@ -71,17 +75,15 @@ const (
 	talkMinDuration = 300 * time.Millisecond
 )
 
-// TalkSession is the part of talk.Session the API uses; tests inject fakes.
-type TalkSession interface {
-	Info() talk.Info
-	Write(pcm []byte) error
-	Close()
-}
-
+// talkProbeResult is what the camera's drivers said about talking to it.
 type talkProbeResult struct {
 	info talk.Info
 	ok   bool
-	at   time.Time
+	// via is the ID of the driver that can talk to the camera.
+	via string
+	// detail says, per driver asked, why not; for people.
+	detail string
+	at     time.Time
 }
 
 // talkState is what the API remembers about talk between requests.
@@ -106,6 +108,12 @@ func (s *talkState) cached(id string, now time.Time) (talkProbeResult, bool) {
 		ttl = talkYesTTL
 	}
 	return r, now.Sub(r.at) < ttl
+}
+
+func (s *talkState) forget(id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.probes, id)
 }
 
 func (s *talkState) remember(id string, r talkProbeResult) {
@@ -179,50 +187,105 @@ func (a *API) registerV1Talk(r gin.IRouter) {
 	r.GET("/cameras/:id/talk/stream", perm, a.onV1TalkStream)
 }
 
-// talkSource resolves a camera to its name and its stream URL with
-// credentials, or writes the error and returns ok=false. The URL is
-// empty for a camera that cannot be talked to, and must never be logged.
-func (a *API) talkSource(ctx *gin.Context) (name string, rawURL string, ok bool) {
+// talkCamera resolves the request's camera for its drivers, or writes
+// the error and returns ok=false.
+func (a *API) talkCamera(ctx *gin.Context) (cam camvendor.Camera, name string, ok bool) {
 	if a.CamerasService == nil {
 		a.writeError(ctx, http.StatusServiceUnavailable, errors.New("cameras stack not wired"))
-		return "", "", false
+		return cam, "", false
 	}
 	id := ctx.Param("id")
-	cam, err := a.CamerasService.Get(ctx.Request.Context(), id)
+	row, err := a.CamerasService.Get(ctx.Request.Context(), id)
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, store.ErrCameraNotFound) {
 		a.writeError(ctx, http.StatusNotFound, errors.New("camera not found"))
-		return "", "", false
+		return cam, "", false
 	}
 	if err != nil {
 		a.writeError(ctx, http.StatusInternalServerError, err)
-		return "", "", false
+		return cam, "", false
 	}
-	if cam.SourceType != "rtsp" && cam.SourceType != "rtsps" && cam.SourceType != "onvif" {
-		return cam.Name, "", true
+	cam = camvendor.Camera{ID: id, Manufacturer: row.Manufacturer, Model: row.Model}
+	if row.SourceType != "rtsp" && row.SourceType != "rtsps" && row.SourceType != "onvif" {
+		// Not a camera the recorder connects to: no driver can reach it.
+		return cam, row.Name, true
 	}
-	u, err := a.CamerasService.MaterializeRTSPURL(ctx.Request.Context(), id)
-	if err != nil {
-		a.writeError(ctx, http.StatusInternalServerError, errors.New("could not read the camera's credentials"))
-		return "", "", false
+	if u, perr := url.Parse(row.SourceURL); perr == nil {
+		cam.Host = u.Hostname()
 	}
-	if !strings.HasPrefix(u, "rtsp://") && !strings.HasPrefix(u, "rtsps://") {
-		return cam.Name, "", true
+	// The URL carries the camera's password and must never be logged.
+	stream := func(c context.Context) (string, error) {
+		u, merr := a.CamerasService.MaterializeRTSPURL(c, id)
+		if merr != nil {
+			return "", merr
+		}
+		if !strings.HasPrefix(u, "rtsp://") && !strings.HasPrefix(u, "rtsps://") {
+			return "", nil
+		}
+		return u, nil
 	}
-	return cam.Name, u, true
+	cam.StreamURL = stream
+	cam.Credentials = func(c context.Context) (string, string, error) {
+		raw, serr := stream(c)
+		if serr != nil {
+			return "", "", serr
+		}
+		u, perr := url.Parse(raw)
+		if perr != nil || u.User == nil {
+			return "", "", errors.New("camera has no credentials")
+		}
+		password, _ := u.User.Password()
+		return u.User.Username(), password, nil
+	}
+	return cam, row.Name, true
 }
 
-func (a *API) talkProbe(ctx context.Context, rawURL string) (talk.Info, error) {
-	if a.TalkProbeFn != nil {
-		return a.TalkProbeFn(ctx, rawURL)
+func (a *API) vendors() *camvendor.Registry {
+	if a.Vendors != nil {
+		return a.Vendors
 	}
-	return talk.Probe(ctx, rawURL)
+	return drivers.Default()
 }
 
-func (a *API) talkOpen(ctx context.Context, rawURL string) (TalkSession, error) {
-	if a.TalkOpenFn != nil {
-		return a.TalkOpenFn(ctx, rawURL)
+// talkResolve finds the driver that can talk to the camera, asking the
+// camera's drivers in order (its maker's first) unless the answer is
+// still fresh. A camera that could not be asked is not remembered.
+func (a *API) talkResolve(ctx context.Context, cam camvendor.Camera) talkProbeResult {
+	if r, fresh := a.talk.cached(cam.ID, time.Now()); fresh {
+		return r
 	}
-	return talk.Open(ctx, rawURL)
+	var notes []string
+	certain := true
+	for _, d := range a.vendors().For(cam) {
+		t, can := d.(camvendor.Talker)
+		if !can || (cam.StreamURL == nil && cam.Credentials == nil) {
+			continue
+		}
+		pctx, cancel := context.WithTimeout(ctx, talkProbeTimeout)
+		info, err := t.ProbeTalk(pctx, cam)
+		cancel()
+		switch {
+		case err == nil:
+			r := talkProbeResult{info: info, ok: true, via: d.ID(), at: time.Now()}
+			a.talk.remember(cam.ID, r)
+			a.Log(logger.Info, "camera %s can be talked to through %s", cam.ID, d.Name())
+			return r
+		case errors.Is(err, camvendor.ErrUnsupported):
+			notes = append(notes, d.Name()+": not offered by the camera")
+		default:
+			certain = false
+			// Talker errors are safe to log by contract.
+			notes = append(notes, d.Name()+": "+err.Error())
+		}
+	}
+	r := talkProbeResult{detail: strings.Join(notes, "; "), at: time.Now()}
+	if r.detail == "" {
+		r.detail = "the recorder does not connect to this camera directly"
+	}
+	if certain {
+		a.talk.remember(cam.ID, r)
+	}
+	a.Log(logger.Info, "camera %s cannot be talked to (%s)", cam.ID, r.detail)
+	return r
 }
 
 type talkWire struct {
@@ -230,45 +293,36 @@ type talkWire struct {
 	Supported  bool   `json:"supported"`
 	Codec      string `json:"codec,omitempty"`
 	SampleRate int    `json:"sample_rate,omitempty"`
+	// Via is the driver that reaches the loudspeaker: "amcrest", "onvif".
+	Via string `json:"via,omitempty"`
+	// Detail says why not, per driver asked. For people, not programs.
+	Detail string `json:"detail,omitempty"`
 }
 
 // onV1TalkGet answers whether the camera has a loudspeaker the
 // recorder can send to, by asking the camera (and remembering).
 func (a *API) onV1TalkGet(ctx *gin.Context) {
-	id := ctx.Param("id")
-	_, rawURL, ok := a.talkSource(ctx)
+	cam, _, ok := a.talkCamera(ctx)
 	if !ok {
 		return
 	}
-	if rawURL == "" {
-		ctx.JSON(http.StatusOK, talkWire{CameraID: id})
-		return
-	}
-	r, fresh := a.talk.cached(id, time.Now())
-	if !fresh {
-		pctx, cancel := context.WithTimeout(ctx.Request.Context(), talkProbeTimeout)
-		info, err := a.talkProbe(pctx, rawURL)
-		cancel()
-		if err != nil && !errors.Is(err, talk.ErrNoBackChannel) {
-			// The camera could not be asked. Do not remember that as "no".
-			a.Log(logger.Debug, "talk probe for camera %s failed", id)
-			ctx.JSON(http.StatusOK, talkWire{CameraID: id})
-			return
-		}
-		r = talkProbeResult{info: info, ok: err == nil, at: time.Now()}
-		a.talk.remember(id, r)
-	}
-	ctx.JSON(http.StatusOK, talkWire{CameraID: id, Supported: r.ok, Codec: r.info.Codec, SampleRate: r.info.SampleRate})
+	r := a.talkResolve(ctx.Request.Context(), cam)
+	ctx.JSON(http.StatusOK, talkWire{
+		CameraID: cam.ID, Supported: r.ok, Codec: r.info.Codec, SampleRate: r.info.SampleRate,
+		Via: r.via, Detail: r.detail,
+	})
 }
 
 // onV1TalkStream carries one operator's voice to one camera.
 func (a *API) onV1TalkStream(ctx *gin.Context) {
-	id := ctx.Param("id")
-	camName, rawURL, ok := a.talkSource(ctx)
+	cam, camName, ok := a.talkCamera(ctx)
 	if !ok {
 		return
 	}
-	if rawURL == "" {
+	id := cam.ID
+	found := a.talkResolve(ctx.Request.Context(), cam)
+	talker, _ := a.vendors().ByID(found.via).(camvendor.Talker)
+	if !found.ok || talker == nil {
 		a.writeError(ctx, http.StatusConflict, errors.New("this camera cannot be talked to"))
 		return
 	}
@@ -298,30 +352,30 @@ func (a *API) onV1TalkStream(ctx *gin.Context) {
 	}
 
 	octx, cancel := context.WithTimeout(ctx.Request.Context(), talkOpenTimeout)
-	sess, err := a.talkOpen(octx, rawURL)
+	sess, err := talker.OpenTalk(octx, cam)
 	cancel()
 	if err != nil {
-		// Never echo the library's error: it may quote the camera URL.
 		msg := "Could not reach the camera's loudspeaker."
-		if errors.Is(err, talk.ErrNoBackChannel) {
+		if errors.Is(err, camvendor.ErrUnsupported) {
 			msg = "This camera does not offer two-way audio."
-			a.talk.remember(id, talkProbeResult{at: time.Now()})
 		}
-		a.Log(logger.Warn, "talk to camera %s could not start", id)
+		// Whatever was believed about this camera was wrong: ask again.
+		a.talk.forget(id)
+		// Talker errors are safe to log by contract.
+		a.Log(logger.Warn, "talk to camera %s through %s could not start: %v", id, found.via, err)
 		bye(gin.H{"type": "error", "message": msg})
 		return
 	}
 	defer sess.Close()
 
 	info := sess.Info()
-	a.talk.remember(id, talkProbeResult{info: info, ok: true, at: time.Now()})
 	tell(gin.H{"type": "ready", "codec": info.Codec, "sample_rate": info.SampleRate})
 
 	// Whether to keep the audio is decided when the talk starts, so a
 	// setting changed mid-sentence does not cut a recording in half.
 	keep := a.talkKeepsAudio(ctx.Request.Context())
 	started := time.Now()
-	rec := talkRecord{cameraID: id, cameraName: camName, started: started, info: info}
+	rec := talkRecord{cameraID: id, cameraName: camName, started: started, info: info, via: found.via}
 	defer func() { a.talkFinished(ctx, &rec) }()
 	limit := int(talkMaxDuration/time.Second+1) * info.SampleRate * 2
 
@@ -360,6 +414,8 @@ type talkRecord struct {
 	cameraName string
 	started    time.Time
 	info       talk.Info
+	// via is the driver that carried the audio.
+	via string
 	// bytes of 16-bit mono PCM the operator sent.
 	bytes int
 	// pcm is that audio, held only when it is being kept.
@@ -395,6 +451,7 @@ func (a *API) talkFinished(gctx *gin.Context, rec *talkRecord) {
 		"camera_id":   rec.cameraID,
 		"duration_ms": strconv.FormatInt(spoken.Milliseconds(), 10),
 		"audio_kept":  "false",
+		"via":         rec.via,
 	}
 	defer func() { a.emitMutationAudit(gctx, "camera.talk", "camera", rec.cameraID, attrs) }()
 	if a.EventsService == nil || a.Store == nil {

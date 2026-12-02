@@ -3,6 +3,7 @@ package api //nolint:revive
 import (
 	ctxpkg "context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/cameracred"
 	"github.com/bluenviron/mediamtx/internal/cameras"
+	"github.com/bluenviron/mediamtx/internal/camvendor"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/store"
@@ -51,13 +53,53 @@ func (f *fakeSpeaker) heard() (int, bool) {
 	return len(f.pcm), f.closed
 }
 
+// fakeDriver is a camera driver that can talk to the cameras whose
+// address contains `speaks`.
+type fakeDriver struct {
+	id, name string
+	makes    string // manufacturer it applies to; "" = every camera
+	speaks   string
+	speaker  *fakeSpeaker
+	down     bool // the camera cannot be asked
+	probes   int
+	t        *testing.T
+}
+
+func (d *fakeDriver) ID() string   { return d.id }
+func (d *fakeDriver) Name() string { return d.name }
+func (d *fakeDriver) Matches(manufacturer, _ string) bool {
+	return d.makes == "" || strings.EqualFold(d.makes, manufacturer)
+}
+
+func (d *fakeDriver) ProbeTalk(ctx ctxpkg.Context, cam camvendor.Camera) (talk.Info, error) {
+	d.probes++
+	if d.down {
+		return talk.Info{}, errors.New("the camera did not answer")
+	}
+	u, p, err := cam.Credentials(ctx)
+	require.NoError(d.t, err)
+	require.Equal(d.t, "admin:pw", u+":"+p, "the camera's credentials are used")
+	if d.speaks != "" && strings.Contains(cam.Host, d.speaks) {
+		return talk.Info{Codec: "PCMA", SampleRate: 8000}, nil
+	}
+	return talk.Info{}, camvendor.ErrUnsupported
+}
+
+func (d *fakeDriver) OpenTalk(_ ctxpkg.Context, cam camvendor.Camera) (camvendor.TalkSession, error) {
+	if d.speaks != "" && strings.Contains(cam.Host, d.speaks) {
+		return d.speaker, nil
+	}
+	return nil, camvendor.ErrUnsupported
+}
+
 type talkHarness struct {
 	srv     *httptestServerShim
 	st      *store.Store
 	speaker *fakeSpeaker
 	root    string
-	probes  int
-	api     *API
+	// onvif applies to every camera; acme only to cameras made by Acme.
+	onvif, acme *fakeDriver
+	api         *API
 	// closeAPI closes the API once, however often it is called.
 	closeAPI func()
 }
@@ -84,7 +126,15 @@ func newTalkHarness(t *testing.T) *talkHarness {
 		SourceURL: "rtsp://192.0.2.2/s", Enabled: true,
 	}, "admin", "pw"))
 
+	// An Acme camera whose loudspeaker only Acme's own API reaches.
+	require.NoError(t, svc.Insert(ctxpkg.Background(), &store.Camera{
+		ID: "cam-acme", Name: "acme", SourceType: "rtsp", Manufacturer: "Acme",
+		SourceURL: "rtsp://192.0.2.3/s", Enabled: true,
+	}, "admin", "pw"))
+
 	h := &talkHarness{speaker: &fakeSpeaker{}, st: st, root: filepath.Join(dir, "snapshots")}
+	h.onvif = &fakeDriver{id: "onvif", name: "ONVIF", speaks: "192.0.2.1", speaker: h.speaker, t: t}
+	h.acme = &fakeDriver{id: "acme", name: "Acme API", makes: "Acme", speaks: "192.0.2.3", speaker: h.speaker, t: t}
 	a := &API{
 		Address:        "localhost:9997",
 		ReadTimeout:    conf.Duration(10 * time.Second),
@@ -97,20 +147,7 @@ func newTalkHarness(t *testing.T) *talkHarness {
 		EventsService:  events.NewService(st.Events, st.EventRetention, nil, events.NewBus()),
 		Parent:         &testParent{},
 		EventMediaRoot: func() string { return h.root },
-		TalkProbeFn: func(_ ctxpkg.Context, rawURL string) (talk.Info, error) {
-			h.probes++
-			if strings.Contains(rawURL, "192.0.2.1") {
-				require.Contains(t, rawURL, "admin:pw@", "the camera's credentials are used")
-				return talk.Info{Codec: "PCMA", SampleRate: 8000}, nil
-			}
-			return talk.Info{}, talk.ErrNoBackChannel
-		},
-		TalkOpenFn: func(_ ctxpkg.Context, rawURL string) (TalkSession, error) {
-			if strings.Contains(rawURL, "192.0.2.1") {
-				return h.speaker, nil
-			}
-			return nil, talk.ErrNoBackChannel
-		},
+		Vendors:        camvendor.NewRegistry(h.onvif, h.acme),
 	}
 	require.NoError(t, a.Initialize())
 	h.api = a
@@ -163,20 +200,60 @@ func TestTalkSupport(t *testing.T) {
 
 	res, body := h.srv.do(t, http.MethodGet, "/v1/cameras/cam-bell/talk", "")
 	require.Equal(t, http.StatusOK, res.StatusCode, "%s", body)
-	require.JSONEq(t, `{"camera_id":"cam-bell","supported":true,"codec":"PCMA","sample_rate":8000}`, string(body))
+	require.JSONEq(t, `{"camera_id":"cam-bell","supported":true,"codec":"PCMA","sample_rate":8000,"via":"onvif"}`, string(body))
 
 	res, body = h.srv.do(t, http.MethodGet, "/v1/cameras/cam-mute/talk", "")
 	require.Equal(t, http.StatusOK, res.StatusCode)
-	require.JSONEq(t, `{"camera_id":"cam-mute","supported":false}`, string(body))
+	require.JSONEq(t, `{"camera_id":"cam-mute","supported":false,"detail":"ONVIF: not offered by the camera"}`, string(body))
 
 	// Answers are remembered: asking again does not go to the cameras.
-	asked := h.probes
+	asked := h.onvif.probes
 	h.srv.do(t, http.MethodGet, "/v1/cameras/cam-bell/talk", "")
 	h.srv.do(t, http.MethodGet, "/v1/cameras/cam-mute/talk", "")
-	require.Equal(t, asked, h.probes)
+	require.Equal(t, asked, h.onvif.probes)
 
 	res, _ = h.srv.do(t, http.MethodGet, "/v1/cameras/nope/talk", "")
 	require.Equal(t, http.StatusNotFound, res.StatusCode)
+}
+
+// A camera is asked through its maker's API before the standard one,
+// and talked to through whichever said yes.
+func TestTalkPrefersTheCamerasOwnDriver(t *testing.T) {
+	h := newTalkHarness(t)
+
+	res, body := h.srv.do(t, http.MethodGet, "/v1/cameras/cam-acme/talk", "")
+	require.Equal(t, http.StatusOK, res.StatusCode, "%s", body)
+	require.JSONEq(t, `{"camera_id":"cam-acme","supported":true,"codec":"PCMA","sample_rate":8000,"via":"acme"}`, string(body))
+	require.Zero(t, h.onvif.probes, "the standard is not tried once the maker's API said yes")
+
+	h.speak(t, "cam-acme", 0.5)
+	require.Eventually(t, func() bool { n, _ := h.speaker.heard(); return n == 8000 }, 3*time.Second, 20*time.Millisecond)
+
+	// Other makes never see Acme's driver.
+	h.srv.do(t, http.MethodGet, "/v1/cameras/cam-bell/talk", "")
+	require.Equal(t, 1, h.acme.probes)
+}
+
+// When the maker's API has no loudspeaker to offer, the standard gets
+// its turn; when a driver cannot ask the camera, that is said and not
+// remembered as a no.
+func TestTalkFallsBackAndExplains(t *testing.T) {
+	h := newTalkHarness(t)
+	h.acme.speaks = ""
+	res, body := h.srv.do(t, http.MethodGet, "/v1/cameras/cam-acme/talk", "")
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.JSONEq(t, `{"camera_id":"cam-acme","supported":false,"detail":"Acme API: not offered by the camera; ONVIF: not offered by the camera"}`, string(body))
+}
+
+func TestTalkDoesNotRememberACameraItCouldNotAsk(t *testing.T) {
+	h2 := newTalkHarness(t)
+	h2.onvif.down = true
+	_, body := h2.srv.do(t, http.MethodGet, "/v1/cameras/cam-mute/talk", "")
+	require.JSONEq(t, `{"camera_id":"cam-mute","supported":false,"detail":"ONVIF: the camera did not answer"}`, string(body))
+	h2.onvif.down = false
+	h2.onvif.speaks = "192.0.2.2"
+	_, body = h2.srv.do(t, http.MethodGet, "/v1/cameras/cam-mute/talk", "")
+	require.Contains(t, string(body), `"supported":true`, "asked again, because the first answer was not a no")
 }
 
 func TestTalkReachesTheSpeakerAndLeavesAnEvent(t *testing.T) {
@@ -247,15 +324,12 @@ func TestTalkKeepsAudioWhenAskedTo(t *testing.T) {
 func TestTalkRefusals(t *testing.T) {
 	h := newTalkHarness(t)
 
-	// A camera with no loudspeaker says so over the socket.
-	ws, res, err := websocket.DefaultDialer.Dial("ws://localhost:9997/v1/cameras/cam-mute/talk/stream", nil)
-	require.NoError(t, err)
+	// A camera with no loudspeaker is refused before any socket opens.
+	_, res, err := websocket.DefaultDialer.Dial("ws://localhost:9997/v1/cameras/cam-mute/talk/stream", nil)
+	require.Error(t, err)
+	require.Equal(t, http.StatusConflict, res.StatusCode)
 	res.Body.Close()
 	var msg struct{ Type, Message string }
-	require.NoError(t, ws.ReadJSON(&msg))
-	require.Equal(t, "error", msg.Type)
-	require.NotContains(t, msg.Message, "192.0.2", "errors never quote the camera's address")
-	ws.Close()
 
 	// One talker at a time.
 	first, res, err := websocket.DefaultDialer.Dial("ws://localhost:9997/v1/cameras/cam-bell/talk/stream", nil)

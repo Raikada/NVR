@@ -1,0 +1,312 @@
+// Package amcrest is the driver for Amcrest cameras and the Dahua
+// cameras they are built from, which share one HTTP API ("CGI").
+//
+// Capabilities: two-way audio (audio.cgi?action=postAudio).
+package amcrest
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/g711"
+
+	"github.com/bluenviron/mediamtx/internal/camvendor"
+	"github.com/bluenviron/mediamtx/internal/talk"
+	"github.com/bluenviron/mediamtx/internal/vendorevents/amcrestchannel"
+)
+
+const (
+	probeTimeout = 8 * time.Second
+	// The camera says nothing while it is happy to receive audio; an
+	// objection (401, 400, busy) comes at once.
+	answerWait   = 1200 * time.Millisecond
+	writeTimeout = 5 * time.Second
+	// The API wants a length up front for a stream with no known end.
+	// This is twenty minutes of G.711, four times the longest talk.
+	streamLength = 9999999
+	// Frames waiting for a slow camera before audio is dropped: ~2 s.
+	backlog = 100
+)
+
+// The camera plays G.711 A-law at 8 kHz on every model that has a
+// loudspeaker.
+var talkInfo = talk.Info{Codec: "PCMA", SampleRate: 8000}
+
+// Driver is the Amcrest / Dahua driver.
+type Driver struct{}
+
+// ID implements camvendor.Driver.
+func (*Driver) ID() string { return "amcrest" }
+
+// Name implements camvendor.Driver.
+func (*Driver) Name() string { return "Amcrest API" }
+
+// Matches implements camvendor.Driver.
+func (*Driver) Matches(manufacturer, _ string) bool {
+	return camvendor.MakeIs(manufacturer, "amcrest", "dahua")
+}
+
+var (
+	errUnreachable = errors.New("the camera's web service did not answer")
+	errCredentials = errors.New("the camera rejected the recorder's username or password")
+)
+
+// client is an HTTP client that signs in to the camera (digest).
+func client(ctx context.Context, cam camvendor.Camera, base http.RoundTripper) (*http.Client, error) {
+	if cam.Host == "" || cam.Credentials == nil {
+		return nil, camvendor.ErrUnsupported
+	}
+	username, password, err := cam.Credentials(ctx)
+	if err != nil {
+		return nil, errors.New("the camera's credentials could not be read")
+	}
+	return &http.Client{Transport: amcrestchannel.NewDigestTransport(username, password, base)}, nil
+}
+
+// get fetches one CGI page as text. ok is false when the camera has no
+// such page or refuses it, which on this API means "not on this model".
+func get(ctx context.Context, c *http.Client, host, pathAndQuery string) (body string, ok bool, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+pathAndQuery, nil)
+	if err != nil {
+		return "", false, errUnreachable
+	}
+	res, err := c.Do(req)
+	if err != nil {
+		return "", false, errUnreachable
+	}
+	defer res.Body.Close()
+	byts, _ := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+	switch {
+	case res.StatusCode == http.StatusUnauthorized:
+		return "", false, errCredentials
+	case res.StatusCode != http.StatusOK:
+		return "", false, nil
+	}
+	return string(byts), true, nil
+}
+
+// hasSpeaker asks the camera whether it has an audio output. Two pages
+// can say so; models differ in which they implement.
+func hasSpeaker(ctx context.Context, c *http.Client, host string) (bool, error) {
+	body, ok, err := get(ctx, c, host, "/cgi-bin/devAudioOutput.cgi?action=getCollect")
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		for _, line := range strings.Split(body, "\n") {
+			if v, found := strings.CutPrefix(strings.TrimSpace(line), "result="); found {
+				if n, convErr := strconv.Atoi(strings.TrimSpace(v)); convErr == nil && n > 0 {
+					return true, nil
+				}
+			}
+		}
+	}
+	body, ok, err = get(ctx, c, host, "/cgi-bin/configManager.cgi?action=getConfig&name=AudioOutputVolume")
+	if err != nil {
+		return false, err
+	}
+	return ok && strings.Contains(body, "AudioOutputVolume["), nil
+}
+
+// ProbeTalk implements camvendor.Talker.
+func (*Driver) ProbeTalk(ctx context.Context, cam camvendor.Camera) (talk.Info, error) {
+	c, err := client(ctx, cam, nil)
+	if err != nil {
+		return talk.Info{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	yes, err := hasSpeaker(ctx, c, cam.Host)
+	if err != nil {
+		return talk.Info{}, err
+	}
+	if !yes {
+		return talk.Info{}, camvendor.ErrUnsupported
+	}
+	return talkInfo, nil
+}
+
+// OpenTalk implements camvendor.Talker: one long POST of G.711 audio.
+func (*Driver) OpenTalk(ctx context.Context, cam camvendor.Camera) (camvendor.TalkSession, error) {
+	s := &session{frames: make(chan []byte, backlog), done: make(chan struct{})}
+	// The digest transport signs the request (answering the camera's
+	// 401 once); the session then sends it on a connection of its own,
+	// because the audio has to keep flowing with no response in sight.
+	c, err := client(ctx, cam, s)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		"http://"+cam.Host+"/cgi-bin/audio.cgi?action=postAudio&httptype=singlepart&channel=1", nil)
+	if err != nil {
+		return nil, errUnreachable
+	}
+	req.Header.Set("Content-Type", "Audio/G.711A")
+	res, err := c.Do(req)
+	if err != nil {
+		s.Close()
+		return nil, errUnreachable
+	}
+	res.Body.Close()
+	switch {
+	case res.StatusCode == http.StatusUnauthorized:
+		s.Close()
+		return nil, errCredentials
+	case res.StatusCode != http.StatusOK:
+		s.Close()
+		return nil, fmt.Errorf("the camera refused the audio (HTTP %d)", res.StatusCode)
+	}
+	return s, nil
+}
+
+// session is one talk. It is also the http.RoundTripper that puts the
+// signed request on the wire.
+type session struct {
+	frames chan []byte
+
+	mu     sync.Mutex
+	conn   net.Conn
+	closed bool
+	done   chan struct{}
+}
+
+// RoundTrip sends the request head and waits a moment for the camera to
+// object. An objection is returned as the response (the digest
+// transport answers a 401 and comes back here). Silence means the
+// camera is listening: audio starts flowing and a 200 is reported.
+func (s *session) RoundTrip(req *http.Request) (*http.Response, error) {
+	host := req.URL.Host
+	if req.URL.Port() == "" {
+		host = net.JoinHostPort(req.URL.Hostname(), "80")
+	}
+	conn, err := (&net.Dialer{Timeout: writeTimeout}).DialContext(req.Context(), "tcp", host)
+	if err != nil {
+		return nil, err
+	}
+	var head strings.Builder
+	fmt.Fprintf(&head, "POST %s HTTP/1.1\r\nHost: %s\r\n", req.URL.RequestURI(), req.URL.Host)
+	for _, k := range []string{"Authorization", "Content-Type"} {
+		if v := req.Header.Get(k); v != "" {
+			fmt.Fprintf(&head, "%s: %s\r\n", k, v)
+		}
+	}
+	fmt.Fprintf(&head, "Content-Length: %d\r\n\r\n", streamLength)
+	conn.SetWriteDeadline(time.Now().Add(writeTimeout)) //nolint:errcheck
+	if _, err = io.WriteString(conn, head.String()); err != nil {
+		conn.Close()
+		return nil, err
+	}
+
+	conn.SetReadDeadline(time.Now().Add(answerWait)) //nolint:errcheck
+	br := bufio.NewReader(conn)
+	if _, err = br.Peek(1); err == nil {
+		// The camera answered instead of listening.
+		conn.SetReadDeadline(time.Now().Add(writeTimeout)) //nolint:errcheck
+		res, readErr := http.ReadResponse(br, req)
+		if readErr != nil {
+			conn.Close()
+			return nil, readErr
+		}
+		io.Copy(io.Discard, io.LimitReader(res.Body, 64<<10)) //nolint:errcheck
+		res.Body.Close()
+		conn.Close()
+		res.Body = http.NoBody
+		return res, nil
+	}
+	var timeout net.Error
+	if !errors.As(err, &timeout) || !timeout.Timeout() {
+		conn.Close()
+		return nil, errors.New("the camera hung up")
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		conn.Close()
+		return nil, errors.New("closed")
+	}
+	s.conn = conn
+	s.mu.Unlock()
+	conn.SetReadDeadline(time.Time{}) //nolint:errcheck
+	go s.pump(conn)
+	go s.watch(conn, br)
+	return &http.Response{
+		StatusCode: http.StatusOK, Status: "200 OK",
+		Proto: "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+		Header: http.Header{}, Body: http.NoBody, Request: req,
+	}, nil
+}
+
+// pump writes queued audio to the camera until the talk ends.
+func (s *session) pump(conn net.Conn) {
+	for {
+		select {
+		case <-s.done:
+			return
+		case frame := <-s.frames:
+			conn.SetWriteDeadline(time.Now().Add(writeTimeout)) //nolint:errcheck
+			if _, err := conn.Write(frame); err != nil {
+				s.Close()
+				return
+			}
+		}
+	}
+}
+
+// watch ends the talk when the camera hangs up or answers after all.
+func (s *session) watch(conn net.Conn, br *bufio.Reader) {
+	br.Peek(1) //nolint:errcheck
+	s.Close()
+}
+
+// Info implements camvendor.TalkSession.
+func (*session) Info() talk.Info { return talkInfo }
+
+// Write implements camvendor.TalkSession.
+func (s *session) Write(pcm []byte) error {
+	n := len(pcm) / 2
+	if n == 0 {
+		return nil
+	}
+	// The G.711 encoder takes big-endian samples.
+	be := make([]byte, n*2)
+	for i := 0; i < n; i++ {
+		be[2*i], be[2*i+1] = pcm[2*i+1], pcm[2*i]
+	}
+	encoded, err := g711.Alaw(be).Marshal()
+	if err != nil {
+		return err
+	}
+	select {
+	case <-s.done:
+		return errors.New("the camera closed the audio channel")
+	case s.frames <- encoded:
+	default:
+		// The camera is not keeping up: drop audio rather than let it
+		// arrive late.
+	}
+	return nil
+}
+
+// Close implements camvendor.TalkSession.
+func (s *session) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.closed = true
+	close(s.done)
+	if s.conn != nil {
+		s.conn.Close()
+	}
+}

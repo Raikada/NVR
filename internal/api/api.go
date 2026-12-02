@@ -17,6 +17,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/auth"
 	"github.com/bluenviron/mediamtx/internal/cameracred"
 	"github.com/bluenviron/mediamtx/internal/cameras"
+	"github.com/bluenviron/mediamtx/internal/camvendor"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/discovery"
@@ -33,7 +34,6 @@ import (
 	"github.com/bluenviron/mediamtx/internal/retention"
 	"github.com/bluenviron/mediamtx/internal/schedule"
 	"github.com/bluenviron/mediamtx/internal/store"
-	"github.com/bluenviron/mediamtx/internal/talk"
 	"github.com/bluenviron/mediamtx/internal/web"
 )
 
@@ -129,10 +129,11 @@ type API struct {
 	NewPTZClientFn func(xaddr, username, password string) PTZController
 	RebootCameraFn func(ctx context.Context, xaddr, username, password string) (string, error)
 
-	// Two-way audio test seams, and what is remembered between requests.
-	TalkProbeFn func(ctx context.Context, rawURL string) (talk.Info, error)
-	TalkOpenFn  func(ctx context.Context, rawURL string) (TalkSession, error)
-	talk        talkState
+	// Vendors are the camera drivers (maker APIs, then standards).
+	// Nil means the ones the recorder ships with.
+	Vendors *camvendor.Registry
+	// talk is what two-way audio remembers between requests.
+	talk talkState
 
 	// EventMediaRoot is the directory event media (snapshots, talk
 	// audio) is written under. Nil disables keeping talk audio.
