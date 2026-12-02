@@ -2,6 +2,7 @@ package amcrest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/bluenviron/mediamtx/internal/camvendor"
+	"github.com/bluenviron/mediamtx/internal/talk"
 )
 
 // fakeCamera speaks enough of the Amcrest HTTP API to be talked to.
@@ -278,4 +280,49 @@ func TestTalkFollowsTheCamerasAudioSetting(t *testing.T) {
 	require.Equal(t, 8000, info.SampleRate)
 	require.Contains(t, info.Note, "AAC")
 	require.Contains(t, info.Note, "G.711A")
+}
+
+// backChannel stands in for the camera's RTSP back channel.
+type backChannel struct {
+	err    error
+	opened int
+}
+
+func (b *backChannel) ProbeTalk(context.Context, camvendor.Camera) (talk.Info, error) {
+	return talk.Info{Codec: "PCMA", SampleRate: 8000}, b.err
+}
+
+func (b *backChannel) OpenTalk(context.Context, camvendor.Camera) (camvendor.TalkSession, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	b.opened++
+	return &session{done: make(chan struct{})}, nil
+}
+
+// A camera with a back channel is talked to through it: the AD410 plays
+// an HTTP audio request only when all of it has arrived.
+func TestTalkPrefersTheBackChannel(t *testing.T) {
+	f := &fakeCamera{speaker: true}
+	live := &backChannel{}
+	d := &Driver{BackChannel: live}
+	cam := camFor(t, f, "pw")
+	info, err := d.ProbeTalk(context.Background(), cam)
+	require.NoError(t, err)
+	require.Equal(t, "PCMA", info.Codec)
+	s, err := d.OpenTalk(context.Background(), cam)
+	require.NoError(t, err)
+	s.Close()
+	require.Equal(t, 1, live.opened)
+	require.Zero(t, f.posts, "nothing is sent over HTTP")
+
+	// A back channel that could not be asked about is reported, not
+	// papered over with a request that may play nothing.
+	broken := errors.New("the camera did not answer over RTSP")
+	d = &Driver{BackChannel: &backChannel{err: broken}}
+	_, err = d.ProbeTalk(context.Background(), cam)
+	require.ErrorIs(t, err, broken)
+	_, err = d.OpenTalk(context.Background(), cam)
+	require.ErrorIs(t, err, broken)
+	require.Zero(t, f.posts)
 }

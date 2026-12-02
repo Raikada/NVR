@@ -1,8 +1,12 @@
 // Package amcrest is the driver for Amcrest cameras and the Dahua
 // cameras they are built from, which share one HTTP API ("CGI").
 //
-// Capabilities: recognising its own cameras (magicBox.cgi), two-way
-// audio (audio.cgi?action=postAudio).
+// Capabilities: recognising its own cameras (magicBox.cgi) and two-way
+// audio. Audio goes over the camera's RTSP back channel when it has
+// one, which plays as it arrives; the HTTP audio request
+// (audio.cgi?action=postAudio) is for models without. An AD410 was
+// found to play an HTTP request only once all of it had arrived, so
+// the open-ended one a live talk needs stays silent on it.
 package amcrest
 
 import (
@@ -21,6 +25,7 @@ import (
 	"github.com/bluenviron/mediacommon/v2/pkg/codecs/g711"
 
 	"github.com/bluenviron/mediamtx/internal/camvendor"
+	"github.com/bluenviron/mediamtx/internal/camvendor/generic"
 	"github.com/bluenviron/mediamtx/internal/talk"
 	"github.com/bluenviron/mediamtx/internal/vendorevents/amcrestchannel"
 )
@@ -81,7 +86,18 @@ func talkFormat(ctx context.Context, c *http.Client, host string) (format, error
 }
 
 // Driver is the Amcrest / Dahua driver.
-type Driver struct{}
+type Driver struct {
+	// BackChannel talks over the camera's RTSP back channel; nil means
+	// the standards driver.
+	BackChannel camvendor.Talker
+}
+
+func (d *Driver) backChannel() camvendor.Talker {
+	if d.BackChannel != nil {
+		return d.BackChannel
+	}
+	return &generic.Driver{}
+}
 
 // ID implements camvendor.Driver.
 func (*Driver) ID() string { return "amcrest" }
@@ -193,7 +209,14 @@ func hasSpeaker(ctx context.Context, c *http.Client, host string) (bool, error) 
 }
 
 // ProbeTalk implements camvendor.Talker.
-func (*Driver) ProbeTalk(ctx context.Context, cam camvendor.Camera) (talk.Info, error) {
+func (d *Driver) ProbeTalk(ctx context.Context, cam camvendor.Camera) (talk.Info, error) {
+	// A camera that offers a back channel is talked to through it. One
+	// that could not be asked is an error, not a reason to fall back:
+	// the HTTP request cannot be heard failing.
+	info, err := d.backChannel().ProbeTalk(ctx, cam)
+	if err == nil || !errors.Is(err, camvendor.ErrUnsupported) {
+		return info, err
+	}
 	c, err := client(ctx, cam, nil)
 	if err != nil {
 		return talk.Info{}, err
@@ -214,8 +237,13 @@ func (*Driver) ProbeTalk(ctx context.Context, cam camvendor.Camera) (talk.Info, 
 	return f.info, nil
 }
 
-// OpenTalk implements camvendor.Talker: one long POST of G.711 audio.
-func (*Driver) OpenTalk(ctx context.Context, cam camvendor.Camera) (camvendor.TalkSession, error) {
+// OpenTalk implements camvendor.Talker: the back channel when the
+// camera has one, otherwise one long POST of G.711 audio.
+func (d *Driver) OpenTalk(ctx context.Context, cam camvendor.Camera) (camvendor.TalkSession, error) {
+	live, err := d.backChannel().OpenTalk(ctx, cam)
+	if err == nil || !errors.Is(err, camvendor.ErrUnsupported) {
+		return live, err
+	}
 	s := &session{frames: make(chan []byte, backlog), done: make(chan struct{})}
 	// The digest transport signs the requests; the session puts the
 	// audio request on a connection of its own, because the audio has

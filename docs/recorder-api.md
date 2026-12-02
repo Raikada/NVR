@@ -100,16 +100,26 @@ the camera's address or credentials.
 **How the audio reaches the camera.** Through the first of the
 camera's drivers that says it can, held only while someone is talking:
 
-- `amcrest` (cameras reporting Amcrest or Dahua as manufacturer): one
-  long `POST /cgi-bin/audio.cgi?action=postAudio&httptype=singlepart&channel=1`
-  to the camera's web service with digest auth. The body follows the
+- `amcrest` (cameras that report, or are found to be, Amcrest or
+  Dahua): the camera's RTSP back channel when it offers one (see
+  `onvif` below), because that plays audio as it arrives. If the back
+  channel could not be asked about, that is the error; nothing else is
+  tried. Only a camera without a back channel gets the HTTP request:
+  one long `POST /cgi-bin/audio.cgi?action=postAudio&httptype=singlepart&channel=1`
+  to the camera's web service with digest auth. Its body follows the
   camera's own audio encoding when that is G.711 A-law or mu-law (8 or
   16 kHz); otherwise G.711 A-law at 8 kHz is sent and `detail` names
-  the setting to change if nothing is heard. Whether the camera has a loudspeaker is read from
-  `devAudioOutput.cgi?action=getCollect`, else `AudioOutputVolume`.
+  the setting to change if nothing is heard. Whether the camera has a
+  loudspeaker is read from `devAudioOutput.cgi?action=getCollect`, else
+  `AudioOutputVolume`. An AD410 doorbell was found to play an HTTP
+  audio request only once the whole request had arrived, so the
+  open-ended request stays silent on it; it is talked to over its back
+  channel.
 - `onvif` (every camera, tried last): a separate RTSP session to the
   camera's stream URL with `Require: www.onvif.org/ver20/backchannel`,
-  set up for the back channel only. G.711 A-law or mu-law mono.
+  set up for the back channel only. G.711 A-law or mu-law mono. When
+  the RTSP exchange fails, `detail` carries the cause with the
+  camera's credentials struck out.
 
 The session that ingests and records the camera is not involved.
 
