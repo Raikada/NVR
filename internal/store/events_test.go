@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -291,3 +292,45 @@ func TestEvents_CountByCameraSince(t *testing.T) {
 
 // Used to keep fmt import alive even if other tests are pruned.
 var _ = fmt.Sprintf
+
+// Ids are random, so "newest first" has to come from the time the
+// event occurred, page after page.
+func TestEvents_ListIsNewestFirstByTime(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	if err := s.Cameras.Insert(ctx, &Camera{ID: "cam-order", Name: "order", SourceType: "rtsp", SourceURL: "rtsp://192.0.2.1/s", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	// Ids deliberately run against time.
+	ids := []string{"e", "a", "d", "b", "c", "f", "0"}
+	for i, id := range ids {
+		at := base.Add(time.Duration(i) * time.Minute)
+		err := s.Events.Insert(ctx, &Event{
+			ID: id, CameraID: "cam-order", TypeID: "motion", Source: "test",
+			OccurredAt: at, ReceivedAt: at, Severity: "info", ExpiresAt: at.Add(24 * time.Hour),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		evs, next, err := s.Events.List(ctx, ListEventsFilter{CameraIDs: []string{"cam-order"}, Limit: 3, Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range evs {
+			got = append(got, e.ID)
+		}
+		if next == "" {
+			break
+		}
+		cursor = next
+	}
+	want := "0 f c b d a e"
+	if strings.Join(got, " ") != want {
+		t.Errorf("order: got %q, want %q", strings.Join(got, " "), want)
+	}
+}

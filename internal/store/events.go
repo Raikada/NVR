@@ -33,7 +33,7 @@ type ListEventsFilter struct {
 	To        time.Time // zero = unbounded
 	MinSev    string    // empty = any
 	OnlyUnack bool
-	Cursor    string // last seen id (UUIDv7 sortable)
+	Cursor    string // id of the last event seen
 	Limit     int    // capped at 500
 }
 
@@ -84,8 +84,9 @@ func (r *EventsRepo) GetByID(ctx context.Context, id string) (*Event, error) {
 	return e, err
 }
 
-// List returns events matching filter, paginated by id DESC. Returns
-// the page and the next cursor (id of last row, or "" if no more).
+// List returns events matching filter, newest first by when they
+// occurred (ids are random and say nothing about time). Returns the
+// page and the next cursor (id of last row, or "" if no more).
 func (r *EventsRepo) List(ctx context.Context, f ListEventsFilter) ([]*Event, string, error) {
 	limit := f.Limit
 	if limit <= 0 {
@@ -134,10 +135,12 @@ func (r *EventsRepo) List(ctx context.Context, f ListEventsFilter) ([]*Event, st
 		sb.WriteString(" AND acknowledged_at IS NULL")
 	}
 	if f.Cursor != "" {
-		sb.WriteString(" AND id < ?")
-		args = append(args, f.Cursor)
+		// Everything after the cursor's event in (occurred_at, id) order.
+		sb.WriteString(` AND (occurred_at < (SELECT occurred_at FROM events WHERE id = ?)
+			OR (occurred_at = (SELECT occurred_at FROM events WHERE id = ?) AND id < ?))`)
+		args = append(args, f.Cursor, f.Cursor, f.Cursor)
 	}
-	sb.WriteString(" ORDER BY id DESC LIMIT ?")
+	sb.WriteString(" ORDER BY occurred_at DESC, id DESC LIMIT ?")
 	args = append(args, limit)
 
 	rows, err := r.db.QueryContext(ctx, sb.String(), args...)
