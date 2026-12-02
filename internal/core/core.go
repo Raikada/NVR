@@ -1159,6 +1159,8 @@ func (p *Core) createResources(initial bool) error {
 			// SP4: media URL signer (key lives in the identity dir).
 			Signer: p.mediaSigner,
 
+			EventMediaRoot: snapshotRootFn(p.localAuthStore, p.conf.PathDefaults.RecordPath),
+
 			// Same-origin media proxy so the (typically HTTPS) console
 			// reaches the plain-HTTP media listeners without mixed
 			// content. Only wired for unencrypted local listeners.

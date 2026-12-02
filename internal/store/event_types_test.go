@@ -24,9 +24,9 @@ func TestEventTypes_SeededRowsExist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	// 12 foundation types + bookmark (Phase A B3).
-	if len(all) != 13 {
-		t.Errorf("expected 13 seeded types; got %d", len(all))
+	// 12 foundation types + bookmark (Phase A B3) + talk.
+	if len(all) != 14 {
+		t.Errorf("expected 14 seeded types; got %d", len(all))
 	}
 }
 

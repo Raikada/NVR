@@ -1,6 +1,9 @@
 package httpp
 
 import (
+	"bufio"
+	"errors"
+	"net"
 	"net/http"
 	"time"
 )
@@ -36,6 +39,22 @@ func (w *writeTimeoutWriter) Flush() {
 		w.rc.SetWriteDeadline(time.Now().Add(w.timeout)) //nolint:errcheck
 		f.Flush()
 	}
+}
+
+// Hijack forwards to the underlying writer so a handler can take the
+// connection over for a WebSocket. The deadlines the server set for the
+// HTTP exchange are cleared; the handler sets its own from here on.
+func (w *writeTimeoutWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.w.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("connection cannot be hijacked")
+	}
+	conn, rw, err := h.Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	conn.SetDeadline(time.Time{}) //nolint:errcheck
+	return conn, rw, nil
 }
 
 // apply write deadline before every Write() call.

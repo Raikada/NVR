@@ -1,8 +1,11 @@
 package httpp
 
 import (
+	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 
@@ -41,6 +44,19 @@ func (w *loggerWriter) Flush() {
 	if f, ok := w.w.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// Hijack forwards to the underlying writer so a handler can take the
+// connection over for a WebSocket (/v1/cameras/:id/talk/stream).
+func (w *loggerWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	h, ok := w.w.(http.Hijacker)
+	if !ok {
+		return nil, nil, errors.New("connection cannot be hijacked")
+	}
+	if w.status == 0 {
+		w.status = http.StatusSwitchingProtocols
+	}
+	return h.Hijack()
 }
 
 func (w *loggerWriter) dump() string {

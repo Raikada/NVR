@@ -37,6 +37,9 @@ type eventDBWire struct {
 	ExpiresAt      time.Time       `json:"expires_at"`
 	SnapshotURL    string          `json:"snapshot_url,omitempty"`
 	ThumbnailURL   string          `json:"thumbnail_url,omitempty"`
+	// AudioURL is what the operator said, on a `talk` event recorded
+	// while talk_record_audio was on.
+	AudioURL string `json:"audio_url,omitempty"`
 	ClipID         string          `json:"clip_id,omitempty"`
 }
 
@@ -69,6 +72,8 @@ func (a *API) eventDBWireFromRow(ctx *gin.Context, ev *events.Event) eventDBWire
 					w.SnapshotURL = u
 				case "thumb":
 					w.ThumbnailURL = u
+				case talkAudioKind:
+					w.AudioURL = u
 				}
 			}
 		}

@@ -51,6 +51,7 @@ var systemSettingsAllowList = map[string]struct{}{
 	"cloud_endpoint":                  {},
 	"snapshot_root":                   {},
 	"clip_root":                       {},
+	"talk_record_audio":               {},
 }
 
 func (a *API) registerV1SystemEndpoints(r gin.IRouter) {

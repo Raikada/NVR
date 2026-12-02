@@ -66,3 +66,54 @@ This document is the recorder-side overview; the spec is the contract.
 - Versioning: how non-additive contract changes are rolled out
   (header, path, or content negotiation — TBD with the platform API
   contracts).
+
+## Two-way audio (talk)
+
+Speaking through a camera's loudspeaker. Implemented in
+`internal/api/api_v1_talk.go` and `internal/talk`. Not yet in
+`api/openapi.yaml` (none of the `/v1/cameras/:id/…` client endpoints
+are) and not yet in the platform docs.
+
+| Endpoint | Permission | What |
+|---|---|---|
+| `GET /v1/cameras/:id/talk` | `camera.talk` | `{camera_id, supported, codec?, sample_rate?}`. Asks the camera whether it offers an ONVIF audio back channel; the answer is remembered (10 min yes, 2 min no). |
+| `GET /v1/cameras/:id/talk/stream` | `camera.talk` | WebSocket carrying the operator's voice. |
+
+`camera.talk` is granted to the admin and operator roles.
+
+**Stream protocol.** A browser cannot set headers on a WebSocket, so
+this route, like `/v1/events/stream`, also accepts the bearer token as
+`?access_token=`. After the upgrade:
+
+- server → `{"type":"ready","codec":"PCMA","sample_rate":8000}`
+- client → binary frames of signed 16-bit little-endian mono PCM at
+  `sample_rate`
+- server → `{"type":"error","message":"…"}` or
+  `{"type":"ended","reason":"time_limit"}` before closing
+
+One talker per camera (a second gets `409`). A talk ends after 15 s
+without audio and after 5 minutes at most. Error messages never contain
+the camera's address or credentials.
+
+**How the audio reaches the camera.** A separate RTSP session to the
+camera's own stream URL with `Require: www.onvif.org/ver20/backchannel`,
+set up for the back channel only and held only while someone is
+talking. G.711 (A-law or mu-law) mono is supported. The session that
+ingests and records the camera is not involved.
+
+**What a talk leaves behind.**
+
+- An event of type `talk` on the camera (`source: "user"`), with
+  `payload: {user_id, duration_ms, audio}`. Retention is per type like
+  any other event (seeded at 90 days). Talks under 300 ms leave nothing.
+- An audit entry, action `camera.talk`.
+- When the system setting `talk_record_audio` is `"true"` (default
+  `"false"`): the operator's audio as a WAV file beside the event's
+  snapshots, `<snapshot root>/<camera name>/<date>/<event id>-talk.wav`,
+  recorded as an `event_snapshots` row of kind `audio`. The event then
+  carries `audio_url` (signed, `/v1/media/snapshots/:event_id/audio`),
+  and the file is removed with the event when it expires.
+
+Only the operator's side is kept. What the camera's microphone heard is
+in the camera's footage, if the camera is recording; talking does not
+start a recording on a camera whose policy is off.

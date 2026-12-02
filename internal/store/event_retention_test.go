@@ -70,8 +70,8 @@ func TestEventRetention_List(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
-	// 7 foundation rows + bookmark (Phase A B3).
-	if len(got) != 8 {
+	// 7 foundation rows + bookmark (Phase A B3) + talk.
+	if len(got) != 9 {
 		t.Errorf("list count: %d", len(got))
 	}
 }

@@ -78,8 +78,8 @@ func (a *API) verifySignedRequest(ctx *gin.Context, path string) bool {
 func (a *API) onV1MediaSnapshot(ctx *gin.Context) {
 	eventID := ctx.Param("event_id")
 	kind := ctx.Param("kind")
-	if kind != "full" && kind != "thumb" {
-		a.writeError(ctx, http.StatusBadRequest, errors.New("kind must be full or thumb"))
+	if kind != "full" && kind != "thumb" && kind != talkAudioKind {
+		a.writeError(ctx, http.StatusBadRequest, errors.New("kind must be full, thumb or audio"))
 		return
 	}
 	path := "/v1/media/snapshots/" + eventID + "/" + kind
@@ -96,6 +96,9 @@ func (a *API) onV1MediaSnapshot(ctx *gin.Context) {
 		return
 	}
 	ctx.Header("Cache-Control", "private, max-age=300")
+	if kind == talkAudioKind {
+		ctx.Header("Content-Type", "audio/wav")
+	}
 	ctx.File(row.Path)
 }
 

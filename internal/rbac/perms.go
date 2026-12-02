@@ -47,7 +47,9 @@ const (
 
 	// Phase A B5 surfaces, declared with the role work (B2) so the
 	// role sets reference real constants.
-	PermCameraPTZ    Permission = "camera.ptz"
+	PermCameraPTZ Permission = "camera.ptz"
+	// PermCameraTalk allows speaking through a camera's loudspeaker.
+	PermCameraTalk   Permission = "camera.talk"
 	PermCameraReboot Permission = "camera.reboot"
 
 	// camera_group.* — new in foundation.
@@ -162,7 +164,7 @@ var allPermissions = []Permission{
 	PermNotificationTargetDelete, PermNotificationTargetTest,
 	PermNotificationSubscriptionList, PermNotificationSubscriptionCreate, PermNotificationSubscriptionDelete,
 	PermNotificationOutboxList, PermNotificationOutboxRetry,
-	PermCameraPTZ, PermCameraReboot,
+	PermCameraPTZ, PermCameraReboot, PermCameraTalk,
 	PermClipCreate, PermClipList, PermClipRead, PermClipDelete, PermClipDownload,
 	PermStorageList, PermStorageRead,
 	PermUserList, PermUserRead, PermUserCreate, PermUserUpdate, PermUserDelete,
@@ -194,7 +196,7 @@ var viewerPermissions = []Permission{
 // operatorExtras are the day-to-day actions an operator has beyond a
 // viewer: acknowledge, export, PTZ. No configuration mutation.
 var operatorExtras = []Permission{
-	PermEventAck, PermClipCreate, PermClipDownload, PermCameraPTZ,
+	PermEventAck, PermClipCreate, PermClipDownload, PermCameraPTZ, PermCameraTalk,
 }
 
 // auditPermissions is the compliance subset: logs and metadata reads,

@@ -33,6 +33,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/retention"
 	"github.com/bluenviron/mediamtx/internal/schedule"
 	"github.com/bluenviron/mediamtx/internal/store"
+	"github.com/bluenviron/mediamtx/internal/talk"
 	"github.com/bluenviron/mediamtx/internal/web"
 )
 
@@ -127,6 +128,15 @@ type API struct {
 	// Phase A B5 test seams: PTZ client + reboot call injection.
 	NewPTZClientFn func(xaddr, username, password string) PTZController
 	RebootCameraFn func(ctx context.Context, xaddr, username, password string) (string, error)
+
+	// Two-way audio test seams, and what is remembered between requests.
+	TalkProbeFn func(ctx context.Context, rawURL string) (talk.Info, error)
+	TalkOpenFn  func(ctx context.Context, rawURL string) (TalkSession, error)
+	talk        talkState
+
+	// EventMediaRoot is the directory event media (snapshots, talk
+	// audio) is written under. Nil disables keeping talk audio.
+	EventMediaRoot func() string
 
 	// Same-origin media proxy targets ("host:port" of the local HLS /
 	// playback listeners). Empty disables the respective proxy. See
@@ -264,6 +274,9 @@ func (a *API) Initialize() error {
 
 	// Phase A B5: PTZ + camera reboot.
 	a.registerV1PTZ(group)
+
+	// Two-way audio: talk to a camera's loudspeaker.
+	a.registerV1Talk(group)
 
 	// Phase A B6: camera stats + per-user UI prefs.
 	a.registerV1StatsPrefs(group)
@@ -480,6 +493,7 @@ func (a *API) Initialize() error {
 // Close closes the API.
 func (a *API) Close() {
 	a.Log(logger.Info, "listener is closing")
+	a.talk.hangUp()
 	a.httpServer.Close()
 }
 
@@ -580,7 +594,9 @@ func (a *API) middlewareAuth(ctx *gin.Context) {
 	// the SSE route — and ONLY that route — accepts the bearer token
 	// as ?access_token=. Promote it into the header before the normal
 	// credential extraction; all other routes stay header/cookie-only.
-	if ctx.Request.URL.Path == "/v1/events/stream" &&
+	// A browser WebSocket has the same limitation, so a camera's talk
+	// stream takes the token the same way.
+	if (ctx.Request.URL.Path == "/v1/events/stream" || isTalkStreamPath(ctx.Request.URL.Path)) &&
 		ctx.Request.Header.Get("Authorization") == "" {
 		if qt := ctx.Query("access_token"); qt != "" {
 			ctx.Request.Header.Set("Authorization", "Bearer "+qt)
