@@ -270,7 +270,7 @@ func (a *API) talkResolve(ctx context.Context, cam camvendor.Camera) talkProbeRe
 		cancel()
 		switch {
 		case err == nil:
-			r := talkProbeResult{info: info, ok: true, via: d.ID(), at: time.Now()}
+			r := talkProbeResult{info: info, ok: true, via: d.ID(), detail: info.Note, at: time.Now()}
 			a.talk.remember(cam.ID, r)
 			a.Log(logger.Info, "camera %s can be talked to through %s", cam.ID, d.Name())
 			return r
@@ -300,7 +300,8 @@ type talkWire struct {
 	SampleRate int    `json:"sample_rate,omitempty"`
 	// Via is the driver that reaches the loudspeaker: "amcrest", "onvif".
 	Via string `json:"via,omitempty"`
-	// Detail says why not, per driver asked. For people, not programs.
+	// Detail says why not, per driver asked; or, when supported, what
+	// to know about this camera. For people, not programs.
 	Detail string `json:"detail,omitempty"`
 }
 

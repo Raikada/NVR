@@ -23,6 +23,8 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/camerahealth"
 	"github.com/bluenviron/mediamtx/internal/cameras"
+	"github.com/bluenviron/mediamtx/internal/camvendor"
+	"github.com/bluenviron/mediamtx/internal/camvendor/drivers"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/mediasign"
@@ -508,12 +510,34 @@ func (a *pathListerAdapter) ListPaths(_ context.Context) ([]camerahealth.PathSna
 // services live on their default port, not the RTSP port), the
 // capability probe's events XAddr, and a late-bound credentials
 // closure so plaintext never sits in a struct field.
+// camVendors are the camera drivers, shared by everything that needs
+// to know what a camera is: the registry remembers what it learns
+// about cameras whose record names no make.
+var camVendors = drivers.Default()
+
+// makeOf is the camera's make: what its record says, else what the
+// drivers have learnt by asking it (which may be nothing yet).
+func makeOf(cam *store.Camera) string {
+	if strings.TrimSpace(cam.Manufacturer) != "" {
+		return cam.Manufacturer
+	}
+	return camVendors.LearntMake(cam.ID)
+}
+
+// identifyForEvents asks an unrecorded camera for its make, for the
+// vendor event manager.
+func identifyForEvents(ctx context.Context, cc vendorevents.ChannelCamera) string {
+	return camVendors.Identified(ctx, camvendor.Camera{
+		ID: cc.ID, Host: cc.Host, Credentials: cc.Credentials,
+	}).Manufacturer
+}
+
 func vendorChannelResolver(st *store.Store, camerasService *cameras.Service) vendorevents.Resolver {
 	return func(cam *store.Camera) vendorevents.ChannelCamera {
 		cc := vendorevents.ChannelCamera{
 			ID:           cam.ID,
 			Name:         cam.Name,
-			Manufacturer: cam.Manufacturer,
+			Manufacturer: makeOf(cam),
 			OnvifXAddr:   cam.OnvifXAddr,
 			Channel:      cam.EventChannel,
 		}
@@ -560,7 +584,7 @@ func snapshotCameraResolver(st *store.Store, camerasService *cameras.Service) sn
 		info := snapshots.CameraInfo{
 			ID:      cam.ID,
 			Name:    cam.Name,
-			Channel: vendorevents.SelectChannel(cam.EventChannel, cam.Manufacturer, cam.OnvifXAddr),
+			Channel: vendorevents.SelectChannel(cam.EventChannel, makeOf(cam), cam.OnvifXAddr),
 		}
 		if u, err := url.Parse(cam.SourceURL); err == nil {
 			info.Host = u.Hostname()

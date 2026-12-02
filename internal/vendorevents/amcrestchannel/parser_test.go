@@ -67,6 +67,7 @@ func TestMapEvent(t *testing.T) {
 		{"CallNoAnswered", "Pulse", "doorbell", true},
 		{"_DoTalkAction_", "Invite", "doorbell", true},
 		{"Invite", "Start", "doorbell", true},
+		{"CallNoAnswered", "Stop", "", false},
 		{"Heartbeat", "", "", false},
 		{"StorageFailure", "Start", "", false},
 	}
@@ -79,4 +80,15 @@ func TestMapEvent(t *testing.T) {
 			}
 		})
 	}
+}
+
+// What one press of an AD410's button really sends (taken from a
+// recorder's event log): only the call starting is the press.
+func TestDoorbellCallEndIsNotAPress(t *testing.T) {
+	invite := &cgiEvent{Code: "_DoTalkAction_", Action: "Pulse", DataJSON: `{"Action":"Invite","CallID":"1","CallSrcMask":4}`}
+	hangup := &cgiEvent{Code: "_DoTalkAction_", Action: "Pulse", DataJSON: `{"Action":"Hangup","CallID":"1","HangupReason":"HangupByPhone"}`}
+	_, emit := mapEvent(invite)
+	require.True(t, emit)
+	_, emit = mapEvent(hangup)
+	require.False(t, emit)
 }

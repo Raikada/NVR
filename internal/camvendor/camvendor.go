@@ -181,6 +181,15 @@ func (r *Registry) Identified(ctx context.Context, cam Camera) Camera {
 	return cam
 }
 
+// LearntMake returns the make Identified found for a camera whose
+// record has none, or "" when it has not been found (yet). It does not
+// ask the camera.
+func (r *Registry) LearntMake(cameraID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.learnt[cameraID].manufacturer
+}
+
 // ByID finds a driver by its ID, or returns nil.
 func (r *Registry) ByID(id string) Driver {
 	for _, d := range r.vendors {

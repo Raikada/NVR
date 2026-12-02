@@ -164,3 +164,36 @@ func TestManagerDisabledCameraNotStarted(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	require.Equal(t, 0, f.startCount("cam-3"))
 }
+
+// A camera added by its stream URL has no make on record. Asked what
+// it is, an Amcrest gets the Amcrest channel (which is where doorbell
+// presses come from) instead of none at all.
+func TestManager_IdentifiesCamerasWithNoMakeOnRecord(t *testing.T) {
+	onvif, amcrest := newTrackingFactory(), newTrackingFactory()
+	doorbell := amcrestCam("bell", "doorbell")
+	doorbell.Manufacturer = ""
+	other := amcrestCam("other", "other")
+	other.Manufacturer = ""
+	lister := &staticLister{cams: []*store.Camera{doorbell, other}}
+	bus := cameras.NewBus()
+	m := NewManager(lister, bus, map[string]AdapterFactory{
+		"amcrest": amcrest.factory(),
+		"onvif":   onvif.factory(),
+	}, &recordingSink{}, nil, defaultResolve, nil)
+	m.Identify = func(_ context.Context, cam ChannelCamera) string {
+		if cam.ID == "bell" {
+			return "Amcrest"
+		}
+		return ""
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go m.Run(ctx)
+
+	require.Eventually(t, func() bool { return amcrest.isLive("bell") }, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	require.False(t, amcrest.isLive("other"), "a camera that is not one of ours stays as it was")
+	require.False(t, onvif.isLive("other"))
+	require.False(t, onvif.isLive("bell"))
+}

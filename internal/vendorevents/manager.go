@@ -2,6 +2,7 @@ package vendorevents
 
 import (
 	"context"
+	"strings"
 	"sync"
 
 	"github.com/bluenviron/mediamtx/internal/cameras"
@@ -32,6 +33,11 @@ type Manager struct {
 	touch     Toucher
 	resolve   Resolver
 	logger    logger.Writer
+
+	// Identify, when set, is asked for the make of a camera whose
+	// record has none, so that it gets its maker's channel. It may take
+	// a few seconds and returns "" when the make cannot be told.
+	Identify func(ctx context.Context, cam ChannelCamera) string
 
 	mu      sync.Mutex
 	running map[string]runningEntry // camera id → live channel
@@ -101,13 +107,12 @@ func (m *Manager) reconcile(ctx context.Context, cam *store.Camera, restart bool
 
 	cc := m.resolve(cam)
 	channel := SelectChannel(cc.Channel, cc.Manufacturer, cc.OnvifXAddr)
-	if !cam.Enabled || channel == "none" {
+	// A camera added by its stream URL has no make on record; asking it
+	// may turn "ONVIF or nothing" into its maker's channel.
+	override := strings.ToLower(strings.TrimSpace(cc.Channel))
+	ask := m.Identify != nil && strings.TrimSpace(cc.Manufacturer) == "" && (override == "" || override == "auto")
+	if !cam.Enabled || (channel == "none" && !ask) {
 		m.stop(cam.ID)
-		return
-	}
-	factory, ok := m.factories[channel]
-	if !ok {
-		m.log("camera %s: no factory for channel %q", cam.ID, channel)
 		return
 	}
 
@@ -124,6 +129,21 @@ func (m *Manager) reconcile(ctx context.Context, cam *store.Camera, restart bool
 
 	go func() {
 		defer m.clearEntry(cam.ID, gen, cancel)
+		if ask {
+			if found := m.Identify(subCtx, cc); found != "" {
+				cc.Manufacturer = found
+				channel = SelectChannel(cc.Channel, cc.Manufacturer, cc.OnvifXAddr)
+				m.log("camera %s identified as %s: using the %s event channel", cam.ID, found, channel)
+			}
+		}
+		if channel == "none" {
+			return
+		}
+		factory, ok := m.factories[channel]
+		if !ok {
+			m.log("camera %s: no factory for channel %q", cam.ID, channel)
+			return
+		}
 		adapter, err := factory(subCtx, cc)
 		if err != nil {
 			m.log("camera %s channel %s: %v", cam.ID, channel, err)

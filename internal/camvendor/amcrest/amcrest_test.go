@@ -2,6 +2,7 @@ package amcrest
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,12 @@ type fakeCamera struct {
 	speaker bool
 	// volumeOnly: the model answers the volume page but not getCollect.
 	volumeOnly bool
+	// encoding is the camera's own audio setting; "" = G.711A at 8 kHz.
+	encoding  string
+	frequency int
+	// patient: like some cameras, read the whole upload before
+	// objecting to a request that is not signed.
+	unsignedPosts int
 
 	mu    sync.Mutex
 	heard []byte
@@ -31,6 +38,11 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Digest: challenge once, then accept the signed request.
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(auth, `Digest username="admin"`) || !strings.Contains(auth, `response="`) {
+		if r.Method == http.MethodPost {
+			f.mu.Lock()
+			f.unsignedPosts++
+			f.mu.Unlock()
+		}
 		w.Header().Set("WWW-Authenticate", `Digest realm="Login to cam", qop="auth", nonce="abc123", opaque="x"`)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -50,6 +62,15 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			io.WriteString(w, "result=0\r\n") //nolint:errcheck
 		}
+	case r.URL.Path == "/cgi-bin/configManager.cgi" && r.URL.Query().Get("name") == "Encode":
+		enc, freq := f.encoding, f.frequency
+		if enc == "" {
+			enc = "G.711A"
+		}
+		if freq == 0 {
+			freq = 8000
+		}
+		fmt.Fprintf(w, "table.Encode[0].MainFormat[0].Audio.Compression=%s\r\ntable.Encode[0].MainFormat[0].Audio.Frequency=%d\r\ntable.Encode[0].MainFormat[0].AudioEnable=true\r\n", enc, freq)
 	case r.URL.Path == "/cgi-bin/configManager.cgi":
 		if f.speaker {
 			io.WriteString(w, "table.AudioOutputVolume[0]=80\r\n") //nolint:errcheck
@@ -153,7 +174,8 @@ func TestTalkStreamsALawToTheCamera(t *testing.T) {
 		"one A-law byte per sample reaches the camera")
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	require.Equal(t, 1, f.posts, "the signed request is sent once; the challenge is not counted")
+	require.Equal(t, 1, f.posts, "the audio request is sent once")
+	require.Zero(t, f.unsignedPosts, "and never unsigned: a camera may swallow that in silence")
 	require.Equal(t, "Audio/G.711A", f.ctype)
 	require.Equal(t, byte(0xd5), f.heard[0], "A-law silence")
 	require.Equal(t, byte(0xaa), f.heard[len(f.heard)-1], "A-law full scale")
@@ -225,4 +247,35 @@ func TestRegistryIdentifiesUnknownCameras(t *testing.T) {
 	gone := camFor(t, f, "pw")
 	gone.ID, gone.Manufacturer, gone.Host = "other", "", "127.0.0.1:1"
 	require.Empty(t, reg.Identified(context.Background(), gone).Manufacturer)
+}
+
+// The camera plays what it is sent as its own audio encoding, so the
+// driver follows that setting where it can and says so where it cannot.
+func TestTalkFollowsTheCamerasAudioSetting(t *testing.T) {
+	d := &Driver{}
+	ctx := context.Background()
+
+	mu := &fakeCamera{speaker: true, encoding: "G.711Mu", frequency: 16000}
+	cam := camFor(t, mu, "pw")
+	info, err := d.ProbeTalk(ctx, cam)
+	require.NoError(t, err)
+	require.Equal(t, "PCMU", info.Codec)
+	require.Equal(t, 16000, info.SampleRate)
+	require.Empty(t, info.Note)
+	s, err := d.OpenTalk(ctx, cam)
+	require.NoError(t, err)
+	defer s.Close()
+	require.NoError(t, s.Write(make([]byte, 320)))
+	require.Eventually(t, func() bool { return mu.heardBytes() == 160 }, 3*time.Second, 10*time.Millisecond)
+	mu.mu.Lock()
+	require.Equal(t, "Audio/G.711Mu", mu.ctype)
+	require.Equal(t, byte(0xff), mu.heard[0], "mu-law silence")
+	mu.mu.Unlock()
+
+	info, err = d.ProbeTalk(ctx, camFor(t, &fakeCamera{speaker: true, encoding: "AAC", frequency: 16000}, "pw"))
+	require.NoError(t, err)
+	require.Equal(t, "PCMA", info.Codec)
+	require.Equal(t, 8000, info.SampleRate)
+	require.Contains(t, info.Note, "AAC")
+	require.Contains(t, info.Note, "G.711A")
 }

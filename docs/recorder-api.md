@@ -102,8 +102,10 @@ camera's drivers that says it can, held only while someone is talking:
 
 - `amcrest` (cameras reporting Amcrest or Dahua as manufacturer): one
   long `POST /cgi-bin/audio.cgi?action=postAudio&httptype=singlepart&channel=1`
-  to the camera's web service with digest auth, body G.711 A-law at
-  8 kHz. Whether the camera has a loudspeaker is read from
+  to the camera's web service with digest auth. The body follows the
+  camera's own audio encoding when that is G.711 A-law or mu-law (8 or
+  16 kHz); otherwise G.711 A-law at 8 kHz is sent and `detail` names
+  the setting to change if nothing is heard. Whether the camera has a loudspeaker is read from
   `devAudioOutput.cgi?action=getCollect`, else `AudioOutputVolume`.
 - `onvif` (every camera, tried last): a separate RTSP session to the
   camera's stream URL with `Require: www.onvif.org/ver20/backchannel`,

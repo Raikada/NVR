@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/bluenviron/mediamtx/internal/vendorevents"
 )
@@ -103,17 +104,44 @@ var codeMap = map[string]string{
 	"AlarmLocal":           "io_in",
 }
 
-// doorbellCodes emit regardless of action — AD410 firmwares vary
-// between CallNoAnswered / Invite / _DoTalkAction_ for a button press.
+// doorbellCodes: AD410 firmwares vary between CallNoAnswered / Invite /
+// _DoTalkAction_ for a button press, and some send several of them for
+// one press, followed by the call ending. Only the start of a call is
+// a press (isCallEnd); the adapter folds the rest into one event.
 var doorbellCodes = map[string]bool{
 	"CallNoAnswered": true,
 	"Invite":         true,
 	"_DoTalkAction_": true,
 }
 
+// isCallEnd reports whether a doorbell-code event is the call going
+// away (nobody answered, or it was hung up) rather than the press.
+func isCallEnd(ev *cgiEvent) bool {
+	if ev.Action == "Stop" {
+		return true
+	}
+	if ev.Code != "_DoTalkAction_" || ev.DataJSON == "" {
+		return false
+	}
+	var data struct {
+		Action string `json:"Action"`
+	}
+	if json.Unmarshal([]byte(ev.DataJSON), &data) != nil || data.Action == "" {
+		return false
+	}
+	return data.Action != "Invite"
+}
+
+// doorbellQuiet is how long after a press further press events are
+// taken to be the same press told a second way.
+const doorbellQuiet = 10 * time.Second
+
 // mapEvent normalizes a parsed CGI event. emit=false means drop.
 func mapEvent(ev *cgiEvent) (vendorevents.NormalizedEvent, bool) {
 	if doorbellCodes[ev.Code] {
+		if isCallEnd(ev) {
+			return vendorevents.NormalizedEvent{}, false
+		}
 		return normalized("doorbell", ev), true
 	}
 	typeID, ok := codeMap[ev.Code]

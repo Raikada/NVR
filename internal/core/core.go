@@ -1160,6 +1160,7 @@ func (p *Core) createResources(initial bool) error {
 			Signer: p.mediaSigner,
 
 			EventMediaRoot: snapshotRootFn(p.localAuthStore, p.conf.PathDefaults.RecordPath),
+			Vendors:        camVendors,
 
 			// Same-origin media proxy so the (typically HTTPS) console
 			// reaches the plain-HTTP media listeners without mixed
@@ -1337,6 +1338,7 @@ func (p *Core) createResources(initial bool) error {
 				p.eventsService, touch,
 				vendorChannelResolver(p.localAuthStore, p.camerasService), p,
 			)
+			p.vendorEvents.Identify = identifyForEvents
 			go p.vendorEvents.Run(p.fndCtx)
 		}
 

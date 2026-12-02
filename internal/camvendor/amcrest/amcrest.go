@@ -38,9 +38,47 @@ const (
 	backlog = 100
 )
 
-// The camera plays G.711 A-law at 8 kHz on every model that has a
-// loudspeaker.
-var talkInfo = talk.Info{Codec: "PCMA", SampleRate: 8000}
+// format is the audio a camera is sent.
+type format struct {
+	info  talk.Info
+	mime  string
+	mulaw bool
+}
+
+// What the API documents and every model with a loudspeaker takes.
+var defaultFormat = format{info: talk.Info{Codec: "PCMA", SampleRate: 8000}, mime: "Audio/G.711A"}
+
+// talkFormat picks the audio to send. The camera plays what it is sent
+// as if it were in its own audio encoding, so that setting is followed
+// when it is a G.711 the recorder can produce. When it is something
+// else (AAC is the usual one) the documented default is sent and the
+// operator is told which setting to change if nothing is heard.
+func talkFormat(ctx context.Context, c *http.Client, host string) (format, error) {
+	body, ok, err := get(ctx, c, host, "/cgi-bin/configManager.cgi?action=getConfig&name=Encode")
+	if err != nil {
+		return format{}, err
+	}
+	if !ok {
+		return defaultFormat, nil
+	}
+	compression := value(body, "table.Encode[0].MainFormat[0].Audio.Compression")
+	rate, _ := strconv.Atoi(value(body, "table.Encode[0].MainFormat[0].Audio.Frequency"))
+	if rate != 16000 {
+		rate = 8000
+	}
+	switch strings.ToUpper(strings.ReplaceAll(compression, " ", "")) {
+	case "G.711A":
+		return format{info: talk.Info{Codec: "PCMA", SampleRate: rate}, mime: "Audio/G.711A"}, nil
+	case "G.711MU":
+		return format{info: talk.Info{Codec: "PCMU", SampleRate: rate}, mime: "Audio/G.711Mu", mulaw: true}, nil
+	case "":
+		return defaultFormat, nil
+	}
+	f := defaultFormat
+	f.info.Note = "The camera's audio encoding is set to " + compression +
+		". If nothing is heard at the camera, set it to G.711A in the camera's own settings."
+	return f, nil
+}
 
 // Driver is the Amcrest / Dahua driver.
 type Driver struct{}
@@ -169,16 +207,30 @@ func (*Driver) ProbeTalk(ctx context.Context, cam camvendor.Camera) (talk.Info, 
 	if !yes {
 		return talk.Info{}, camvendor.ErrUnsupported
 	}
-	return talkInfo, nil
+	f, err := talkFormat(ctx, c, cam.Host)
+	if err != nil {
+		return talk.Info{}, err
+	}
+	return f.info, nil
 }
 
 // OpenTalk implements camvendor.Talker: one long POST of G.711 audio.
 func (*Driver) OpenTalk(ctx context.Context, cam camvendor.Camera) (camvendor.TalkSession, error) {
 	s := &session{frames: make(chan []byte, backlog), done: make(chan struct{})}
-	// The digest transport signs the request (answering the camera's
-	// 401 once); the session then sends it on a connection of its own,
-	// because the audio has to keep flowing with no response in sight.
+	// The digest transport signs the requests; the session puts the
+	// audio request on a connection of its own, because the audio has
+	// to keep flowing with no response in sight.
 	c, err := client(ctx, cam, s)
+	if err != nil {
+		return nil, err
+	}
+	// Asking for the format first also signs the client in. The audio
+	// request then goes out already signed: a camera that waits for
+	// the audio before objecting to an unsigned request would
+	// otherwise look like one that is listening.
+	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+	s.format, err = talkFormat(pctx, c, cam.Host)
+	cancel()
 	if err != nil {
 		return nil, err
 	}
@@ -187,7 +239,7 @@ func (*Driver) OpenTalk(ctx context.Context, cam camvendor.Camera) (camvendor.Ta
 	if err != nil {
 		return nil, errUnreachable
 	}
-	req.Header.Set("Content-Type", "Audio/G.711A")
+	req.Header.Set("Content-Type", s.format.mime)
 	res, err := c.Do(req)
 	if err != nil {
 		s.Close()
@@ -208,6 +260,7 @@ func (*Driver) OpenTalk(ctx context.Context, cam camvendor.Camera) (camvendor.Ta
 // session is one talk. It is also the http.RoundTripper that puts the
 // signed request on the wire.
 type session struct {
+	format format
 	frames chan []byte
 
 	mu     sync.Mutex
@@ -221,6 +274,10 @@ type session struct {
 // transport answers a 401 and comes back here). Silence means the
 // camera is listening: audio starts flowing and a 200 is reported.
 func (s *session) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodPost {
+		// Ordinary questions to the camera go the ordinary way.
+		return http.DefaultTransport.RoundTrip(req)
+	}
 	host := req.URL.Host
 	if req.URL.Port() == "" {
 		host = net.JoinHostPort(req.URL.Hostname(), "80")
@@ -230,7 +287,7 @@ func (s *session) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	var head strings.Builder
-	fmt.Fprintf(&head, "POST %s HTTP/1.1\r\nHost: %s\r\n", req.URL.RequestURI(), req.URL.Host)
+	fmt.Fprintf(&head, "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: raikada-recorder\r\n", req.URL.RequestURI(), req.URL.Host)
 	for _, k := range []string{"Authorization", "Content-Type"} {
 		if v := req.Header.Get(k); v != "" {
 			fmt.Fprintf(&head, "%s: %s\r\n", k, v)
@@ -306,7 +363,7 @@ func (s *session) watch(conn net.Conn, br *bufio.Reader) {
 }
 
 // Info implements camvendor.TalkSession.
-func (*session) Info() talk.Info { return talkInfo }
+func (s *session) Info() talk.Info { return s.format.info }
 
 // Write implements camvendor.TalkSession.
 func (s *session) Write(pcm []byte) error {
@@ -319,7 +376,13 @@ func (s *session) Write(pcm []byte) error {
 	for i := 0; i < n; i++ {
 		be[2*i], be[2*i+1] = pcm[2*i+1], pcm[2*i]
 	}
-	encoded, err := g711.Alaw(be).Marshal()
+	var encoded []byte
+	var err error
+	if s.format.mulaw {
+		encoded, err = g711.Mulaw(be).Marshal()
+	} else {
+		encoded, err = g711.Alaw(be).Marshal()
+	}
 	if err != nil {
 		return err
 	}

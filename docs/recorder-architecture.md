@@ -68,6 +68,10 @@ Rules for drivers: errors must be safe to log and show (no URLs, no
 credentials); secrets come from the `Camera`'s closures and are not
 stored.
 
-Not yet on this layer, and still choosing by manufacturer on their own:
-vendor event channels (`internal/vendorevents`, Amcrest vs ONVIF) and
-event snapshots (`internal/snapshots/fetch.go`).
+Vendor event channels (`internal/vendorevents`) and event snapshots
+(`internal/snapshots/fetch.go`) still choose Amcrest vs ONVIF in their
+own code, but from the same make: the camera's record, else what the
+registry learnt (`makeOf` in `internal/core/foundation_wiring.go`). The
+event manager asks an unrecorded camera for its make before choosing
+its channel, so an Amcrest doorbell added by stream URL gets the
+Amcrest channel, which is where button presses arrive.

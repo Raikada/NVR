@@ -43,6 +43,9 @@ type Info struct {
 	Codec string
 	// SampleRate is the rate, in Hz, of the PCM that Write expects.
 	SampleRate int
+	// Note is something a person should know about talking to this
+	// camera (a setting on it that may keep it silent), or empty.
+	Note string
 }
 
 // candidates lists the URLs to ask for a back channel, in order.

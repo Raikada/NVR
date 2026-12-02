@@ -129,6 +129,7 @@ func (a *Adapter) Run(ctx context.Context, emit func(vendorevents.NormalizedEven
 	scanner.Buffer(make([]byte, 64*1024), 512*1024)
 	var block []string
 	inBlock := false
+	var lastPress time.Time
 	flush := func() {
 		if len(block) == 0 {
 			return
@@ -140,7 +141,14 @@ func (a *Adapter) Run(ctx context.Context, emit func(vendorevents.NormalizedEven
 			}
 			if ne, ok := mapEvent(ev); ok {
 				ne.OccurredAt = time.Now().UTC()
-				emit(ne)
+				// One press of a doorbell arrives as up to three events.
+				again := ne.TypeID == "doorbell" && ne.OccurredAt.Sub(lastPress) < doorbellQuiet
+				if ne.TypeID == "doorbell" && !again {
+					lastPress = ne.OccurredAt
+				}
+				if !again {
+					emit(ne)
+				}
 			}
 		}
 		block = nil

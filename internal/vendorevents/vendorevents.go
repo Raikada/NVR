@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bluenviron/mediamtx/internal/camvendor"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
@@ -80,7 +81,8 @@ func SelectChannel(override, manufacturer, onvifXAddr string) string {
 		return "none"
 	}
 	// auto / empty
-	if strings.EqualFold(strings.TrimSpace(manufacturer), "amcrest") {
+	// Amcrest cameras are Dahua cameras: one event API for both.
+	if camvendor.MakeIs(manufacturer, "amcrest", "dahua") {
 		return "amcrest"
 	}
 	if strings.TrimSpace(onvifXAddr) != "" {
