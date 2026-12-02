@@ -148,7 +148,31 @@ func mapEvent(ev *cgiEvent) (vendorevents.NormalizedEvent, bool) {
 	if !ok || ev.Action != "Start" {
 		return vendorevents.NormalizedEvent{}, false
 	}
+	if ev.Code == "CrossRegionDetection" {
+		typeID = regionType(ev, typeID)
+	}
 	return normalized(typeID, ev), true
+}
+
+// regionType names what entered a watched region. Cameras without the
+// SmartMotion codes (the AD410 doorbell is one) report a person as a
+// region event whose object is a human; the object says what it was.
+func regionType(ev *cgiEvent, fallback string) string {
+	var data struct {
+		Object struct {
+			ObjectType string `json:"ObjectType"`
+		} `json:"Object"`
+	}
+	if ev.DataJSON == "" || json.Unmarshal([]byte(ev.DataJSON), &data) != nil {
+		return fallback
+	}
+	switch strings.ToLower(data.Object.ObjectType) {
+	case "human":
+		return "person"
+	case "vehicle":
+		return "vehicle"
+	}
+	return fallback
 }
 
 func normalized(typeID string, ev *cgiEvent) vendorevents.NormalizedEvent {

@@ -92,3 +92,19 @@ func TestDoorbellCallEndIsNotAPress(t *testing.T) {
 	_, emit = mapEvent(hangup)
 	require.False(t, emit)
 }
+
+// The AD410 doorbell reports a person as a region event about a human.
+func TestRegionEventIsNamedForWhatEntered(t *testing.T) {
+	for data, want := range map[string]string{
+		`{"Action":"Appear","Name":"IVS-1","Object":{"ObjectType":"Human"}}`: "person",
+		`{"Object":{"ObjectType":"Vehicle"}}`:                                "vehicle",
+		`{"Object":{"ObjectType":"Unknown"}}`:                                "motion",
+		``:                                                                   "motion",
+		`not json`:                                                           "motion",
+	} {
+		ev, emit := mapEvent(&cgiEvent{Code: "CrossRegionDetection", Action: "Start", DataJSON: data})
+		if !emit || ev.TypeID != want {
+			t.Errorf("data %q: got %q (emit %t), want %q", data, ev.TypeID, emit, want)
+		}
+	}
+}
