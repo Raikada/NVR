@@ -16,8 +16,9 @@ help:
 	@echo "  lint             run linters"
 	@echo "  binaries         build binaries for all supported platforms"
 	@echo "  dockerhub        build and push images to Docker Hub"
-	@echo "  web              rebuild the embedded configuration SPA bundle"
-	@echo "  web-typecheck    typecheck the SPA without producing a bundle"
+	@echo "  web              refresh the embedded UI from the Raikada client repo"
+	@echo "  web-legacy       build the previous console from web/ (not embedded)"
+	@echo "  web-typecheck    typecheck the previous console in web/"
 	@echo ""
 
 blank :=

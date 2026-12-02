@@ -126,30 +126,26 @@ update an ADR explaining the migration plan.
   tag, config flag defaulting to disabled, no wiring into the runtime)
   or it must not be merged.
 
-## 6. Embedded configuration SPA — keep source and embed in sync
+## 6. Embedded browser UI — comes from the Raikada client repo
 
-The recorder ships a static React SPA built into the binary at
-compile time. Two trees are coupled:
+The recorder ships a static browser UI built into the binary at
+compile time. It is the Raikada client, which lives in its own
+repository (Rust core compiled to WebAssembly plus a web shell):
 
-- `web/` — Vite + React + TypeScript source.
-- `internal/web/dist/` — pre-built bundle that `go:embed` ingests.
+- `internal/web/dist/` — the client's pre-built bundle that
+  `go:embed` ingests. `dist/CLIENT_REVISION` names the client commit.
+- `scripts/embed-client.sh` (`make web`) — rebuilds the bundle from a
+  client checkout (default `../raikada-client`) and copies it in.
 
-Any change under `web/` requires a corresponding refresh of the
-embed. Run `make web` (Docker-isolated, Node 20) and commit the
-resulting `internal/web/dist/` diff in the same change set. Do
-not commit `web/` source diffs without the embed refresh —
-downstream consumers cloning the recorder repo won't see your
-changes until `make web` is run.
+Do not edit `internal/web/dist/` by hand, and do not change the UI
+here: change it in the client repository, commit there, run
+`make web`, and commit the resulting `internal/web/dist/` diff. The
+image build uses the committed bundle and builds no UI itself.
 
-The SPA's data layer talks to `/v1/`; mock fallbacks are clearly
-labelled with `STUB:` comments. Wiring a stub to a real `/v1/`
-call is preferred over extending the mock when the recorder
-already has the underlying data; see `docs/web-ui.md` for the
-running stub registry.
-
-For UI-iteration work, prefer `cd web && npm run dev` (hot reload,
-Vite dev server on `:5173` proxying `/v1` to `:9997`). Embed
-rebuild only on commit-worthy state.
+`web/` is the previous built-in console (camera, user and retention
+administration; see `docs/web-ui.md`). It is no longer embedded.
+`make web-legacy` builds it into `web/dist/` for reference; never
+copy that output into `internal/web/dist/`.
 
 ## 7. Do not touch the media pipeline unless asked
 

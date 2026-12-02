@@ -1,6 +1,7 @@
 package web
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -28,12 +29,19 @@ func TestRegisterServesAssetsWithImmutableCache(t *testing.T) {
 	r := gin.New()
 	require.NoError(t, Register(r))
 
-	// The SPA bundle puts the logo under /assets/logo.png.
+	// The bundle's file names carry a content hash, so find the
+	// client core (the one .wasm asset) rather than naming it.
+	root, err := distRoot()
+	require.NoError(t, err)
+	matches, err := fs.Glob(root, "assets/*.wasm")
+	require.NoError(t, err)
+	require.Len(t, matches, 1, "the embedded client ships exactly one WebAssembly module")
+
 	w := httptest.NewRecorder()
-	req, _ := http.NewRequest(http.MethodGet, "/assets/logo.png", nil)
+	req, _ := http.NewRequest(http.MethodGet, "/"+matches[0], nil)
 	r.ServeHTTP(w, req)
 	require.Equal(t, http.StatusOK, w.Code)
-	require.Contains(t, w.Header().Get("Content-Type"), "image/png")
+	require.Equal(t, "application/wasm", w.Header().Get("Content-Type"))
 	require.Contains(t, w.Header().Get("Cache-Control"), "immutable")
 	require.Greater(t, len(w.Body.Bytes()), 0)
 }
@@ -73,6 +81,7 @@ func TestContentTypeMappings(t *testing.T) {
 		"x.svg":   "image/svg+xml",
 		"x.png":   "image/png",
 		"x.woff2": "font/woff2",
+		"x.wasm":  "application/wasm",
 		"x.bin":   "application/octet-stream",
 	}
 	for path, want := range cases {

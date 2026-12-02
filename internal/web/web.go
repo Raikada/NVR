@@ -1,22 +1,24 @@
-// Package web embeds the recorder configuration SPA into the
-// recorder binary at compile time and serves it from the API
-// server's HTTP router.
+// Package web embeds the recorder's browser UI into the recorder
+// binary at compile time and serves it from the API server's HTTP
+// router.
 //
-// The SPA source lives at the workspace root in `web/` and builds
-// to `web/dist/`. The pre-built bundle is copied into `dist/` here
-// (this package directory) so `go:embed` picks it up at compile
-// time. Refresh the embedded bundle by running `make web` from the
-// recorder root.
+// The UI is the Raikada client (a Rust core compiled to WebAssembly
+// plus a web shell), which lives in its own repository. Its
+// pre-built bundle is copied into `dist/` here (this package
+// directory) so `go:embed` picks it up at compile time. Refresh it
+// with `make web` (scripts/embed-client.sh) from the recorder root;
+// `dist/CLIENT_REVISION` records which client commit was embedded.
 //
 // Build artifacts in `dist/` are tracked in git: the recorder is a
-// Go binary first, the SPA bundle is one of its inputs, and a
-// committed bundle keeps `go build` self-contained — no separate
-// npm install / npm build needed for downstream consumers cloning
-// the recorder repo. The trade-off is that web/ source changes
-// require running `make web` to refresh the embed and committing
-// the resulting dist diff alongside the source diff. The size cost
-// (~270 kB JS + ~3 kB CSS in the recorder binary) is negligible
-// against the recorder's existing footprint.
+// Go binary first, the UI bundle is one of its inputs, and a
+// committed bundle keeps `go build` and the image build
+// self-contained — neither needs the client repository or its
+// toolchain. The size cost (~1 MB in the recorder binary) is
+// negligible against the recorder's existing footprint.
+//
+// `web/` at the workspace root is the previous built-in console
+// (camera, user and retention administration). It is no longer
+// embedded; `make web-legacy` builds it for reference.
 package web
 
 import (
@@ -125,6 +127,10 @@ func contentType(path string) string {
 		return "image/x-icon"
 	case has(path, ".json"):
 		return "application/json"
+	case has(path, ".wasm"):
+		// Browsers only stream-compile WebAssembly served with
+		// exactly this type.
+		return "application/wasm"
 	}
 	return "application/octet-stream"
 }

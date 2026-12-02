@@ -4,7 +4,8 @@
 # binaries), this fork links libav via cgo (clip remux + snapshot frame
 # grab), so the image builds everything from source:
 #
-#   web   — the embedded SPA (node 20, mirrors scripts/web.mk)
+#   (the browser UI is the committed bundle in internal/web/dist,
+#    refreshed with scripts/embed-client.sh; nothing is built here)
 #   ffmpeg— shared libs n8.0 exactly (go-astiav v0.40 requirement);
 #           no distro ships it, so build a minimal shared-lib set
 #   build — go 1.25 + cgo against the stage-built libav
@@ -23,15 +24,6 @@ ARG FFMPEG_VERSION=8.0
 # lines (an ARG after any FROM is scoped to that stage, and the ffmpeg
 # stage's FROM below couldn't see it — "base name should not be blank").
 ARG FFMPEG_BASE=ghcr.io/raikada/nvr-ffmpeg:8.0
-
-#################################################################
-FROM node:20-alpine AS web
-
-WORKDIR /src/web
-COPY web/package.json web/package-lock.json ./
-RUN npm ci
-COPY web/ ./
-RUN npm run build
 
 #################################################################
 # ffmpeg comes prebuilt from ghcr.io/raikada/nvr-ffmpeg (built once by
@@ -62,9 +54,6 @@ COPY . .
 # downloaded by its own generate step (network available at build time).
 RUN printf '%s' "${VERSION}" > internal/core/VERSION \
     && go generate ./internal/servers/hls/...
-
-# Embedded SPA from the web stage (mirrors scripts/web.mk).
-COPY --from=web /src/web/dist/ internal/web/dist/
 
 RUN go build -o /out/raikada .
 

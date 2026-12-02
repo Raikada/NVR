@@ -16,7 +16,9 @@ makes CI publish `ghcr.io/raikada/nvr:<tag>` and `:latest`; the NAS pulls
 
 ### Procedure
 
-1. Commit to `main` (run `make web` if `web/` changed) and push.
+1. Commit to `main` and push. To ship a new version of the UI, first
+   commit it in `~/projects/raikada-client`, run `make web` here, and
+   commit the `internal/web/dist/` diff (see AGENTS.md §6).
 2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
 3. Wait for the `consumer-image` GitHub Actions workflow to finish
    (`gh run watch`, or the Actions tab).
