@@ -117,9 +117,11 @@ camera's drivers that says it can, held only while someone is talking:
   channel.
 - `onvif` (every camera, tried last): a separate RTSP session to the
   camera's stream URL with `Require: www.onvif.org/ver20/backchannel`,
-  set up for the back channel only. G.711 A-law or mu-law mono. When
-  the RTSP exchange fails, `detail` carries the cause with the
-  camera's credentials struck out.
+  set up for the back channel only. G.711 A-law or mu-law mono. Only
+  the back channel's G.711 is read from the camera's description, so
+  other codecs a camera lists there cannot make the talk fail. When
+  the RTSP exchange fails, `detail` carries the cause for each address
+  tried, with the camera's credentials struck out.
 
 The session that ingests and records the camera is not involved.
 

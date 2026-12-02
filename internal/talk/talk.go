@@ -90,6 +90,7 @@ func findBackChannel(desc *description.Session) (*description.Media, *format.G71
 // returned client is connected and must be closed by the caller.
 func connect(ctx context.Context, rawURL string) (*gortsplib.Client, *description.Session, *description.Media, *format.G711, error) {
 	var lastErr error
+	var tried []string
 	for _, cand := range candidates(rawURL) {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, nil, err
@@ -108,15 +109,22 @@ func connect(ctx context.Context, rawURL string) (*gortsplib.Client, *descriptio
 			Protocol:            &proto,
 			ReadTimeout:         ioTimeout,
 			WriteTimeout:        ioTimeout,
+			OnResponse: func(res *base.Response) {
+				if ct := res.Header["Content-Type"]; len(ct) == 1 && strings.HasPrefix(ct[0], "application/sdp") {
+					res.Body = backChannelOnly(res.Body)
+				}
+			},
 		}
 		if err = c.Start(); err != nil {
 			lastErr = err
+			tried = append(tried, err.Error())
 			continue
 		}
 		desc, _, err := c.Describe(u)
 		if err != nil {
 			c.Close()
 			lastErr = err
+			tried = append(tried, err.Error())
 			continue
 		}
 		if medi, forma := findBackChannel(desc); medi != nil {
@@ -124,6 +132,11 @@ func connect(ctx context.Context, rawURL string) (*gortsplib.Client, *descriptio
 		}
 		c.Close()
 		lastErr = ErrNoBackChannel
+		tried = append(tried, ErrNoBackChannel.Error())
+	}
+	if len(tried) > 1 && !errors.Is(lastErr, ErrNoBackChannel) {
+		// Say what each address answered, not only the last.
+		lastErr = errors.New(strings.Join(tried, "; then with proto=Onvif: "))
 	}
 	return nil, nil, nil, nil, lastErr
 }
