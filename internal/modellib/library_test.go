@@ -1005,7 +1005,7 @@ func TestListIsInCatalogOrder(t *testing.T) {
 	defer l2.Close()
 
 	items := l2.List()
-	require.Len(t, items, 4)
+	require.Len(t, items, 5)
 	var ids []string
 	for _, m := range items {
 		ids = append(ids, m.ID)
@@ -1014,7 +1014,7 @@ func TestListIsInCatalogOrder(t *testing.T) {
 		require.NotNil(t, m.UsedBy)
 		require.Empty(t, m.UsedBy)
 	}
-	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice}, ids)
+	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice, IDFace}, ids)
 	require.Equal(t, int64(21413529), items[0].SizeBytes)
 	require.Equal(t, "37c7dfe398550afdf9670a29315dbb88e49d8afc473ffaf1f410376efbb9c80a", items[0].SHA256)
 
@@ -1138,6 +1138,8 @@ func TestVoiceFilesFindsItsFiles(t *testing.T) {
 func TestPathHelpers(t *testing.T) {
 	require.Equal(t, filepath.Join("d", "libonnxruntime.so"), RuntimeLib("d"))
 	require.Equal(t, filepath.Join("d", "model.onnx"), DetectorModel("d"))
+	require.Equal(t, filepath.Join("d", "face_detection_yunet_2023mar.onnx"), FaceFinderModel("d"))
+	require.Equal(t, filepath.Join("d", "face_recognition_sface_2021dec.onnx"), FaceEmbedderModel("d"))
 	require.Contains(t, Platform(), "/")
 	require.Equal(t, Platform() == "linux/amd64" || Platform() == "linux/arm64", Supported())
 }
@@ -1145,7 +1147,7 @@ func TestPathHelpers(t *testing.T) {
 func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 	hex64 := regexp.MustCompile(`^[0-9a-f]{64}$`)
 	catalog := Builtin()
-	require.Len(t, catalog, 4)
+	require.Len(t, catalog, 5)
 	seen := map[string]bool{}
 	var ids []string
 	for _, e := range catalog {
@@ -1158,7 +1160,7 @@ func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 			require.NotEmpty(t, s, e.ID)
 		}
 		require.True(t, strings.HasPrefix(e.Source, "https://"), e.ID)
-		require.Contains(t, []defs.ModelKind{defs.ModelKindRuntime, defs.ModelKindDetector, defs.ModelKindVoice}, e.Kind)
+		require.Contains(t, []defs.ModelKind{defs.ModelKindRuntime, defs.ModelKindDetector, defs.ModelKindVoice, defs.ModelKindFace}, e.Kind)
 
 		_, anyBuild := e.Files[PlatformAny]
 		_, amd := e.Files["linux/amd64"]
@@ -1166,26 +1168,36 @@ func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 		require.True(t, (anyBuild && len(e.Files) == 1) || (amd && arm && len(e.Files) == 2),
 			"%s must have both platforms or any", e.ID)
 
-		for key, f := range e.Files {
-			u, err := url.Parse(f.URL)
-			require.NoError(t, err)
-			require.Equal(t, "https", u.Scheme, "%s %s", e.ID, key)
-			require.NotEmpty(t, u.Host)
-			require.Regexp(t, hex64, f.SHA256, "%s %s", e.ID, key)
-			require.Positive(t, f.Size)
-			switch f.Unpack {
-			case UnpackNone:
-				_, err := plainFileName(f.As)
+		for key, first := range e.Files {
+			written := map[string]bool{}
+			for _, f := range first.all() {
+				u, err := url.Parse(f.URL)
 				require.NoError(t, err)
-			case UnpackZip:
-				require.NotEmpty(t, f.Member)
-				_, err := plainFileName(f.As)
-				require.NoError(t, err)
-			case UnpackTarBz2:
-				require.True(t, strings.HasSuffix(f.URL, ".tar.bz2"))
-				require.Empty(t, f.As)
-			default:
-				t.Fatalf("%s %s: unknown unpack %q", e.ID, key, f.Unpack)
+				require.Equal(t, "https", u.Scheme, "%s %s", e.ID, key)
+				require.NotEmpty(t, u.Host)
+				require.Regexp(t, hex64, f.SHA256, "%s %s", e.ID, key)
+				require.Positive(t, f.Size)
+				switch f.Unpack {
+				case UnpackNone:
+					_, err := plainFileName(f.As)
+					require.NoError(t, err)
+				case UnpackZip:
+					require.NotEmpty(t, f.Member)
+					_, err := plainFileName(f.As)
+					require.NoError(t, err)
+				case UnpackTarBz2:
+					require.True(t, strings.HasSuffix(f.URL, ".tar.bz2"))
+					require.Empty(t, f.As)
+				default:
+					t.Fatalf("%s %s: unknown unpack %q", e.ID, key, f.Unpack)
+				}
+				if f.As != "" {
+					require.False(t, written[f.As], "%s %s writes %s twice", e.ID, key, f.As)
+					written[f.As] = true
+				}
+			}
+			for _, w := range first.With {
+				require.Empty(t, w.With, "%s %s: a further download has none of its own", e.ID, key)
 			}
 		}
 		if e.Kind == defs.ModelKindDetector {
@@ -1196,7 +1208,7 @@ func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 			require.Zero(t, e.InputSize)
 		}
 	}
-	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice}, ids)
+	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice, IDFace}, ids)
 
 	// Spot checks against the contract.
 	det := catalog[1]
@@ -1355,4 +1367,219 @@ func TestInstallFailsWhenItCannotBeFlushed(t *testing.T) {
 	_, err := ensure(t, l, "m")
 	require.ErrorContains(t, err, "could not be written to disk")
 	requireNothingLeft(t, l, "m")
+}
+
+// The face entry is one model made of two pinned files, the same for
+// every processor.
+func TestBuiltinFaceEntry(t *testing.T) {
+	var face Entry
+	for _, e := range Builtin() {
+		if e.ID == IDFace {
+			face = e
+		}
+	}
+	require.Equal(t, "face", face.ID)
+	require.Equal(t, defs.ModelKindFace, face.Kind)
+	require.Equal(t, "Face recognition (YuNet + SFace)", face.Name)
+	require.Equal(t, "MIT (YuNet), Apache-2.0 (SFace)", face.License)
+	require.Len(t, face.Files, 1)
+	finder, ok := face.Files[PlatformAny]
+	require.True(t, ok)
+	require.Equal(t,
+		"https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx",
+		finder.URL)
+	require.Equal(t, int64(232589), finder.Size)
+	require.Equal(t, "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4", finder.SHA256)
+	require.Equal(t, "face_detection_yunet_2023mar.onnx", finder.As)
+	require.Equal(t, UnpackNone, finder.Unpack)
+
+	require.Len(t, finder.With, 1)
+	embedder := finder.With[0]
+	require.Equal(t,
+		"https://huggingface.co/opencv/face_recognition_sface/resolve/3d7082438a6e4551e840c9b2bb60b71e8da4b524/face_recognition_sface_2021dec.onnx",
+		embedder.URL)
+	require.Equal(t, int64(38696353), embedder.Size)
+	require.Equal(t, "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79", embedder.SHA256)
+	require.Equal(t, "face_recognition_sface_2021dec.onnx", embedder.As)
+	require.Equal(t, UnpackNone, embedder.Unpack)
+	require.Equal(t, int64(232589+38696353), finder.TotalSize())
+
+	// The library shows it as one model whose size is the sum.
+	l, err := New(Options{Dir: filepath.Join(t.TempDir(), "models"), Platform: "linux/arm64", Log: t.Logf})
+	require.NoError(t, err)
+	t.Cleanup(l.Close)
+	m, ok := l.Get(IDFace)
+	require.True(t, ok)
+	require.True(t, m.Supported)
+	require.Equal(t, defs.ModelStateAvailable, m.State)
+	require.Equal(t, int64(38928942), m.SizeBytes)
+	n := 0
+	for _, item := range l.List() {
+		if item.ID == IDFace {
+			n++
+		}
+	}
+	require.Equal(t, 1, n)
+}
+
+// twoFiles is an entry made of two plain downloads.
+func twoFiles(srv *served, first, second []byte) Entry {
+	f := bodyFile(srv.put("/first", first), first, File{As: "first.onnx"})
+	f.With = []File{bodyFile(srv.put("/second", second), second, File{As: "second.onnx"})}
+	return entry("two", f)
+}
+
+func TestInstallTwoFiles(t *testing.T) {
+	srv := serve(t)
+	first, second := []byte("the finder's bytes"), []byte("the embedder's bytes, which are more")
+	l := newLib(t, twoFiles(srv, first, second))
+
+	m, _ := l.Get("two")
+	require.Equal(t, defs.ModelStateAvailable, m.State)
+	require.Equal(t, int64(len(first)+len(second)), m.SizeBytes, "the size is the sum")
+	require.Equal(t, sumOf(first), m.SHA256)
+
+	dir, err := ensure(t, l, "two")
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(dir, "first.onnx"))
+	require.NoError(t, err)
+	require.Equal(t, first, got)
+	got, err = os.ReadFile(filepath.Join(dir, "second.onnx"))
+	require.NoError(t, err)
+	require.Equal(t, second, got)
+	require.ElementsMatch(t, []string{"first.onnx", "second.onnx", manifestName}, names(t, dir))
+	require.Equal(t, 1, srv.count("/first"))
+	require.Equal(t, 1, srv.count("/second"))
+	require.Empty(t, names(t, l.tmp))
+
+	var man manifest
+	raw, err := os.ReadFile(filepath.Join(dir, manifestName))
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(raw, &man))
+	require.Equal(t, sumOf(first), man.SHA256)
+	require.Equal(t, []string{sumOf(second)}, man.With)
+	require.Equal(t, 2, man.Files)
+	require.Equal(t, int64(len(first)+len(second)), man.Bytes)
+
+	m, _ = l.Get("two")
+	require.Equal(t, defs.ModelStateInstalled, m.State)
+	path, ok := l.Path("two")
+	require.True(t, ok)
+	require.Equal(t, dir, path)
+
+	// Installed: asking again downloads nothing.
+	_, err = ensure(t, l, "two")
+	require.NoError(t, err)
+	require.Equal(t, 1, srv.count("/first"))
+	require.Equal(t, 1, srv.count("/second"))
+}
+
+func TestWrongChecksumOnTheSecondFileInstallsNothing(t *testing.T) {
+	srv := serve(t)
+	first, second := []byte("a good first file"), []byte("what the server sends second")
+	e := twoFiles(srv, first, second)
+	f := e.Files[PlatformAny]
+	f.With[0].SHA256 = sumOf([]byte("what the catalog expects second"))
+	l := newLib(t, e)
+
+	_, err := ensure(t, l, "two")
+	require.ErrorIs(t, err, ErrChecksum)
+	require.Contains(t, err.Error(), "nothing was installed")
+	require.Equal(t, 1, srv.count("/first"), "the first file was fetched")
+	require.Equal(t, 1, srv.count("/second"))
+	requireNothingLeft(t, l, "two")
+	m, _ := l.Get("two")
+	require.Equal(t, defs.ModelStateFailed, m.State)
+	require.Nil(t, m.InstalledAt)
+
+	// With the right file there, a second try installs both.
+	f.With[0].SHA256 = sumOf(second)
+	_, err = ensure(t, l, "two")
+	require.NoError(t, err)
+	_, ok := l.Path("two")
+	require.True(t, ok)
+}
+
+func TestMissingSecondFileInstallsNothing(t *testing.T) {
+	srv := serve(t)
+	e := twoFiles(srv, []byte("first"), []byte("second"))
+	f := e.Files[PlatformAny]
+	f.With[0].URL = srv.URL + "/not-there"
+	l := newLib(t, e)
+
+	_, err := ensure(t, l, "two")
+	require.ErrorContains(t, err, "the server answered 404")
+	requireNothingLeft(t, l, "two")
+}
+
+func TestRemoveTwoFiles(t *testing.T) {
+	srv := serve(t)
+	l := newLib(t, twoFiles(srv, []byte("first"), []byte("second")))
+	dir, err := ensure(t, l, "two")
+	require.NoError(t, err)
+
+	require.NoError(t, l.Remove("two", testActor))
+	requireNothingLeft(t, l, "two")
+	_, err = os.Lstat(dir)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	m, _ := l.Get("two")
+	require.Equal(t, defs.ModelStateAvailable, m.State)
+}
+
+// Progress of an entry with two files counts both: the total is the
+// sum and the bytes of the first stay counted while the second arrives.
+func TestProgressOfTwoFiles(t *testing.T) {
+	srv := serve(t)
+	first := bytes.Repeat([]byte("a"), 3000)
+	second := bytes.Repeat([]byte("b"), 5000)
+	g, url := gated(t, second, 1000)
+	f := bodyFile(srv.put("/first", first), first, File{As: "first.onnx"})
+	f.With = []File{bodyFile(url, second, File{As: "second.onnx"})}
+	l := newLib(t, entry("two", f))
+
+	_, err := l.Install("two", testActor)
+	require.NoError(t, err)
+	waitFor(t, "the second download to be under way", func() bool {
+		done, _, installing := l.Progress("two")
+		return installing && done >= 4000
+	})
+	done, total, _ := l.Progress("two")
+	require.Equal(t, int64(8000), total)
+	require.Less(t, done, int64(8000))
+	_, ok := l.Path("two")
+	require.False(t, ok, "not installed while the second file is on its way")
+	g.open()
+	_, err = ensure(t, l, "two")
+	require.NoError(t, err)
+}
+
+// A manifest that does not name every file of the entry is not an
+// install: the catalog gained a file since.
+func TestManifestWithoutTheSecondFileIsNotInstalled(t *testing.T) {
+	srv := serve(t)
+	first, second := []byte("first"), []byte("second")
+	one := entry("two", bodyFile(srv.put("/first", first), first, File{As: "first.onnx"}))
+	dir := filepath.Join(t.TempDir(), "models")
+	l := newLibIn(t, dir, one)
+	_, err := ensure(t, l, "two")
+	require.NoError(t, err)
+	l.Close()
+
+	l2 := newLibIn(t, dir, twoFiles(srv, first, second))
+	_, ok := l2.Path("two")
+	require.False(t, ok)
+	got, err := ensure(t, l2, "two")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"first.onnx", "second.onnx", manifestName}, names(t, got))
+}
+
+func TestTwoFilesWithOneNameAreRefused(t *testing.T) {
+	srv := serve(t)
+	body := []byte("same name")
+	f := bodyFile(srv.put("/a", body), body, File{As: "x.onnx"})
+	f.With = []File{bodyFile(srv.put("/b", body), body, File{As: "x.onnx"})}
+	l := newLib(t, entry("two", f))
+	_, err := ensure(t, l, "two")
+	require.ErrorContains(t, err, "twice")
+	requireNothingLeft(t, l, "two")
 }

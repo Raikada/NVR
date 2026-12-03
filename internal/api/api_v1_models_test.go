@@ -258,10 +258,47 @@ func TestModelsFixedUsers(t *testing.T) {
 		modellib.IDDetector:     {defs.ModelUserLocalDetection},
 		modellib.IDSpeechEngine: {defs.ModelUserSpeak},
 		modellib.IDVoice:        {defs.ModelUserSpeak},
+		modellib.IDFace:         {defs.ModelUserFaceRecognition},
 	}, modelUsers)
 	for _, e := range modellib.Builtin() {
 		require.NotEmpty(t, modelUsers[e.ID], "%s has no user", e.ID)
 	}
+}
+
+// The face model is listed as used by face recognition, and it can
+// always be removed: removing it is how face recognition is turned off,
+// also while local detection is on.
+func TestModelsListShowsTheFaceModelUsedByFaceRecognition(t *testing.T) {
+	env := newModelsTestEnv(t, false)
+	a := env.api
+	lib, err := modellib.New(modellib.Options{Dir: filepath.Join(t.TempDir(), "models"), Platform: "linux/amd64"})
+	require.NoError(t, err)
+	t.Cleanup(lib.Close)
+	a.mutex.Lock()
+	a.Models = lib
+	a.mutex.Unlock()
+
+	status, body := env.do(t, http.MethodGet, "/v1/models", nil)
+	require.Equal(t, http.StatusOK, status, string(body))
+	var out defs.ModelList
+	require.NoError(t, json.Unmarshal(body, &out))
+	var face *defs.Model
+	for i := range out.Items {
+		if out.Items[i].ID == modellib.IDFace {
+			face = &out.Items[i]
+		}
+	}
+	require.NotNil(t, face, "the face model is in the list")
+	require.Equal(t, defs.ModelKindFace, face.Kind)
+	require.Equal(t, []string{defs.ModelUserFaceRecognition}, face.UsedBy)
+	require.Equal(t, defs.ModelStateAvailable, face.State, "nothing is downloaded until someone installs it")
+
+	require.NoError(t, a.Extensions.Register(fakeDetectionExtension{}))
+	on := true
+	_, _, err = a.Extensions.Update(context.Background(), defs.ModelUserLocalDetection, defs.ExtensionUpdate{Enabled: &on})
+	require.NoError(t, err)
+	require.True(t, a.modelInUse(context.Background(), modellib.IDDetector))
+	require.False(t, a.modelInUse(context.Background(), modellib.IDFace), "removing the face model is never refused")
 }
 
 func TestModelInstallThenListShowsInstalled(t *testing.T) {

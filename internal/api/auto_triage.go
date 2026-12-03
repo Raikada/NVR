@@ -323,6 +323,26 @@ func autoAnomalyOf(in *store.AIIncident) *defs.AuditAnomaly {
 	return &a
 }
 
+// autoTriageMemory is what the assistant remembers, for the end of a
+// triage call's message: the people and vehicles it knows and the
+// notes about the incident's cameras and the whole site. It carries no
+// standing instructions: triage scores, it carries out none.
+func autoTriageMemory(ctx context.Context, a *API, evs []autoIncidentEvent) string {
+	var cameras []string
+	seen := map[string]bool{}
+	for i := range evs {
+		if id := evs[i].Camera; id != "" && !seen[id] {
+			seen[id] = true
+			cameras = append(cameras, id)
+		}
+	}
+	block := a.aiMemoryBlock(ctx, aiMemoryBlockOpts{CameraIDs: cameras, OnlyTheseCameras: true})
+	if block == "" {
+		return ""
+	}
+	return "\n\n" + block
+}
+
 // autoTriageText is the user message of a triage call. Names and
 // reasons are quoted, so text a person or a camera supplied reads as
 // the data it is.
@@ -470,7 +490,7 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 	res, err := p.api.runAIStructured(ctx, aiStructuredSpec{
 		Task: aiTaskTriage, ConnectionID: conn.ID, Model: model, Effort: effort,
 		OnBehalfOf: autoOnBehalfOf, CorrelationID: in.ID, ExtraAudit: map[string]string{"incident": in.ID},
-		System: autoTriageSystemPrompt, Text: autoTriageText(p.now(), loc, in, evs, pictures, examples),
+		System: autoTriageSystemPrompt, Text: autoTriageText(p.now(), loc, in, evs, pictures, examples) + autoTriageMemory(ctx, p.api, evs),
 		Images: images, Schema: autoTriageSchema, Timeout: autoTriageTimeout,
 	})
 	if ctx.Err() != nil {

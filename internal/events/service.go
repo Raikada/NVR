@@ -216,6 +216,7 @@ func (s *Service) create(ctx context.Context, ev *Event, step defs.EventStep, ke
 	ev.LastAt = time.Time{}
 	ev.UpdatedAt = time.Time{}
 	ev.Assistant = nil
+	ev.Recognised = nil
 	ev.Change = Created
 	steps, _ := json.Marshal(ev.Steps)
 
@@ -396,6 +397,138 @@ func (s *Service) Judge(ctx context.Context, eventID string, j Judgement) (*Even
 	return ev, nil
 }
 
+// Recognise attaches who or what was recognised to an event and
+// publishes it with Change Recognised. store.ErrEventNotFound when the
+// event is gone.
+//
+// Faces, when given, replace the faces already there; a vehicle, when
+// given, replaces the vehicle. The trail keeps one step per kind of
+// recognition (the same By and Said): a later look replaces the earlier
+// one. Such a step is added even to a full trail, since an event has at
+// most two of them. The event's type, severity, label, times, report
+// count and the assistant's judgement do not change.
+func (s *Service) Recognise(ctx context.Context, eventID string, r Recognition) (*Event, error) {
+	if eventID == "" {
+		return nil, errors.New("recognise: an event id is required")
+	}
+	if r.Step.By != defs.EventByFaceRecognition && r.Step.By != defs.EventByAssistant {
+		return nil, fmt.Errorf("recognise: a recognition step cannot be by %q", r.Step.By)
+	}
+	if r.Step.Said != defs.EventSaidFace && r.Step.Said != defs.EventSaidVehicle {
+		return nil, fmt.Errorf("recognise: a recognition step cannot say %q", r.Step.Said)
+	}
+	step := r.Step
+	if step.At.IsZero() {
+		step.At = s.now()
+	}
+	step.At = step.At.UTC()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	stored, err := s.events.GetByID(ctx, eventID)
+	if err != nil {
+		return nil, err
+	}
+
+	rec := defs.EventRecognition{}
+	if had := rowRecognised(stored); had != nil {
+		rec = *had
+	}
+	if r.Faces != nil {
+		rec.Faces = append([]defs.EventFace(nil), r.Faces...)
+	}
+	if r.Vehicle != nil {
+		v := *r.Vehicle
+		rec.Vehicle = &v
+	}
+
+	recJSON := ""
+	if len(rec.Faces) > 0 || rec.Vehicle != nil {
+		raw, _ := json.Marshal(rec)
+		recJSON = string(raw)
+	}
+
+	steps := rowSteps(stored)
+	replaced := false
+	for i := range steps {
+		if steps[i].By == step.By && steps[i].Said == step.Said {
+			steps[i] = step
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		steps = append(steps, step)
+	}
+	stepsJSON, _ := json.Marshal(steps)
+
+	row, err := s.events.SetRecognised(ctx, eventID, recJSON, knownOf(rec), plateOf(rec), string(stepsJSON))
+	if err != nil {
+		return nil, err
+	}
+	ev := rowToEvent(row)
+	ev.Change = Recognised
+	s.bus.Publish(*ev)
+	return ev, nil
+}
+
+// knownOf is the stored list of the profiles an event's recognition
+// names for certain enough to search by: every face matched "sure", and
+// the vehicle when its match is "sure" or "likely". Each id stands
+// between spaces (" id id "); "" when there are none.
+func knownOf(rec defs.EventRecognition) string {
+	var ids []string
+	add := func(id string) {
+		if id == "" {
+			return
+		}
+		for _, have := range ids {
+			if have == id {
+				return
+			}
+		}
+		ids = append(ids, id)
+	}
+	for _, f := range rec.Faces {
+		if f.Match == defs.FaceMatchSure {
+			add(f.ProfileID)
+		}
+	}
+	if v := rec.Vehicle; v != nil && (v.Match == defs.VehicleMatchSure || v.Match == defs.VehicleMatchLikely) {
+		add(v.ProfileID)
+	}
+	if len(ids) == 0 {
+		return ""
+	}
+	return " " + strings.Join(ids, " ") + " "
+}
+
+// plateOf is the plate key read on the event: the vehicle's, when it
+// could be read.
+func plateOf(rec defs.EventRecognition) string {
+	if rec.Vehicle == nil || !rec.Vehicle.PlateReadable {
+		return ""
+	}
+	return rec.Vehicle.Plate
+}
+
+// rowRecognised reads a stored event's recognition; nil when there is
+// none or it cannot be read.
+func rowRecognised(r *store.Event) *defs.EventRecognition {
+	if r.RecognisedJSON == "" {
+		return nil
+	}
+	var rec defs.EventRecognition
+	if err := json.Unmarshal([]byte(r.RecognisedJSON), &rec); err != nil {
+		return nil
+	}
+	if len(rec.Faces) == 0 && rec.Vehicle == nil {
+		return nil
+	}
+	return &rec
+}
+
 // reportStep is the trail entry of the report Insert was given: the
 // caller's own when it gave exactly one, otherwise who reported (worked
 // out from the source) and the type it said. The time is always the
@@ -467,7 +600,7 @@ func mergeStep(steps []defs.EventStep, step defs.EventStep) []defs.EventStep {
 		}
 	}
 	for i := len(steps) - 1; i >= 0; i-- {
-		if steps[i].By != defs.EventByAssistant {
+		if steps[i].By != defs.EventByAssistant && steps[i].By != defs.EventByFaceRecognition {
 			return count(i)
 		}
 	}
@@ -526,6 +659,8 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]*Event, string, err
 		TypeIDs:   f.TypeIDs,
 		Sources:   f.Sources,
 		Labels:    f.Labels,
+		Known:     f.Known,
+		Plate:     f.Plate,
 		From:      f.From,
 		To:        f.To,
 		MinSev:    f.MinSev,
@@ -576,6 +711,7 @@ func rowToEvent(r *store.Event) *Event {
 		LastAt:         r.LastAt,
 		Reports:        r.Reports,
 		Assistant:      rowAssistant(r),
+		Recognised:     rowRecognised(r),
 		UpdatedAt:      r.UpdatedAt,
 	}
 	if ev.Reports < 1 {

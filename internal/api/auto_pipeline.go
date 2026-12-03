@@ -644,6 +644,10 @@ func (r *autoRun) pump(bus <-chan events.Event) {
 			switch ev.Change {
 			case events.Judged:
 				continue
+			case events.Recognised:
+				// A name put on an event is not a report: nothing is
+				// triaged or investigated because of it.
+				continue
 			case events.Repeated:
 				if !r.askAgain(ev.ID) {
 					// A report, so it is counted, but it goes no further.

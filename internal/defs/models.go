@@ -10,6 +10,7 @@ const (
 	ModelKindRuntime  ModelKind = "runtime"
 	ModelKindDetector ModelKind = "detector"
 	ModelKindVoice    ModelKind = "voice"
+	ModelKindFace     ModelKind = "face"
 )
 
 // ModelState says where a model library entry stands on this recorder.
@@ -25,8 +26,9 @@ const (
 
 // What uses a model.
 const (
-	ModelUserLocalDetection = "local_detection"
-	ModelUserSpeak          = "speak"
+	ModelUserLocalDetection  = "local_detection"
+	ModelUserSpeak           = "speak"
+	ModelUserFaceRecognition = "face_recognition"
 )
 
 // Model is one entry of the model library.
@@ -36,12 +38,14 @@ type Model struct {
 	Name    string    `json:"name"`
 	Summary string    `json:"summary"`
 	Version string    `json:"version"`
-	// SizeBytes is the size of the download.
+	// SizeBytes is the size of the download; of all of them together
+	// when the entry has more than one file.
 	SizeBytes int64  `json:"size_bytes"`
 	Source    string `json:"source"`
 	License   string `json:"license"`
-	// SHA256 is the checksum of the download; "" when there is no
-	// build for this recorder's processor.
+	// SHA256 is the checksum of the download (of the first, when the
+	// entry has more than one file); "" when there is no build for
+	// this recorder's processor.
 	SHA256 string `json:"sha256"`
 	// Supported is false when there is no build for this recorder's
 	// processor.

@@ -24,8 +24,8 @@ import (
 )
 
 // Version is the protocol version. The recorder sends it in Config and
-// the worker refuses any other.
-const Version = 1
+// the worker refuses any other. Version 2 added face recognition.
+const Version = 2
 
 // MaxMessage is the largest length a message may carry.
 const MaxMessage = 8 << 20
@@ -40,11 +40,13 @@ const (
 	MsgOpen   MsgType = 2 // JSON Open
 	MsgUnit   MsgType = 3 // binary Unit
 	MsgClose  MsgType = 4 // JSON Close
+	MsgFaces  MsgType = 5 // binary FacesRequest
 	// worker -> recorder
-	MsgReady    MsgType = 65 // JSON Ready; answers MsgConfig
-	MsgResult   MsgType = 66 // binary Result
-	MsgCamError MsgType = 67 // JSON CamError
-	MsgFatal    MsgType = 68 // JSON Fatal; the worker then exits with status 2
+	MsgReady      MsgType = 65 // JSON Ready; answers MsgConfig
+	MsgResult     MsgType = 66 // binary Result
+	MsgCamError   MsgType = 67 // JSON CamError
+	MsgFatal      MsgType = 68 // JSON Fatal; the worker then exits with status 2
+	MsgFaceResult MsgType = 69 // JSON FaceResult; answers MsgFaces
 )
 
 // Config is the first message: what the worker runs.
@@ -55,6 +57,10 @@ type Config struct {
 	Labels     []string `json:"labels"`
 	InputSize  int      `json:"input_size"` // used when the model does not fix its own
 	Threads    int      `json:"threads"`
+	// FaceFinder and FaceEmbedder are the absolute paths of the two
+	// face model files; both empty means no face recognition.
+	FaceFinder   string `json:"face_finder,omitempty"`
+	FaceEmbedder string `json:"face_embedder,omitempty"`
 }
 
 // Ready answers Config once the model is open.
@@ -62,6 +68,11 @@ type Ready struct {
 	Version int    `json:"version"`
 	Input   [2]int `json:"input"`  // width, height the model is run at
 	Layout  string `json:"layout"` // "rows6", "yolo" or "scores_boxes"
+	// Faces is true when the face models are open. A face model that
+	// cannot be loaded never stops detection: Faces is then false and
+	// FaceError says why, in a sentence for a person.
+	Faces     bool   `json:"faces"`
+	FaceError string `json:"face_error,omitempty"`
 }
 
 // Open starts a camera.
@@ -125,9 +136,46 @@ type Detection struct {
 	Box   [4]float32 `json:"box"` // x, y, width, height as fractions of the picture, origin top left
 }
 
+// FaceEmbeddingSize is how many numbers describe one face.
+const FaceEmbeddingSize = 128
+
+// FacesRequest asks the worker for the faces in one picture.
+//
+// Wire: uint32 header length | header JSON | picture bytes (JPEG).
+type FacesRequest struct {
+	ID uint64 `json:"id"`
+	// Regions are x, y, width, height as fractions of the picture;
+	// none means the whole picture.
+	Regions [][4]float64 `json:"regions,omitempty"`
+}
+
+// FaceResult answers one FacesRequest.
+type FaceResult struct {
+	ID     uint64 `json:"id"`
+	Width  int    `json:"width"` // of the picture
+	Height int    `json:"height"`
+	Faces  []Face `json:"faces"`
+	// Error is a sentence for a person when the picture could not be
+	// examined; there are then no faces.
+	Error string `json:"error"`
+}
+
+// Face is one face found in a picture.
+type Face struct {
+	Box   [4]float64 `json:"box"` // x, y, width, height as fractions of the whole picture
+	Score float64    `json:"score"`
+	// Landmarks are the right eye, the left eye, the tip of the nose
+	// and the right and left corners of the mouth, as fractions of the
+	// whole picture.
+	Landmarks [5][2]float64 `json:"landmarks"`
+	// Embedding is FaceEmbeddingSize numbers of unit length.
+	Embedding []float32 `json:"embedding"`
+}
+
 const (
 	unitHeader   = 2 + 1 + 8
 	resultHeader = 4
+	facesHeader  = 4
 )
 
 // ErrTooLarge is returned for a message longer than MaxMessage, read
@@ -218,6 +266,23 @@ func (w *Writer) Result(r Result, picture []byte) error {
 	return w.flush()
 }
 
+// Faces writes one faces request with its picture.
+func (w *Writer) Faces(r FacesRequest, jpeg []byte) error {
+	h, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.start(MsgFaces, facesHeader+len(h)+len(jpeg)); err != nil {
+		return err
+	}
+	w.buf = binary.BigEndian.AppendUint32(w.buf, uint32(len(h)))
+	w.buf = append(w.buf, h...)
+	w.buf = append(w.buf, jpeg...)
+	return w.flush()
+}
+
 // Reader reads messages. It is for one goroutine.
 type Reader struct {
 	r   io.Reader
@@ -296,4 +361,21 @@ func DecodeResult(p []byte) (Result, []byte, error) {
 		return Result{}, nil, fmt.Errorf("reading a result: %w", err)
 	}
 	return r, p[resultHeader+n:], nil
+}
+
+// DecodeFaces reads the payload of a MsgFaces. The picture points into
+// p.
+func DecodeFaces(p []byte) (FacesRequest, []byte, error) {
+	if len(p) < facesHeader {
+		return FacesRequest{}, nil, errors.New("a faces message is too short")
+	}
+	n := int(binary.BigEndian.Uint32(p[:4]))
+	if n > len(p)-facesHeader {
+		return FacesRequest{}, nil, errors.New("a faces message is cut short")
+	}
+	var r FacesRequest
+	if err := json.Unmarshal(p[facesHeader:facesHeader+n], &r); err != nil {
+		return FacesRequest{}, nil, fmt.Errorf("reading a faces message: %w", err)
+	}
+	return r, p[facesHeader+n:], nil
 }

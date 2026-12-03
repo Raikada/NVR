@@ -49,6 +49,11 @@ type Models interface {
 	Ensure(ctx context.Context, id string, by modellib.Actor) (dir string, err error)
 	Progress(id string) (done, total int64, installing bool)
 	Entry(id string) (modellib.Entry, bool)
+	// Path returns the folder of a model that is installed, without
+	// ever downloading it. Detection asks it for the face models only:
+	// they are used when a person installed them and never fetched by
+	// detection itself.
+	Path(id string) (dir string, ok bool)
 }
 
 // Cameras lists the cameras and says which have a low-resolution
@@ -179,6 +184,10 @@ type Service struct {
 
 	mu  sync.Mutex
 	run *run // nil when stopped
+
+	// faceTurn holds one token: face recognition takes one picture at
+	// a time.
+	faceTurn chan struct{}
 }
 
 // run is the state of the service from one Start to the next Stop. A
@@ -199,6 +208,9 @@ type run struct {
 	cams    map[string]*camera
 	watched int
 	stats   stats
+	// faces is where face recognition stands with the worker that is
+	// running now; see faces.go.
+	faces faceState
 }
 
 // camera is one camera being followed.
@@ -221,7 +233,7 @@ func New(d Deps) *Service {
 	if d.MediaRoot == nil {
 		d.MediaRoot = func() string { return "" }
 	}
-	return &Service{d: d, t: defaultTiming()}
+	return &Service{d: d, t: defaultTiming(), faceTurn: make(chan struct{}, 1)}
 }
 
 func (s *Service) logf(level logger.Level, format string, args ...any) {
@@ -287,9 +299,9 @@ func (s *Service) downloadSize(id string) int64 {
 		return 0
 	}
 	if f, ok := e.Files[modellib.Platform()]; ok {
-		return f.Size
+		return f.TotalSize()
 	}
-	return e.Files[modellib.PlatformAny].Size
+	return e.Files[modellib.PlatformAny].TotalSize()
 }
 
 // Status reports what the service is doing.
@@ -432,14 +444,19 @@ func (s *Service) models(ctx context.Context, r *run) (proto.Config, error) {
 	if !ok {
 		return proto.Config{}, modellib.ErrUnknown
 	}
-	return proto.Config{
+	cfg := proto.Config{
 		Version:    proto.Version,
 		RuntimeLib: modellib.RuntimeLib(dirs[modellib.IDOnnxRuntime]),
 		Model:      modellib.DetectorModel(dirs[modellib.IDDetector]),
 		Labels:     entry.Labels,
 		InputSize:  entry.InputSize,
 		Threads:    max(1, min(4, runtime.NumCPU()/2)),
-	}, nil
+	}
+	// The face models are used when they are installed and never
+	// downloaded from here: installing them is how a person switches
+	// face recognition on.
+	cfg.FaceFinder, cfg.FaceEmbedder = s.faceFiles()
+	return cfg, nil
 }
 
 // loop is the life of one run: get the models, run the worker, start
@@ -492,9 +509,18 @@ func (s *Service) loop(ctx context.Context, r *run) {
 			r.set(StateSettingUp, "Starting the detection worker.")
 		}
 		began := time.Now()
-		reason := s.session(ctx, r, cfg, jobs)
+		reason, planned := s.session(ctx, r, cfg, jobs)
 		if ctx.Err() != nil {
 			return
+		}
+		if planned {
+			// The recorder ended the worker itself, to start it with
+			// or without the face models. That is not a failure: it
+			// is not counted and the next worker starts at once.
+			s.logf(logger.Info, "the detection worker is being started again: %s", reason)
+			r.set(StateSettingUp, "Starting the detection worker again: "+reason+".")
+			stuck = false
+			continue
 		}
 		s.logf(logger.Warn, "the detection worker stopped: %s", reason)
 

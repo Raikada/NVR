@@ -15,10 +15,18 @@ const queueSize = 64
 // unit's own header.
 const maxUnit = proto.MaxMessage - 64
 
-// control is a JSON message waiting to be written.
+// control is a message waiting to be written: JSON, or (faces set) a
+// faces request with its picture.
 type control struct {
-	t proto.MsgType
-	v any
+	t     proto.MsgType
+	v     any
+	faces *facesOut
+}
+
+// facesOut is a faces request waiting to be written.
+type facesOut struct {
+	req  proto.FacesRequest
+	jpeg []byte
 }
 
 // camQueue is the units of one camera waiting for the worker.
@@ -65,7 +73,18 @@ func (o *outbox) signal() {
 func (o *outbox) send(t proto.MsgType, v any) {
 	o.mu.Lock()
 	if !o.closed {
-		o.controls = append(o.controls, control{t, v})
+		o.controls = append(o.controls, control{t: t, v: v})
+	}
+	o.mu.Unlock()
+	o.signal()
+}
+
+// sendFaces queues a faces request. It goes out in order with the JSON
+// messages, before units.
+func (o *outbox) sendFaces(req proto.FacesRequest, jpeg []byte) {
+	o.mu.Lock()
+	if !o.closed {
+		o.controls = append(o.controls, control{t: proto.MsgFaces, faces: &facesOut{req, jpeg}})
 	}
 	o.mu.Unlock()
 	o.signal()
@@ -192,9 +211,12 @@ func (o *outbox) run(w *proto.Writer, done <-chan struct{}) error {
 			}
 			o.writing.Store(time.Now().UnixNano())
 			var err error
-			if kind == takeControl {
+			switch {
+			case kind == takeControl && c.faces != nil:
+				err = w.Faces(c.faces.req, c.faces.jpeg)
+			case kind == takeControl:
 				err = w.JSON(c.t, c.v)
-			} else {
+			default:
 				err = w.Unit(u)
 			}
 			o.writing.Store(0)

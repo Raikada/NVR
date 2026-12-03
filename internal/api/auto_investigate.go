@@ -219,6 +219,22 @@ type autoBriefed struct {
 	evs []autoIncidentEvent
 }
 
+// autoBriefedCameras are the cameras of the incidents a turn is
+// briefed with, in the order they first appear.
+func autoBriefedCameras(list []autoBriefed) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, it := range list {
+		for i := range it.evs {
+			if id := it.evs[i].Camera; id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
 // autoBriefRecord writes one incident as a record, and what triage
 // said of it.
 func autoBriefRecord(b *strings.Builder, loc *time.Location, it autoBriefed) {
@@ -945,6 +961,10 @@ func (r *autoRun) investigateCase(caseID string, batch []*store.AIIncident, turn
 			earlier = r.supersede(stored, loc)
 		}
 		spec.Brief = autoBrief(loc, briefed, turn) + earlier
+		// What the assistant remembers goes in front of the brief, in
+		// the part a shortened conversation keeps. Standing instructions
+		// are left out: an investigation looks, it carries out none.
+		spec.Lead = p.api.aiMemoryLead(ctx, aiMemoryBlockOpts{CameraIDs: autoBriefedCameras(briefed)})
 		if err := p.api.saveCaseQuestion(ctx, caseID, autoActorName, spec.Brief); err != nil {
 			p.log(logger.Warn, "investigation %s: the brief could not be saved: %v", caseID, err)
 		}

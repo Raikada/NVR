@@ -37,6 +37,11 @@ func TestAIModelFor(t *testing.T) {
 		// conversation's own model and effort, never a fixed one.
 		{aiPurposeSummary, "medium"},
 		{aiPurposeHelper, "medium"},
+		// Merging learned notes, looking at a vehicle and carrying out
+		// a standing instruction use the card's model and effort.
+		{aiPurposeMemory, "medium"},
+		{aiPurposeRecognition, "medium"},
+		{aiPurposeInstruction, "medium"},
 		// A purpose nobody listed still gets the card's model.
 		{aiPurpose("something new"), "medium"},
 	} {

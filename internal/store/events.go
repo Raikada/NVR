@@ -38,6 +38,14 @@ type Event struct {
 	AssistantJSON string
 	// UpdatedAt is zero when the row never changed after it was stored.
 	UpdatedAt time.Time
+	// RecognisedJSON is a defs.EventRecognition; empty while nobody and
+	// nothing was recognised on the event.
+	RecognisedJSON string
+	// Known is the ids of the profiles recognised on the event, each
+	// between spaces (" id id "); empty when there are none.
+	Known string
+	// Plate is the plate key (A-Z, 0-9) read on the event; empty when none was.
+	Plate string
 }
 
 // ListEventsFilter is the filter struct for EventsRepo.List.
@@ -46,6 +54,8 @@ type ListEventsFilter struct {
 	TypeIDs   []string  // empty = any
 	Sources   []string  // empty = any
 	Labels    []string  // exact labels ("dog", "backpack"); empty = any
+	Known     string    // one profile id: events that person or vehicle was recognised on
+	Plate     string    // a plate key (A-Z, 0-9), or part of one: events whose plate contains it
 	From      time.Time // zero = unbounded
 	To        time.Time // zero = unbounded
 	MinSev    string    // empty = any
@@ -249,6 +259,27 @@ func (r *EventsRepo) SetAssistant(ctx context.Context, id, assistantJSON, stepsJ
 	return r.GetByID(ctx, id)
 }
 
+// SetRecognised stores who and what was recognised on an event: the
+// recognition ("" clears it), the profile ids for the filter, the plate
+// key and the trail. It sets updated_at and returns the row as stored.
+// Nothing else changes. ErrEventNotFound.
+func (r *EventsRepo) SetRecognised(ctx context.Context, id, recognisedJSON, known, plate, stepsJSON string) (*Event, error) {
+	row := r.db.QueryRowContext(ctx, `
+		UPDATE events SET
+			recognised_json = NULLIF(?, ''),
+			known = ?,
+			plate = ?,
+			steps_json = NULLIF(?, ''),
+			updated_at = ?
+		WHERE id = ?
+		RETURNING `+eventRowColumns, recognisedJSON, known, plate, stepsJSON, Now(), id)
+	e, err := scanEvent(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrEventNotFound
+	}
+	return e, err
+}
+
 // GetByID fetches an event by id.
 func (r *EventsRepo) GetByID(ctx context.Context, id string) (*Event, error) {
 	row := r.db.QueryRowContext(ctx, eventSelect+` WHERE id = ?`, id)
@@ -299,6 +330,14 @@ func (r *EventsRepo) List(ctx context.Context, f ListEventsFilter) ([]*Event, st
 		for _, l := range f.Labels {
 			args = append(args, l)
 		}
+	}
+	if f.Known != "" {
+		sb.WriteString(" AND known LIKE '% ' || ? || ' %'")
+		args = append(args, f.Known)
+	}
+	if f.Plate != "" {
+		sb.WriteString(" AND plate LIKE '%' || ? || '%'")
+		args = append(args, f.Plate)
 	}
 	if !f.From.IsZero() {
 		sb.WriteString(" AND occurred_at >= ?")
@@ -417,7 +456,8 @@ const eventRowColumns = `id, camera_id, type_id, source, occurred_at, received_a
        COALESCE(severity, ''), COALESCE(payload_json, ''), COALESCE(region_json, ''),
        COALESCE(acknowledged_at, ''), COALESCE(acknowledged_by, ''), expires_at,
        COALESCE(label, ''), COALESCE(last_at, ''), reports, COALESCE(steps_json, ''),
-       COALESCE(assistant_json, ''), COALESCE(updated_at, '')`
+       COALESCE(assistant_json, ''), COALESCE(updated_at, ''),
+       COALESCE(recognised_json, ''), known, plate`
 
 const eventSelect = `
 SELECT ` + eventRowColumns + `
@@ -432,6 +472,7 @@ func scanEvent(row rowScanner) (*Event, error) {
 		&e.Severity, &e.PayloadJSON, &e.RegionJSON,
 		&ackAt, &e.AcknowledgedBy, &expiresAt,
 		&e.Label, &lastAt, &e.Reports, &e.StepsJSON, &e.AssistantJSON, &updatedAt,
+		&e.RecognisedJSON, &e.Known, &e.Plate,
 	); err != nil {
 		return nil, err
 	}

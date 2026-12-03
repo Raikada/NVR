@@ -25,6 +25,9 @@ var modelUsers = map[string][]string{
 	modellib.IDDetector:     {defs.ModelUserLocalDetection},
 	modellib.IDSpeechEngine: {defs.ModelUserSpeak},
 	modellib.IDVoice:        {defs.ModelUserSpeak},
+	// Installing the face model turns face recognition on and removing
+	// it turns it off, so removing it is never refused (modelInUse).
+	modellib.IDFace: {defs.ModelUserFaceRecognition},
 }
 
 var (

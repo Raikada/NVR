@@ -39,15 +39,17 @@ func helperReport(t *testing.T, text string) (report string, steps, frames int) 
 	return got.Report, got.Steps, got.Frames
 }
 
-// The plain chat has the tools that read, then delegate, then the
-// guard tools. A helper has everything that only looks and nothing
-// else; the guard turn has no delegate.
+// The plain chat has the tools that read, then the memory tools, then
+// delegate, then the guard tools. A helper has everything that only
+// looks and nothing else, so no memory tool; the guard turn has no
+// delegate.
 func TestAIToolsOrderAndHelperTools(t *testing.T) {
 	var want []string
 	for i := range aiReadTools {
 		want = append(want, aiReadTools[i].def.Name)
 	}
 	looking := append(append([]string{}, want...), "look_live")
+	want = append(want, "remember", "update_memory", "forget", "recall", "instruction_done")
 	want = append(want, "delegate")
 	for i := range guardTools {
 		want = append(want, guardTools[i].def.Name)
@@ -66,7 +68,10 @@ func TestAIToolsOrderAndHelperTools(t *testing.T) {
 		require.False(t, aiHelperTools[i].acts, "%s acts", aiHelperTools[i].def.Name)
 	}
 	require.Equal(t, looking, helper)
-	for _, name := range []string{"delegate", "move_camera", "sound_siren", "set_light", "speak", "get_case", "add_note", "set_summary"} {
+	for _, name := range []string{
+		"delegate", "move_camera", "sound_siren", "set_light", "speak", "get_case", "add_note", "set_summary",
+		"remember", "update_memory", "forget", "recall", "instruction_done",
+	} {
 		require.NotContains(t, helper, name)
 	}
 	// A viewer's helper has no audit tools.

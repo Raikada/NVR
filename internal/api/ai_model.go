@@ -3,7 +3,9 @@
 // The owner chooses one model on the AI assistant card, and the
 // recorder uses that model for everything: a chat, scoring an
 // incident, building a case, deciding about a notification and
-// describing footage. Nothing else in the recorder picks a model.
+// describing footage, recognising a vehicle, carrying out a standing
+// instruction and tidying its own notes. Nothing else in the recorder
+// picks a model.
 package api //nolint:revive
 
 // aiPurpose names what a call to a provider is for.
@@ -17,6 +19,9 @@ const (
 	aiPurposeFootage       aiPurpose = "footage"       // describing recorded footage
 	aiPurposeSummary       aiPurpose = "summary"       // writing the notes that replace the older part of a conversation
 	aiPurposeHelper        aiPurpose = "helper"        // a looking job the assistant gave to a helper
+	aiPurposeMemory        aiPurpose = "memory"        // merging the notes the assistant learned into fewer
+	aiPurposeRecognition   aiPurpose = "recognition"   // looking at a vehicle: which one it is, and its plate
+	aiPurposeInstruction   aiPurpose = "instruction"   // carrying out a standing instruction
 )
 
 // aiModelFor is the one place that says which model a provider call

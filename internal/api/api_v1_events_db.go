@@ -65,6 +65,15 @@ type eventDBWire struct {
 	Steps []defs.EventStep `json:"steps,omitempty"`
 	// Assistant is what the assistant made of the event.
 	Assistant *defs.EventAssistant `json:"assistant,omitempty"`
+	// Recognised is who and what was recognised on the event: faces
+	// of people on file, and a vehicle with its plate when one was read.
+	Recognised *defs.EventRecognition `json:"recognised,omitempty"`
+	// FaceSnapshotURL is the full-resolution picture the faces were
+	// found in; the boxes of recognised.faces are fractions of it.
+	FaceSnapshotURL string `json:"face_snapshot_url,omitempty"`
+	// VehicleSnapshotURL is the picture of the vehicle the assistant
+	// was shown.
+	VehicleSnapshotURL string `json:"vehicle_snapshot_url,omitempty"`
 	// UpdatedAt is when the event last changed after it was stored.
 	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
@@ -84,6 +93,7 @@ func (a *API) eventDBWireFromRow(ctx *gin.Context, ev *events.Event) eventDBWire
 		Label:          ev.Label,
 		Steps:          ev.Steps,
 		Assistant:      ev.Assistant,
+		Recognised:     ev.Recognised,
 	}
 	if ev.Reports > 1 {
 		w.Reports = ev.Reports
@@ -116,6 +126,10 @@ func (a *API) eventDBWireFromRow(ctx *gin.Context, ev *events.Event) eventDBWire
 					w.BestSnapshotURL = u
 				case talkAudioKind:
 					w.AudioURL = u
+				case faceSnapshotKind:
+					w.FaceSnapshotURL = u
+				case vehicleSnapshotKind:
+					w.VehicleSnapshotURL = u
 				}
 			}
 		}
@@ -142,6 +156,17 @@ func (a *API) onV1EventsListDB(ctx *gin.Context) {
 	// ("dog,cat"). type_id finds an upgraded event by the type it has now.
 	if v := ctx.Query("label"); v != "" {
 		filter.Labels = strings.Split(v, ",")
+	}
+	// profile_id: events a person or a vehicle on file was recognised
+	// on. plate: a plate in any writing ("abc 1234", "ABC-1234").
+	filter.Known = strings.TrimSpace(ctx.Query("profile_id"))
+	if v := ctx.Query("plate"); v != "" {
+		key, ok := plateKey(v)
+		if !ok {
+			a.writeError(ctx, http.StatusBadRequest, errors.New("plate must have 2 to 10 letters or digits"))
+			return
+		}
+		filter.Plate = key
 	}
 	if v := ctx.Query("from"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)

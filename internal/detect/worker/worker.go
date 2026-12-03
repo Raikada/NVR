@@ -103,13 +103,29 @@ func Main(in io.Reader, out io.Writer, errw io.Writer) int {
 	if err != nil {
 		return fatal(err.Error())
 	}
+	// Face recognition is extra. Its models failing to load is said
+	// in Ready and never stops detection.
+	var faces faceModels
+	faceError := ""
+	if cfg.FaceFinder != "" || cfg.FaceEmbedder != "" {
+		fs, ferr := openFaces(cfg)
+		if ferr != nil {
+			faceError = ferr.Error()
+			fmt.Fprintln(errw, "detection worker: face recognition is off:", faceError)
+		} else {
+			faces = fs
+		}
+	}
 	e := newEngine(w, errw, det)
+	e.startFaces(faces)
 	defer e.shutdown()
 
 	if err := w.JSON(proto.MsgReady, proto.Ready{
-		Version: proto.Version,
-		Input:   [2]int{det.inW, det.inH},
-		Layout:  det.layout.name,
+		Version:   proto.Version,
+		Input:     [2]int{det.inW, det.inH},
+		Layout:    det.layout.name,
+		Faces:     faces != nil,
+		FaceError: faceError,
 	}); err != nil {
 		return exitLost
 	}
@@ -148,6 +164,13 @@ func Main(in io.Reader, out io.Writer, errw io.Writer) int {
 				continue
 			}
 			e.unit(u)
+		case proto.MsgFaces:
+			req, pic, err := proto.DecodeFaces(p)
+			if err != nil {
+				fmt.Fprintln(errw, "detection worker:", err)
+				continue
+			}
+			e.faces(req, pic)
 		default:
 			fmt.Fprintf(errw, "detection worker: message of unknown type %d ignored\n", typ)
 		}
@@ -228,6 +251,12 @@ type engine struct {
 
 	wg   sync.WaitGroup
 	done bool
+
+	// Face recognition; see faceloop.go. faceModels is nil when the
+	// face models are not open.
+	faceModels faceModels
+	faceJobs   chan faceJob
+	faceWG     sync.WaitGroup
 }
 
 func newEngine(w *proto.Writer, errw io.Writer, det *detector) *engine {
@@ -266,6 +295,7 @@ func (e *engine) shutdown() {
 		return
 	}
 	e.done = true
+	e.stopFaces()
 	e.drain()
 	for id, c := range e.cams {
 		c.free()

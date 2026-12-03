@@ -63,9 +63,12 @@ type Options struct {
 
 // manifest is written beside the unpacked files of an installed model.
 type manifest struct {
-	ID          string    `json:"id"`
-	Version     string    `json:"version"`
-	SHA256      string    `json:"sha256"`
+	ID      string `json:"id"`
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+	// With holds the checksums of the entry's further downloads, in
+	// catalog order; absent when it has one.
+	With        []string  `json:"with,omitempty"`
 	Platform    string    `json:"platform"`
 	InstalledAt time.Time `json:"installed_at"`
 	// Files and Bytes count what was unpacked.
@@ -239,7 +242,9 @@ func (l *Library) versionDir(e Entry) string {
 }
 
 // installed reads the entry's manifest. Installed means: the manifest
-// exists and its id, version and sha256 equal the catalog's.
+// exists and its id, version and the sha256 of every download equal
+// the catalog's. The manifest is written only after every download of
+// the entry was fetched and checked.
 func (l *Library) installed(e Entry) (manifest, bool) {
 	f, _, ok := l.file(e)
 	if !ok {
@@ -253,8 +258,13 @@ func (l *Library) installed(e Entry) (manifest, bool) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return manifest{}, false
 	}
-	if m.ID != e.ID || m.Version != e.Version || m.SHA256 != f.SHA256 {
+	if m.ID != e.ID || m.Version != e.Version || m.SHA256 != f.SHA256 || len(m.With) != len(f.With) {
 		return manifest{}, false
+	}
+	for i, w := range f.With {
+		if m.With[i] != w.SHA256 {
+			return manifest{}, false
+		}
 	}
 	return m, true
 }
@@ -279,14 +289,14 @@ func (l *Library) modelLocked(e Entry) defs.Model {
 		// elsewhere, so the row is not blank.
 		for _, key := range []string{"linux/amd64", "linux/arm64"} {
 			if other, has := e.Files[key]; has {
-				m.SizeBytes = other.Size
+				m.SizeBytes = other.TotalSize()
 				break
 			}
 		}
 		return m
 	}
 	m.Supported = true
-	m.SizeBytes = f.Size
+	m.SizeBytes = f.TotalSize()
 	m.SHA256 = f.SHA256
 	if j := l.jobs[e.ID]; j != nil {
 		m.State = defs.ModelStateInstalling
@@ -350,7 +360,7 @@ func (l *Library) startLocked(e Entry, by Actor) (*job, error) {
 	if l.closed {
 		return nil, errClosed
 	}
-	j := &job{done: make(chan struct{}), total: f.Size}
+	j := &job{done: make(chan struct{}), total: f.TotalSize()}
 	l.jobs[e.ID] = j
 	delete(l.failed, e.ID)
 	l.wg.Add(1)
@@ -400,6 +410,10 @@ func (l *Library) Ensure(ctx context.Context, id string, by Actor) (string, erro
 }
 
 // Path returns the installed folder. It never touches the network.
+//
+// For "face" the folder holds both model files, under the names
+// FaceFinderModel and FaceEmbedderModel give; internal/detect is its
+// only user.
 func (l *Library) Path(id string) (string, bool) {
 	e, ok := l.entry(id)
 	if !ok {

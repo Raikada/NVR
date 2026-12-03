@@ -102,36 +102,49 @@ func (l *Library) install(e Entry, f File, key string, j *job) error {
 	}
 	defer os.RemoveAll(work)
 
-	download := filepath.Join(work, "download")
-	if err := l.download(f, download, &j.read); err != nil {
-		return err
-	}
-
 	out := filepath.Join(work, "out")
 	if err := os.Mkdir(out, dirMode); err != nil {
 		return err
 	}
+	// Every download of the entry, one after the other, into the one
+	// folder. Nothing gets its final name before the last of them was
+	// checked, so a failure half way leaves nothing installed.
 	var files int
-	var size int64
-	switch f.Unpack {
-	case UnpackNone:
-		files, size, err = unpackNone(download, out, f)
-	case UnpackZip:
-		files, size, err = unpackZip(download, out, f)
-	case UnpackTarBz2:
-		files, size, err = unpackTarBz2(l.ctx, download, out, f)
-	default:
-		err = fmt.Errorf("the catalog asks for an unknown way to unpack (%q)", f.Unpack)
-	}
-	if err != nil {
-		return fmt.Errorf("%s could not be unpacked: %w", e.Name, err)
+	var size, before int64
+	var with []string
+	for i, part := range f.all() {
+		if i > 0 {
+			with = append(with, part.SHA256)
+		}
+		download := filepath.Join(work, fmt.Sprintf("download-%d", i))
+		if err := l.download(part, download, &j.read, before); err != nil {
+			return err
+		}
+		before += part.Size
+		var n int
+		var bytes int64
+		switch part.Unpack {
+		case UnpackNone:
+			n, bytes, err = unpackNone(download, out, part)
+		case UnpackZip:
+			n, bytes, err = unpackZip(download, out, part)
+		case UnpackTarBz2:
+			n, bytes, err = unpackTarBz2(l.ctx, download, out, part)
+		default:
+			err = fmt.Errorf("the catalog asks for an unknown way to unpack (%q)", part.Unpack)
+		}
+		if err != nil {
+			return fmt.Errorf("%s could not be unpacked: %w", e.Name, err)
+		}
+		files += n
+		size += bytes
 	}
 	if err := l.ctx.Err(); err != nil {
 		return err
 	}
 
 	man := manifest{
-		ID: e.ID, Version: e.Version, SHA256: f.SHA256, Platform: key,
+		ID: e.ID, Version: e.Version, SHA256: f.SHA256, With: with, Platform: key,
 		InstalledAt: time.Now().UTC().Truncate(time.Second), Files: files, Bytes: size,
 	}
 	raw, err := json.MarshalIndent(man, "", "  ")
@@ -222,9 +235,10 @@ func syncTree(root string) error {
 	return nil
 }
 
-// download fetches f to dst, counting bytes into read, and checks its
-// size and SHA-256.
-func (l *Library) download(f File, dst string, read *atomic.Int64) error {
+// download fetches f to dst, counting bytes into read on top of the
+// before bytes of the entry's earlier downloads, and checks its size
+// and SHA-256.
+func (l *Library) download(f File, dst string, read *atomic.Int64, before int64) error {
 	host := hostOf(f.URL)
 	ctx, cancel := context.WithCancel(l.ctx)
 	defer cancel()
@@ -284,7 +298,7 @@ func (l *Library) download(f File, dst string, read *atomic.Int64) error {
 			if _, werr := file.Write(buf[:n]); werr != nil {
 				return fmt.Errorf("the download could not be written to disk: %w", werr)
 			}
-			read.Store(total)
+			read.Store(before + total)
 		}
 		if rerr == io.EOF {
 			break
@@ -316,6 +330,9 @@ func unpackNone(download, out string, f File) (int, int64, error) {
 		return 0, 0, err
 	}
 	dst := filepath.Join(out, name)
+	if _, err := os.Lstat(dst); err == nil {
+		return 0, 0, fmt.Errorf("the catalog names the file %q twice", name)
+	}
 	if err := os.Rename(download, dst); err != nil {
 		return 0, 0, err
 	}

@@ -1,6 +1,6 @@
 // Package modellib is the recorder's model library: a fixed list of
-// downloads (a detection runtime, a detector, a speech engine and a
-// voice), each fetched from where its makers publish it, checked
+// downloads (a detection runtime, a detector, a speech engine, a voice
+// and the face models), each fetched from where its makers publish it, checked
 // against a pinned SHA-256 and unpacked under the data directory.
 package modellib
 
@@ -23,6 +23,7 @@ const (
 	IDDetector     = "yolo26n"
 	IDSpeechEngine = "sherpa-tts"
 	IDVoice        = "voice-en-us-ryan"
+	IDFace         = "face"
 )
 
 // Errors of the library.
@@ -61,6 +62,26 @@ type File struct {
 	// equals an item or lies under an item ending in "/". Empty keeps
 	// all.
 	Keep []string
+	// With holds further downloads of the same entry. Each is fetched
+	// and checked against its own SHA-256 and unpacked into the same
+	// folder; the entry is installed only when all of them are. A
+	// file listed here has no With of its own.
+	With []File
+}
+
+// all returns the file and the ones that come with it, in order.
+func (f File) all() []File {
+	return append([]File{f}, f.With...)
+}
+
+// TotalSize is the size of the download and of the ones that come with
+// it.
+func (f File) TotalSize() int64 {
+	n := f.Size
+	for _, w := range f.With {
+		n += w.Size
+	}
+	return n
 }
 
 // Entry is one thing the library can install.
@@ -89,7 +110,8 @@ var cocoLabels = []string{
 }
 
 // Builtin returns the catalog compiled into the recorder. The values
-// were read from the hosts' own metadata on 2026-12-02.
+// were read from the hosts' own metadata on 2026-12-02 (the face
+// models' on 2026-12-03).
 func Builtin() []Entry {
 	const ortMember = "onnxruntime/capi/libonnxruntime.so.1.31.0"
 	sherpaKeep := []string{"bin/sherpa-onnx-offline-tts", "lib/"}
@@ -198,6 +220,34 @@ func Builtin() []Entry {
 				},
 			},
 		},
+		{
+			ID:   IDFace,
+			Kind: defs.ModelKindFace,
+			Name: "Face recognition (YuNet + SFace)",
+			Summary: "Finds faces when a person is detected and compares them with the people you added in " +
+				"Memory. Runs on this recorder; nothing is sent anywhere.",
+			Version: "2023mar-2021dec",
+			License: "MIT (YuNet), Apache-2.0 (SFace)",
+			Source:  "https://huggingface.co/opencv",
+			Files: map[string]File{
+				PlatformAny: {
+					URL: "https://huggingface.co/opencv/face_detection_yunet/resolve/" +
+						"3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx",
+					SHA256: "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+					Size:   232589,
+					Unpack: UnpackNone,
+					As:     faceFinderName,
+					With: []File{{
+						URL: "https://huggingface.co/opencv/face_recognition_sface/resolve/" +
+							"3d7082438a6e4551e840c9b2bb60b71e8da4b524/face_recognition_sface_2021dec.onnx",
+						SHA256: "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79",
+						Size:   38696353,
+						Unpack: UnpackNone,
+						As:     faceEmbedderName,
+					}},
+				},
+			},
+		},
 	}
 }
 
@@ -220,6 +270,8 @@ func Supported() bool {
 const (
 	runtimeLibName    = "libonnxruntime.so"
 	detectorModelName = "model.onnx"
+	faceFinderName    = "face_detection_yunet_2023mar.onnx"
+	faceEmbedderName  = "face_recognition_sface_2021dec.onnx"
 	speechEngineName  = "sherpa-onnx-offline-tts"
 	voiceTokensName   = "tokens.txt"
 	voiceDataName     = "espeak-ng-data"
@@ -240,6 +292,18 @@ func RuntimeLib(dir string) string {
 // installed folder.
 func DetectorModel(dir string) string {
 	return filepath.Join(dir, detectorModelName)
+}
+
+// FaceFinderModel is where the face finder's model file (YuNet) is
+// inside the face entry's installed folder.
+func FaceFinderModel(dir string) string {
+	return filepath.Join(dir, faceFinderName)
+}
+
+// FaceEmbedderModel is where the model that describes a face (SFace)
+// is inside the face entry's installed folder.
+func FaceEmbedderModel(dir string) string {
+	return filepath.Join(dir, faceEmbedderName)
 }
 
 // found is one file or folder met while searching an installed folder.

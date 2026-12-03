@@ -349,7 +349,10 @@ func (a *API) onV1CaseChat(ctx *gin.Context) {
 			a.writeCaseError(ctx, err)
 			return
 		}
-		lead = sess.toolbox.casePreamble(rctx, detail) + "\n\n"
+		// What the assistant remembers comes after the case, with the
+		// notes about the case's cameras first.
+		lead = sess.toolbox.casePreamble(rctx, detail) + "\n\n" +
+			a.aiChatMemoryLead(rctx, sess, call.role, caseCameraIDs(detail))
 	}
 
 	// The question is saved before the model runs, so it is in the
@@ -373,6 +376,20 @@ func (a *API) onV1CaseChat(ctx *gin.Context) {
 		sess: sess, sessions: a.caseChatSessions(), call: call, lead: lead, question: call.req.Message,
 		onEvent: rec.onEvent, settleLater: true,
 	})
+}
+
+// caseCameraIDs are the cameras a case's folder is about, in the
+// order they first appear.
+func caseCameraIDs(d *defs.CaseDetail) []string {
+	var out []string
+	seen := map[string]bool{}
+	for i := range d.Items {
+		if id := d.Items[i].CameraID; id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // saveCaseQuestion adds what was asked to a case's saved conversation.

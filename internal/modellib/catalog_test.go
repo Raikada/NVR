@@ -29,6 +29,11 @@ func TestBuiltinNamesAndSummaries(t *testing.T) {
 			"Voice: Ryan (US English)",
 			"The voice the assistant speaks with through a camera's loudspeaker. English. It needs the speech engine.",
 		},
+		IDFace: {
+			"Face recognition (YuNet + SFace)",
+			"Finds faces when a person is detected and compares them with the people you added in Memory. " +
+				"Runs on this recorder; nothing is sent anywhere.",
+		},
 	}
 	entries := Builtin()
 	if len(entries) != len(want) {

@@ -45,6 +45,9 @@ type fakeModels struct {
 	labels   []string
 	input    int
 	sizes    map[string]int64
+	// installed is what Path answers with: models that are there
+	// without having been ensured.
+	installed map[string]string
 }
 
 func newFakeModels() *fakeModels {
@@ -53,10 +56,11 @@ func newFakeModels() *fakeModels {
 			modellib.IDOnnxRuntime: "/models/onnxruntime/1",
 			modellib.IDDetector:    "/models/yolo26n/1",
 		},
-		labels:   []string{"person", "car"},
-		input:    640,
-		progress: map[string][2]int64{},
-		sizes:    map[string]int64{modellib.IDOnnxRuntime: 24_000_000, modellib.IDDetector: 10_000_000},
+		labels:    []string{"person", "car"},
+		input:     640,
+		progress:  map[string][2]int64{},
+		installed: map[string]string{},
+		sizes:     map[string]int64{modellib.IDOnnxRuntime: 24_000_000, modellib.IDDetector: 10_000_000},
 	}
 }
 
@@ -89,6 +93,26 @@ func (m *fakeModels) Entry(id string) (modellib.Entry, bool) {
 		e.Labels, e.InputSize = m.labels, m.input
 	}
 	return e, true
+}
+
+func (m *fakeModels) Path(id string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	dir, ok := m.installed[id]
+	return dir, ok
+}
+
+// install makes the face models "installed"; remove takes them away.
+func (m *fakeModels) installFace() {
+	m.mu.Lock()
+	m.installed[modellib.IDFace] = "/models/face/1"
+	m.mu.Unlock()
+}
+
+func (m *fakeModels) removeFace() {
+	m.mu.Lock()
+	delete(m.installed, modellib.IDFace)
+	m.mu.Unlock()
 }
 
 func (m *fakeModels) setFail(err error) {
@@ -280,6 +304,10 @@ type fakeWorker struct {
 	got chan received
 	// answer: reply to the config with Ready by itself.
 	answer bool
+	// faces and faceError are what that Ready says about face
+	// recognition when the config names the face models.
+	faces     bool
+	faceError string
 	// paused: read nothing more from the input.
 	paused atomic.Bool
 	// ignoreClose: stay after the input closed, until killed.
@@ -294,7 +322,7 @@ type fakeWorker struct {
 }
 
 func newFakeWorker() *fakeWorker {
-	w := &fakeWorker{got: make(chan received, 8192), exited: make(chan struct{}), answer: true}
+	w := &fakeWorker{got: make(chan received, 8192), exited: make(chan struct{}), answer: true, faces: true}
 	w.inR, w.inW = io.Pipe()
 	w.outR, w.outW = io.Pipe()
 	w.w = proto.NewWriter(w.outW)
@@ -324,7 +352,13 @@ func (w *fakeWorker) start() {
 			default:
 			}
 			if t == proto.MsgConfig && w.answer {
-				_ = w.w.JSON(proto.MsgReady, proto.Ready{Version: proto.Version, Input: [2]int{640, 640}, Layout: "rows6"})
+				var cfg proto.Config
+				_ = json.Unmarshal(p, &cfg)
+				ready := proto.Ready{Version: proto.Version, Input: [2]int{640, 640}, Layout: "rows6"}
+				if cfg.FaceFinder != "" {
+					ready.Faces, ready.FaceError = w.faces, w.faceError
+				}
+				_ = w.w.JSON(proto.MsgReady, ready)
 			}
 		}
 	}()

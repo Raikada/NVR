@@ -616,7 +616,7 @@ func TestFatalPaths(t *testing.T) {
 		{"missing model", func(c *proto.Config) { c.Model = filepath.Join(dir, "nowhere.onnx") },
 			"The detection model is missing ("},
 		{"wrong version", func(c *proto.Config) { c.Version = proto.Version + 1 },
-			"The recorder and its detection worker do not speak the same version (recorder 2, worker 1)."},
+			"The recorder and its detection worker do not speak the same version (recorder 3, worker 2)."},
 		{"not a library", func(c *proto.Config) { c.RuntimeLib = notALibrary },
 			"The detection runtime could not be loaded: "},
 		{"not a model", func(c *proto.Config) { c.Model = notAModel },

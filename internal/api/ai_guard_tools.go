@@ -540,7 +540,8 @@ func toolMoveCamera(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.T
 			return guardFailed(attrs, fmt.Errorf("%s did not answer: %s", name, perr.Error()))
 		}
 		names := guardPresetNames(presets)
-		attrs["result"] = "ok"
+		// "listed" tells an instruction's turn that nothing was moved.
+		attrs["result"], attrs["listed"] = "ok", "presets"
 		return ai.ToolResult{
 			Text:    toJSONText(map[string]any{"camera": args.Camera, "presets": names}),
 			Summary: fmt.Sprintf("Listed %d presets of %s", len(names), name),

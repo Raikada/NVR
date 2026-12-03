@@ -250,17 +250,161 @@ func TestEventsCarryTheBestSnapshot(t *testing.T) {
 	require.Equal(t, http.StatusNotFound, res5.StatusCode)
 }
 
-// A kind that is not one of the four is refused before anything else.
+// An event a face or a vehicle was recognised on carries the
+// recognition and the two pictures it was made from; the list can be
+// narrowed to a person or vehicle on file and to a plate.
+func TestEventsCarryWhatWasRecognised(t *testing.T) {
+	h := newSP4Harness(t)
+	ctx := ctxpkg.Background()
+	h.insertCamera(t, "cam-a", "cama")
+	now := time.Now().UTC()
+	h.insertEvent(t, "ev-face", "cam-a", "doorbell", now.Add(-3*time.Minute))
+	h.insertEvent(t, "ev-truck", "cam-a", "line_cross", now.Add(-2*time.Minute))
+	h.insertEvent(t, "ev-plain", "cam-a", "tamper", now.Add(-time.Minute))
+
+	_, err := h.evs.Recognise(ctx, "ev-face", events.Recognition{
+		Faces: []defs.EventFace{
+			{Box: [4]float64{0.4, 0.2, 0.1, 0.2}, Match: defs.FaceMatchSure, ProfileID: "p-makayla", Name: "Makayla", Similarity: 0.61},
+			{Box: [4]float64{0.7, 0.2, 0.1, 0.2}, Match: defs.FaceMatchUnknown},
+		},
+		Step: defs.EventStep{By: defs.EventByFaceRecognition, Said: defs.EventSaidFace, Label: "Makayla", Score: 0.61, Text: "Makayla (face match)"},
+	})
+	require.NoError(t, err)
+	_, err = h.evs.Recognise(ctx, "ev-truck", events.Recognition{
+		Vehicle: &defs.EventVehicle{
+			Match: defs.VehicleMatchSure, How: defs.VehicleHowPlate, ProfileID: "v-truck", Name: "Makayla's truck",
+			OwnerID: "p-makayla", OwnerName: "Makayla", Plate: "ABC1234", PlateReadable: true, Description: "white pickup",
+		},
+		Step: defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidVehicle, Label: "Makayla's truck", Text: "Makayla's truck (plate ABC1234)"},
+	})
+	require.NoError(t, err)
+	faceJPG, truckJPG := testJPEGBytes(t, 32, 18), testJPEGBytes(t, 48, 24)
+	for _, pic := range []struct {
+		event, kind string
+		body        []byte
+	}{{"ev-face", faceSnapshotKind, faceJPG}, {"ev-truck", vehicleSnapshotKind, truckJPG}} {
+		p := filepath.Join(h.dir, pic.event+"-"+pic.kind+".jpg")
+		require.NoError(t, os.WriteFile(p, pic.body, 0o644))
+		require.NoError(t, h.st.EventSnapshots.Insert(ctx, &store.EventSnapshot{
+			EventID: pic.event, Kind: pic.kind, Path: p, SizeBytes: int64(len(pic.body)), FetchedAt: now,
+		}))
+	}
+
+	list := func(query string) (int, []map[string]any) {
+		t.Helper()
+		res, err := http.Get(h.srv.URL + "/v1/events" + query)
+		require.NoError(t, err)
+		defer res.Body.Close()
+		var out struct {
+			Items []map[string]any `json:"items"`
+		}
+		if res.StatusCode == http.StatusOK {
+			require.NoError(t, json.NewDecoder(res.Body).Decode(&out))
+		}
+		return res.StatusCode, out.Items
+	}
+	ids := func(items []map[string]any) []string {
+		out := []string{}
+		for _, it := range items {
+			out = append(out, it["id"].(string))
+		}
+		return out
+	}
+
+	status, all := list("")
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, []string{"ev-plain", "ev-truck", "ev-face"}, ids(all))
+	plain, truck, face := all[0], all[1], all[2]
+	for _, key := range []string{"recognised", "face_snapshot_url", "vehicle_snapshot_url"} {
+		require.NotContains(t, plain, key, "an event nothing was recognised on")
+	}
+
+	raw, err := json.Marshal(face["recognised"])
+	require.NoError(t, err)
+	require.JSONEq(t, `{"faces":[
+		{"box":[0.4,0.2,0.1,0.2],"match":"sure","profile_id":"p-makayla","name":"Makayla","similarity":0.61},
+		{"box":[0.7,0.2,0.1,0.2],"match":"unknown"}]}`, string(raw))
+	faceURL, _ := face["face_snapshot_url"].(string)
+	require.Contains(t, faceURL, "/v1/media/snapshots/ev-face/face?")
+	require.Contains(t, faceURL, "sig=")
+	require.NotContains(t, face, "vehicle_snapshot_url")
+
+	raw, err = json.Marshal(truck["recognised"])
+	require.NoError(t, err)
+	require.JSONEq(t, `{"vehicle":{"match":"sure","how":"plate","profile_id":"v-truck","name":"Makayla's truck",
+		"owner_id":"p-makayla","owner_name":"Makayla","plate":"ABC1234","plate_readable":true,"description":"white pickup"}}`, string(raw))
+	truckURL, _ := truck["vehicle_snapshot_url"].(string)
+	require.Contains(t, truckURL, "/v1/media/snapshots/ev-truck/vehicle?")
+	require.NotContains(t, truck, "face_snapshot_url")
+
+	// One event by id carries the same.
+	var one map[string]any
+	res, err := http.Get(h.srv.URL + "/v1/events/ev-face")
+	require.NoError(t, err)
+	require.NoError(t, json.NewDecoder(res.Body).Decode(&one))
+	res.Body.Close()
+	require.Contains(t, one, "recognised")
+	require.Contains(t, one, "face_snapshot_url")
+
+	// The signed addresses serve the two pictures.
+	for url, want := range map[string][]byte{faceURL: faceJPG, truckURL: truckJPG} {
+		res, err := http.Get(h.srv.URL + url)
+		require.NoError(t, err)
+		served, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		require.Equal(t, want, served)
+	}
+	// A signature is for its own kind, and an event without the picture is a 404.
+	res, err = http.Get(h.srv.URL + strings.Replace(faceURL, "/face?", "/vehicle?", 1))
+	require.NoError(t, err)
+	res.Body.Close()
+	require.Equal(t, http.StatusForbidden, res.StatusCode)
+	for _, kind := range []string{faceSnapshotKind, vehicleSnapshotKind} {
+		res, err = http.Get(h.srv.URL + h.a.signedMediaURL("/v1/media/snapshots/ev-plain/"+kind))
+		require.NoError(t, err)
+		res.Body.Close()
+		require.Equal(t, http.StatusNotFound, res.StatusCode, kind)
+	}
+
+	// By who or what was recognised.
+	_, items := list("?profile_id=p-makayla")
+	require.Equal(t, []string{"ev-face"}, ids(items), "her face; the truck is its own profile")
+	_, items = list("?profile_id=v-truck")
+	require.Equal(t, []string{"ev-truck"}, ids(items))
+	_, items = list("?profile_id=p-nobody")
+	require.Empty(t, items)
+
+	// By plate, in any writing, whole or in part.
+	for _, plate := range []string{"ABC1234", "abc 1234", "ABC-1234", "c12"} {
+		_, items = list("?plate=" + strings.ReplaceAll(plate, " ", "%20"))
+		require.Equal(t, []string{"ev-truck"}, ids(items), plate)
+	}
+	_, items = list("?plate=ZZZ999")
+	require.Empty(t, items)
+	for _, bad := range []string{"-", "A", "%20%20", "ABCDEFGHIJKL"} {
+		status, _ = list("?plate=" + bad)
+		require.Equal(t, http.StatusBadRequest, status, bad)
+	}
+	// Both together.
+	_, items = list("?profile_id=v-truck&plate=abc1234")
+	require.Equal(t, []string{"ev-truck"}, ids(items))
+	_, items = list("?profile_id=p-makayla&plate=abc1234")
+	require.Empty(t, items)
+}
+
+// A kind that is not one of the six is refused before anything else.
 func TestMediaSnapshotUnknownKind(t *testing.T) {
 	h := newSP4Harness(t)
-	for _, kind := range []string{"clip", "BEST", "best.jpg"} {
+	for _, kind := range []string{"clip", "BEST", "best.jpg", "faces", "Face", "plate"} {
 		res, err := http.Get(h.srv.URL + h.a.signedMediaURL("/v1/media/snapshots/ev-x/"+kind))
 		require.NoError(t, err)
 		var e defs.APIError
 		require.NoError(t, json.NewDecoder(res.Body).Decode(&e))
 		res.Body.Close()
 		require.Equal(t, http.StatusBadRequest, res.StatusCode, kind)
-		require.Equal(t, "kind must be full, thumb, best or audio", e.Error)
+		require.Equal(t, "kind must be full, thumb, best, face, vehicle or audio", e.Error)
 	}
 }
 

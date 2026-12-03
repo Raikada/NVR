@@ -74,6 +74,8 @@ func (a *API) registerV1AI(r gin.IRouter) {
 	// Chat is open to every signed-in user; each tool checks what
 	// that user may see.
 	r.POST("/ai/chat", a.onV1AIChat)
+	// What the assistant remembers: ai_memory_http.go.
+	a.registerV1AIMemory(r)
 }
 
 func (a *API) aiReady(ctx *gin.Context) bool {
@@ -1295,7 +1297,22 @@ func (a *API) onV1AIChat(ctx *gin.Context) {
 		return
 	}
 	defer sess.mu.Unlock()
-	a.runAITurn(ctx, aiTurn{sess: sess, sessions: a.aiSessions(), call: call, question: call.req.Message})
+	a.runAITurn(ctx, aiTurn{
+		sess: sess, sessions: a.aiSessions(), call: call, question: call.req.Message,
+		lead: a.aiChatMemoryLead(ctx.Request.Context(), sess, call.role, nil),
+	})
+}
+
+// aiChatMemoryLead is what the assistant remembers, for the front of a
+// conversation's first message: it goes in once, in the part a
+// shortened conversation keeps. Only an administrator's or the owner's
+// conversation gets it, as only theirs has the memory tools: the
+// memory holds people's names and what they look like.
+func (a *API) aiChatMemoryLead(ctx context.Context, sess *aiSession, role rbac.Role, cameraIDs []string) string {
+	if sess.primed || (role != rbac.RoleAdmin && role != rbac.RoleOwner) {
+		return ""
+	}
+	return a.aiMemoryLead(ctx, aiMemoryBlockOpts{CameraIDs: cameraIDs, Instructions: true})
 }
 
 // aiChatSession finds a person's plain chat by its id: in memory, or

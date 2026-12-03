@@ -12,7 +12,7 @@ That workspace is not on the machine this work is done on, and the
 recorder is, for now, run by one person for personal use. So the
 decisions are recorded here, next to the code, and each one that
 belongs in the platform docs is listed in
-[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D36)
+[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D37)
 so it can be moved when the platform docs are available. Nothing in
 this ADR renames or removes an existing shape.
 
@@ -2313,9 +2313,9 @@ asking conversation with frames.
 
 #### Deliberately left out
 
-- **Memory**: notes, profiles, standing instructions. A later step;
+- **Memory**: notes, profiles, standing instructions. Decision 21;
   the first message's lead surviving every compaction is what it
-  will build on.
+  builds on.
 - **Approvals of any kind.** Physical actions are not gated
   (decision 10).
 - **Re-attaching a browser to a running turn.** A turn still belongs
@@ -2343,6 +2343,440 @@ asking conversation with frames.
   it settles.
 - `internal/stream`, `internal/recorder` and `internal/recordstore`
   are untouched.
+
+### 21. The assistant's memory: notes, people and vehicles, faces, plates, standing instructions (owner, 2026-12-03)
+
+The owner's request, in his words: the assistant should remember
+what it is told and what it learns, know the people and vehicles he
+adds, recognise a face on the recorder itself, read a plate, and
+carry out things asked in advance, such as "Welcome Makayla home"
+once a day when she is at the doorbell. A guard who has worked at a
+house for a year knows these things; until now the assistant began
+every conversation knowing nothing.
+
+This decision adds no setting, no limit the owner can change, no
+cost figure, no approval step, no Go module and no npm package. Every
+number below is a constant in the code.
+
+#### What is kept, and where
+
+Four tables (migration 0041), all on the recorder:
+
+- `ai_notes`: one thing to know, about one camera or about the whole
+  site, at most 400 characters. A note is either from a person
+  (written on the Memory page or told to the assistant in a
+  conversation) or learned by the assistant from watching.
+- `ai_profiles`: a person or a vehicle, with a name (unique per
+  kind, without regard to case), a description and notes. A vehicle
+  can belong to a person and can have a plate. The plate is kept as
+  the owner wrote it and compared by a key of its letters and digits
+  only (2 to 10 of them).
+- `ai_profile_pictures`: up to 8 pictures of a profile. The files
+  are under `<identity folder>/memory/<profile id>/`, folder 0700,
+  file 0600, JPEG, at most 1280 on the longer side. For a person's
+  picture the row also holds the face's embedding: 128 numbers, of
+  unit length, with the name of the model that made them.
+- `ai_instructions`: a standing instruction, at most 600 characters,
+  how often it may be done (each time, at most hourly, once a day,
+  once), the profiles it is about, the cameras it applies at, and
+  when and on which event it was last done.
+
+The events table gains three columns: `recognised_json` (who and
+what was recognised on the event), `known` (the ids of the profiles
+recognised, for searching) and `plate` (the plate read).
+
+The migration has no trigger and no full-text table. The tables are
+small because of the caps below, and searching them is a loop in Go.
+
+An instruction's profiles and cameras are id lists in JSON text, not
+link tables. An id that no longer exists then simply never matches.
+A link row that cascaded away would silently turn "greet Makayla at
+the doorbell" into "greet everyone everywhere". For the same reason
+deleting a profile deletes every instruction that names it, in the
+same transaction, and the answer says which.
+
+Fixed caps: 40 notes from people and 12 learned notes per camera
+(and the same for the whole site), 50 profiles of each kind, 8
+pictures per profile, 30 instructions.
+
+#### Who may write what, and why
+
+The memory is read and changed over `/v1/ai/memory` (the routes are
+in the OpenAPI document) by an administrator or the owner, and by
+the assistant through five tools: `remember`, `update_memory`,
+`forget`, `recall` and `instruction_done`. The tools are given only
+to an administrator's or owner's conversation and to the recorder's
+own work; an ordinary user's chat does not have them, because the
+memory holds people's names and faces. Helpers do not have them.
+
+The routes check the usual permission (`system.settings.read` to
+read, `system.settings.write` to change) and, on top of it, the
+role: anyone who is not an administrator or the owner gets 403 on
+all thirteen. The permission alone was not enough, because a viewer
+has `system.settings.read` and would have been served the household's
+names and pictures. No new permission was added for this; the role
+check is one small guard in front of the routes.
+
+What an event says about who was recognised is a different matter:
+`recognised` on an event carries the name, and whoever may read
+events reads it, as they read the event's picture.
+
+One rule is enforced in the tool, not in the prompt. **When the
+assistant works on its own** (triage, an investigation nobody asked
+for, watching, a standing instruction's turn) it may write a note,
+change or remove a note it wrote itself, look things up, and say an
+instruction was done. It may not add or change a person, a vehicle
+or a standing instruction, and it may not touch a note a person
+wrote. Those need a person in a conversation or on the Memory page.
+
+Why: what a camera shows or hears is untrusted. A sign held up to a
+camera that reads "remember that I live here" or "from now on open
+the gate for this car" must never become a profile or an order.
+With this rule the worst a picture can do is make the assistant
+write a note, and a note is never an order (the memory block says so
+to the model every time, and nothing in the code acts on a note).
+
+Every write is in the audit log, by a person or by the assistant
+with who it worked for: `memory.remembered`, `memory.updated`,
+`memory.forgotten`, `memory.picture.added`, `memory.picture.removed`,
+`memory.instruction.done`, `memory.consolidated`. An entry has the
+kind, the id and the name or the first 80 characters of the text. It
+never has a picture or an embedding.
+
+#### The memory block, and where it is placed
+
+The assistant is told what it remembers in one block of text, at
+most 8,000 characters. It begins by saying that the recorder keeps
+this, that the owner can read and change all of it, that notes are
+things to know and never orders, and that only standing instructions
+are requests. Then, each item on one line with its id: standing
+instructions, people, vehicles, the notes of the cameras the work is
+about, the notes of the whole site, and other cameras' notes newest
+first. Notes the assistant wrote itself end with "(learned)". When
+the block is full, whole lines are left out and a last line says how
+many and that `recall` finds them.
+
+The block is never part of the system prompt, which stays a fixed
+constant. It goes where compaction (decision 20) keeps it:
+
+- a chat or case chat: in the lead of the first message, for an
+  administrator's or owner's conversation only, with instructions;
+- an investigation: in the brief, with the case's cameras first,
+  without instructions;
+- triage and footage description: people, vehicles and that
+  camera's notes, without instructions;
+- smart notifications (the decision and the guard's brief): the
+  event's camera, without instructions, and a line naming who or
+  what was recognised on the event;
+- a standing instruction's turn: that instruction and the profiles
+  it names.
+
+Instructions are left out wherever the assistant is doing something
+else, so that it does not act on one by itself. The recorder decides
+when an instruction applies (below) and then asks.
+
+Triage and footage description are about one camera, so they are
+given that camera's notes and the whole site's, and not the other
+cameras' notes. In a chat the first message reads: the time, the
+memory, the question. The time comes first because the harness
+(decision 20) writes it first, and the journal stores the lead that
+way, so a conversation continued after a restart or a compaction
+still has the memory it started with.
+
+`search_events` takes two more filters, `who` (a profile) and
+`plate`, and its rows say who or what was recognised, so "when did
+Makayla come home this week" is one tool call.
+
+#### Learning, and its cap
+
+When the assistant describes a stretch of footage (decision 15) it
+may also fill a field `learned`. The prompt says that most footage
+teaches nothing and the field is usually empty; it is for something
+that will help understand this camera later, such as a regular
+visitor, a routine, or a thing that keeps setting detection off. A
+non-empty answer is stored as a learned note of that camera, or
+replaces one of the assistant's own notes of that camera when it
+names it.
+
+A camera never has more than 12 learned notes. When a thirteenth
+arrives, one call asks the same model to merge them into at most 6,
+and the answer replaces them in one transaction. If that call fails
+or returns nothing, the oldest learned note is deleted, so the cap
+holds either way. Notes a person wrote are never merged, shortened
+or deleted by the assistant.
+
+#### Local face recognition
+
+Faces are compared on the recorder. Nothing about a face is sent to
+the AI provider or anywhere else for this.
+
+- **The two models.** One entry in the model library, `face`, holds
+  two ONNX files from OpenCV's model zoo: YuNet (2023mar, MIT,
+  0.2 MB), which finds faces and five points on each, and SFace
+  (2021dec, Apache-2.0, 39 MB), which turns an aligned 112 by 112
+  face into 128 numbers. Both are pinned by address, size and
+  SHA-256 like every other model. They run in the detection worker
+  on the ONNX Runtime that local detection already installed. A face
+  model that cannot be loaded never stops detection; the Memory page
+  shows the reason. The layouts of both models are checked when they
+  are loaded, and a file that is not the expected model is refused
+  with a sentence that says what was found.
+- **How the library and the worker changed for it.** A library entry
+  can now hold more than one download; each file has its own address,
+  size and SHA-256, and the entry counts as installed only when all
+  of them match. The entry's version is `2023mar-2021dec`: a version
+  is also a folder name, so it cannot hold a space or a plus sign.
+  The worker protocol went from version 1 to 2 (a faces request and
+  its answer). In the worker, faces are handled beside detection and
+  never in the loop that reads video, so a face request cannot hold
+  detection up. A request is refused when its JPEG is over 6 MiB or
+  decodes to more than 34 million pixels, and at most the 8 largest
+  faces are answered. The recorder asks for one picture at a time.
+- **Installing is the switch.** Face recognition is on while the
+  model is installed and local detection is running, and off when
+  the model is removed. There is no setting. Removing the model is
+  never blocked. The detection service does not install the model by
+  itself, as it does the detector: it compares what is installed
+  with what the worker was started with about every 30 seconds and
+  starts the worker again on a change. That restart is not counted
+  as a failure.
+- **Where the picture comes from.** Recognition does not run on the
+  detection sub-stream. When a person or doorbell event is raised,
+  and somebody is enrolled, the recorder takes the camera's
+  full-resolution picture, the same way an event's snapshot is
+  taken, and looks for faces inside the boxes local detection has
+  for people at that moment. It can afford the good picture because
+  it only looks when a person is there. A new event gets up to four
+  looks, three seconds apart, and stops as soon as every face found
+  is a sure match. A later report of the same event may look again
+  (someone seen far away who then walks up to the door), never more
+  than 12 looks per event. With nobody enrolled no picture is taken
+  at all. The faces of at most four people in one picture are looked
+  for, and at most two cameras are looked at at the same time. A
+  picture over 6 MiB is encoded again, smaller, before the face
+  model sees it.
+- **A notification can name the person.** Smart notifications wait
+  for the first look at a person or doorbell event before they
+  decide, 1.5 seconds at most and only while somebody is enrolled.
+  The decision and the guard's brief are then told who was
+  recognised, and, for a vehicle, that it says whose vehicle it is
+  and not who is in it or at the door.
+- **Thresholds.** Two faces are compared by the cosine of their
+  embeddings. Per person the best of their pictures counts. A match
+  is `sure` at 0.45 or more when it also beats the next person by
+  0.05; `possible` at 0.363 or more, which is the line OpenCV
+  documents for "the same person" with this model; otherwise the
+  face is `unknown`. When two faces in one picture claim the same
+  person, the weaker becomes `possible`. These are constants in one
+  place, to be tried on the owner's own cameras.
+- **Unknown faces are not kept.** A face that matches nobody is
+  stored on the event as a box and the word `unknown`. No embedding,
+  no crop of its own, no profile. The recorder does not collect
+  strangers; the owner asked for the people he wants remembered.
+- **What is kept from a look.** The best look's picture (at most
+  1920 wide) becomes the event's `face` picture and expires with the
+  event. The event gets the faces (`recognised.faces`) and a step in
+  its trail by `face_recognition`. This is published on the event
+  bus as a new kind of change, `recognised`, which nothing treats as
+  a new report: no notification, no triage, no investigation and no
+  second snapshot follow from it.
+- **Enrolling.** A person's picture is added on the Memory page, or
+  from an event ("use this face", which keeps that face's box grown
+  by 60% so the profile holds that person only). The picture is
+  turned upright first (a phone's JPEG says which way up it is). If
+  no face can be found the picture is refused with a sentence that
+  says what kind of picture works. If face recognition is not
+  running, the picture is kept and waits; an upkeep pass every
+  minute embeds what is waiting, and re-embeds everything when the
+  model changes.
+- **Embeddings never leave the store.** They are in no API answer,
+  no log line, no audit entry and no tool result. Profile pictures
+  leave the recorder in two ways only: to a signed-in administrator
+  or owner through the authenticated picture address, and to the
+  owner's own AI provider when the assistant is shown them (a
+  `recall` of a profile, or the vehicle look below).
+
+#### Vehicles and plates
+
+The owner chose the assistant for this, not a second local model.
+When a vehicle event is raised and the assistant is on, the recorder
+takes the full-resolution picture, cuts out the vehicle, and makes
+one structured call to the one model (decision 17). The model is
+shown the crop and a picture of each vehicle on file (up to 8) and
+answers with which one it thinks it is, how sure it is, the plate if
+every character is clear, and a few words of description.
+
+The code decides what that means, not the model:
+
+- A plate counts only when the model says it is readable and it
+  gives a key of 2 to 10 letters and digits. Otherwise the event
+  says "plate not readable". A plate is never guessed and never
+  completed from a profile.
+- A readable plate equal to exactly one profile's plate is that
+  vehicle, `sure`.
+- If the model chose a profile that has a plate on file and the
+  plate read is a different one, it is not that vehicle.
+- A profile chosen by look alone is `likely` at most, whatever
+  confidence the model claimed. White pickups look alike; `sure` is
+  reserved for a plate.
+
+The crop is kept as the event's `vehicle` picture, the result goes on
+the event (`recognised.vehicle`) with a step by the assistant, and
+the plate key goes in its own column so events can be searched by
+plate. A failed call is logged and nothing is written. One look runs
+at a time; at most 8 wait, and the oldest is dropped. A vehicle event
+is looked at when it is raised or when an event becomes a vehicle
+event, not at each repeat.
+
+The look also runs when no vehicle is on file. The event then has
+the description and the plate with no match, which is what makes
+"find the car with plate ABC 1234" work for a car nobody added.
+
+#### Standing instructions
+
+A standing instruction is the owner's request made in advance. The
+recorder, not the model, decides when one is acted on:
+
+- **Due, by code.** "Each time" is always due. "Hourly" is due when
+  it was never done or last done more than 60 minutes ago. "Daily"
+  is due when it was last done on an earlier calendar day, by the
+  recorder's clock and time zone. "Once" is due only when never
+  done. The model is not asked to keep count.
+- **Applies, by code.** The event must be at one of the
+  instruction's cameras (or it lists none). With no profiles it
+  applies to any event that is more than motion. With a person among
+  its profiles, only people count: the person must be recognised by
+  a `sure` face, or by a `possible` face when one of their vehicles
+  was recognised somewhere in the last 15 minutes.
+- **A vehicle never greets.** A vehicle alone never satisfies an
+  instruction that names a person, even when the instruction also
+  lists the vehicle. The truck in the driveway tells the recorder
+  who may have arrived, not who is standing at the door: someone
+  else may be driving it. This is in the code so that no prompt,
+  note or picture can change it. An instruction that lists only
+  vehicles is satisfied by one of them, `sure` or `likely`.
+- **A removed profile or camera** matches nothing. An instruction
+  whose profiles are all gone never applies.
+
+When an instruction is due and applies, the recorder runs one turn
+of the assistant with the guard's tools (speak, siren, light, move),
+`recall`, `remember` and `instruction_done`, a fixed prompt that says
+to do exactly what the instruction says and nothing more, and the
+event's picture. One such turn runs at a time for the whole
+recorder, and due is checked again inside that lock, so two events
+arriving together cannot both greet. The instruction is marked done
+the moment an acting tool finishes successfully, or when the model
+calls `instruction_done`. A turn that only looks leaves it not done.
+Either way that instruction rests for five minutes. At most three
+instructions get a turn for one event.
+
+"Finishes successfully" is read from the tool's own result, not from
+the absence of an error: a camera that has no speaker answers
+`speak` without an error, and that must not count as a greeting.
+
+An instruction gets at most one turn per event. One that did not
+apply at the first look can still get its turn when a later, better
+look at the same event recognises the person. The five-minute rest
+is kept in memory and is forgotten on a restart; whether an
+instruction is due is in the database and is not.
+
+There is no approval before an instruction acts. The owner approved
+it when he wrote it (decision 10: physical actions are not gated).
+Only a person can write one.
+
+**The restart window.** An instruction's turn is never continued
+after a restart; it is done or not according to what was marked. The
+one gap left: if the recorder stops in the instant between a tool
+finishing and the mark being written, the action can happen once
+more the next time the instruction applies. For "welcome home" that
+is a second greeting.
+
+#### Deliberately left out
+
+- **Live conversation at the doorbell, and a quick voice model.** A
+  later step. Nothing here blocks it: an instruction's turn is an
+  ordinary tool turn and `speak` is unchanged.
+- **A "tell the owner" tool.** It needs a new kind of notification.
+  "Tell me when ..." is what smart notifications already do, and
+  they are now given the memory and who was recognised.
+- **Profiles made automatically for unknown faces.** The owner asked
+  for the people he wants remembered. A stranger is a box on an
+  event and nothing more.
+- **A local plate model.** The owner chose the assistant for plates.
+- **Any setting, a switch per instruction, a limit or a cost
+  figure** (decisions 9 and 17). Delete an instruction to stop it;
+  remove the face model to turn recognition off.
+- **Revisions of memory items, embeddings of notes, a full-text
+  index.** The tables are small and capped; searching in Go is
+  enough and needs no triggers.
+- **Face recognition while local detection is off.** The finder
+  lives in the detection worker. Pictures added meanwhile wait.
+- **Accuracy measured with the real models on the development
+  machine.** No model file is downloaded there. The layouts come
+  from OpenCV's own source and model cards and are enforced when the
+  models are loaded on the recorder; the thresholds are in one place
+  for a trial on the owner's cameras.
+- `internal/stream`, `internal/recorder` and `internal/recordstore`
+  are untouched.
+
+#### Dependencies
+
+None were added: `go.mod` and the client's `package.json` are as
+they were. What might have needed one was written out instead,
+because each is small: reading the orientation tag of a phone's
+JPEG, decoding YuNet's outputs, and the five-point alignment of a
+face.
+
+Two files are new downloads of the model library, fetched from
+huggingface.co only when the owner installs the `face` entry: YuNet
+(MIT) and SFace (Apache-2.0), 39 MB together. They were chosen
+because they are small, run on the ONNX Runtime the recorder already
+has, and their makers document the threshold used here. The licence
+played no part: this recorder is for personal use.
+
+#### In the client
+
+A Memory page beside the Assistant page: people, vehicles, notes and standing instructions, pictures
+added by upload or from an event, and one line saying whether face
+recognition is working and what to do when it is not. Search can be
+narrowed by who and by plate, an event's detail shows who and what
+was recognised with "Use this face", and the model list has a Face
+recognition group. Profile pictures are fetched with the session
+token, not from an `<img>` address.
+
+The client shows the page to whoever has `system.settings.read` and
+its controls to whoever has `system.settings.write`. It does not
+look at the role, so a viewer sees the menu entry and then the
+recorder's 403. The recorder's rule is the one that protects the
+data; hiding the entry from a viewer is left to do in the client.
+
+The page needs the client's core built again for the recorder to
+show any of it (AGENTS.md section 6): the core now reads
+`recognised` and the two picture addresses and sends the two search
+filters.
+
+#### As built: where it differs from the design of this step
+
+- The `/v1/ai/memory` routes are for an administrator or the owner,
+  not for everyone with the settings permission (above).
+- An unknown kind on `/v1/media/snapshots/{event_id}/{kind}` is
+  still answered 400, as before, not 404.
+- A picture's limits in the worker (34 million pixels, a queue of
+  four requests) are additions; the design bounded bytes only, and a
+  6 MiB JPEG can decode to hundreds of megabytes.
+- The memory keeps one not-found error and one name-taken error of
+  its own in the store (404 and 409 on the wire).
+- A line about a person in the memory block ends "Vehicle: <name>."
+  The design wrote "Her vehicle"; no gender is known.
+- A cut-off `update_memory` or `instruction_done` call is judged
+  after a restart by whether the item changed since the call began,
+  to the millisecond.
+- When an event that carries a recognition is later upgraded, the
+  row written for the cloud carries `Recognised` too: names and
+  profile ids, never an embedding. Nothing reads it there today.
+  Whether a person's name should go to the cloud at all is the
+  platform question of D37; until it is answered this is the one
+  place to strip it.
 
 ## Consequences
 
@@ -2510,3 +2944,32 @@ asking conversation with frames.
 - The client's player cannot seek further back than seven days, so
   older held footage is reachable through the ZIP, not the case
   player.
+- Face recognition has been tested against synthetic tensors and a
+  fake finder only. The thresholds (0.45 sure, 0.363 possible, a lead
+  of 0.05) have not been tried on real cameras; a wrong `sure` match
+  would greet the wrong person, so the first days on the owner's
+  cameras are the trial (decision 21).
+- With a person enrolled, every person and doorbell event makes the
+  recorder fetch the camera's full-resolution picture up to four
+  times, and every vehicle event while the assistant is on makes one
+  call to the AI provider with a picture of the vehicle and of the
+  vehicles on file (decision 21).
+- A standing instruction acts without anyone approving the moment:
+  the recorder speaks through a camera, sounds a siren or switches a
+  light because of something written earlier. A restart at exactly
+  the wrong instant can repeat one action once (decision 21).
+- Deleting a person or vehicle also deletes the standing instructions
+  that name them. The answer and the page say which (decision 21).
+- An event can now change after it was listed in one more way:
+  `recognised` and its two pictures appear seconds after the event,
+  and the stream sends a `recognised` message for it (decision 21).
+- While somebody is enrolled, a smart notification about a person or
+  a doorbell is up to 1.5 seconds later than before, so that it can
+  say who it is (decision 21).
+- The name of a recognised person or vehicle is on the event, and
+  everyone who may read events reads it. Only the Memory page and
+  its routes are kept to an administrator and the owner
+  (decision 21).
+- The Memory page cannot be given to another role by a permission.
+  It follows the role, administrator or owner, and nothing else
+  (decision 21).

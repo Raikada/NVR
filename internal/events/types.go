@@ -7,8 +7,9 @@
 // An event is one occurrence at one camera. The first report of it
 // creates the row; later reports of the same occurrence (the camera's
 // own motion or person report, local detection's finding, the
-// assistant's judgement) update that row and are published on the same
-// bus, marked with what changed (Event.Change).
+// assistant's judgement, a recognised face or vehicle) update that row
+// and are published on the same bus, marked with what changed
+// (Event.Change).
 package events
 
 import (
@@ -51,6 +52,9 @@ type Event struct {
 	// Assistant is what the assistant made of the event; nil until it
 	// judged it.
 	Assistant *defs.EventAssistant
+	// Recognised is who and what was recognised on the event; nil when
+	// nothing was.
+	Recognised *defs.EventRecognition
 	// UpdatedAt is zero when the event never changed after it was stored.
 	UpdatedAt time.Time
 	// Change says what this message on the bus, or the event Insert
@@ -67,6 +71,11 @@ const (
 	Upgraded Change = "upgraded" // a report gave it a higher type (motion -> person)
 	Repeated Change = "repeated" // another report joined; the type did not change
 	Judged   Change = "judged"   // the assistant's judgement was attached
+	// Recognised: a face or a vehicle was recognised and attached. It is
+	// not a report: nobody notifies, triages, investigates or takes a
+	// picture because of it. The event stream sends it so that a client
+	// can show the name.
+	Recognised Change = "recognised"
 )
 
 // FirstBy reports whether exactly one report in the trail is by `by`
@@ -98,6 +107,16 @@ type Judgement struct {
 	At       time.Time // zero: now
 }
 
+// Recognition is what was recognised on an event.
+type Recognition struct {
+	Faces   []defs.EventFace   // nil: leave the faces as they are; non-nil: replace them
+	Vehicle *defs.EventVehicle // nil: leave the vehicle as it is
+	// Step is the trail entry: By, Said, Label, Score, Model and Text are
+	// the caller's. By is face_recognition or assistant, Said face or
+	// vehicle. At zero = now.
+	Step defs.EventStep
+}
+
 // ListFilter is the typed filter accepted by Service.List, mapped 1:1
 // onto store.ListEventsFilter inside the service.
 type ListFilter struct {
@@ -105,6 +124,8 @@ type ListFilter struct {
 	TypeIDs   []string
 	Sources   []string
 	Labels    []string // exact labels, such as "dog"; empty = any
+	Known     string   // one profile id: events that person or vehicle was recognised on
+	Plate     string   // a plate key (A-Z, 0-9) or part of one
 	From, To  time.Time
 	MinSev    string
 	OnlyUnack bool

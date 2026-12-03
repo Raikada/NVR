@@ -53,26 +53,11 @@ func openDetector(cfg proto.Config) (_ *detector, err error) {
 	// Nothing leaves this process.
 	_ = ort.DisableTelemetry()
 
-	threads := cfg.Threads
-	if threads < 1 {
-		threads = 1
-	}
-	opts, oerr := ort.NewSessionOptions()
+	opts, oerr := sessionOptions(cfg.Threads)
 	if oerr != nil {
 		return nil, fmt.Errorf("The detection runtime could not be set up: %v.", oerr) //nolint:revive,staticcheck
 	}
 	defer opts.Destroy() //nolint:errcheck
-	if oerr = opts.SetIntraOpNumThreads(threads); oerr == nil {
-		oerr = opts.SetInterOpNumThreads(1)
-	}
-	if oerr == nil {
-		// Between pictures the runtime's threads sleep instead of
-		// spinning, so an idle worker costs the recorder nothing.
-		oerr = opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0")
-	}
-	if oerr != nil {
-		return nil, fmt.Errorf("The detection runtime could not be set up: %v.", oerr) //nolint:revive,staticcheck
-	}
 
 	ins, outs, ierr := ort.GetInputOutputInfoWithOptions(cfg.Model, opts)
 	if ierr != nil {
@@ -133,6 +118,31 @@ func openDetector(cfg proto.Config) (_ *detector, err error) {
 		return nil, fmt.Errorf("The detection runtime could not be set up: %v.", err) //nolint:revive,staticcheck
 	}
 	return d, nil
+}
+
+// sessionOptions are the options every model of the worker is opened
+// with. The caller destroys them.
+func sessionOptions(threads int) (*ort.SessionOptions, error) {
+	if threads < 1 {
+		threads = 1
+	}
+	opts, err := ort.NewSessionOptions()
+	if err != nil {
+		return nil, err
+	}
+	if err = opts.SetIntraOpNumThreads(threads); err == nil {
+		err = opts.SetInterOpNumThreads(1)
+	}
+	if err == nil {
+		// Between pictures the runtime's threads sleep instead of
+		// spinning, so an idle worker costs the recorder nothing.
+		err = opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0")
+	}
+	if err != nil {
+		_ = opts.Destroy()
+		return nil, err
+	}
+	return opts, nil
 }
 
 // close frees the model and unloads the runtime.

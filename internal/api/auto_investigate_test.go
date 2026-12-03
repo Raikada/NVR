@@ -512,6 +512,10 @@ func TestAutoInvestigatorHasNoToolThatActsOutward(t *testing.T) {
 			// Adds to the one case the turn is bound to.
 		case name == "delegate":
 			// Starts a helper that can only look.
+		case name == "remember", name == "update_memory", name == "forget", name == "recall", name == "instruction_done":
+			// The recorder's own memory. Working on its own, the
+			// assistant may only keep and change its own notes
+			// (TestMemoryToolsOnItsOwn).
 		default:
 			require.True(t, strings.HasPrefix(name, "list_") || strings.HasPrefix(name, "search_") ||
 				strings.HasPrefix(name, "get_") || name == "link_to" || name == "audit_summary" ||

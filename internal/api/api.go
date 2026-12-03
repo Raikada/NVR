@@ -3,6 +3,7 @@ package api //nolint:revive
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -165,6 +166,16 @@ type API struct {
 	// lifecycle rows for this recorder. Read-only access from the
 	// /v1/recorder/identity handler.
 	updatePollState UpdatePollSnapshot
+
+	// Faces is local face recognition; nil on a recorder without it.
+	// Every face feature then reports "not installed".
+	Faces FaceFinder
+	// MemoryDir is the folder the assistant's profile pictures are kept
+	// in (<identity folder>/memory). Empty: pictures cannot be kept.
+	MemoryDir string
+	// Detections is what local detection sees on a camera at a moment,
+	// as JSON; nil without local detection.
+	Detections func(cameraID string, at time.Time) json.RawMessage
 
 	// snapshotCapture is the snapshots service's on-demand fetch ladder
 	// (vendor CGI → ONVIF URI → live frame grab). Wired by Core via

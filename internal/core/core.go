@@ -1277,6 +1277,9 @@ func (p *Core) createResources(initial bool) error {
 					modelsDir = "identity"
 				}
 			}
+			// What the assistant remembers keeps its pictures of people
+			// and vehicles here; the rest is in the database.
+			i.MemoryDir = filepath.Join(modelsDir, "memory")
 			lib, lerr := modellib.New(modellib.Options{
 				Dir:       filepath.Join(modelsDir, "models"),
 				UserAgent: "raikada-nvr/" + string(version),
@@ -1317,6 +1320,11 @@ func (p *Core) createResources(initial bool) error {
 				if p.notifDispatcher != nil {
 					p.notifDispatcher.SetDetectionSource(detection.Current)
 				}
+				// The assistant's memory recognises faces with the
+				// detection worker, when the face model is installed,
+				// and looks for them where detection sees a person.
+				i.Faces = api.NewFaceFinder(detection)
+				i.Detections = detection.Current
 			}
 			if rerr := reg.Register(api.NewLocalDetectionExtension(i, detection)); rerr != nil {
 				return rerr
@@ -1346,7 +1354,7 @@ func (p *Core) createResources(initial bool) error {
 		// second set beside them.
 		loopCtx, loopCancel := context.WithCancel(p.fndCtx)
 		var loops sync.WaitGroup
-		loops.Add(3)
+		loops.Add(5)
 		// Switches off what the assistant switched on at a camera, and
 		// sends back a camera it turned, also after a restart.
 		go func() {
@@ -1364,6 +1372,19 @@ func (p *Core) createResources(initial bool) error {
 		go func() {
 			defer loops.Done()
 			i.RunAIJournal(loopCtx)
+		}()
+		// Reads the faces of profile pictures that were added while face
+		// recognition was not running, and removes picture files nothing
+		// refers to.
+		go func() {
+			defer loops.Done()
+			i.RunMemoryUpkeep(loopCtx)
+		}()
+		// Recognises the people and vehicles the owner put on file when
+		// an event shows one, and carries out standing instructions.
+		go func() {
+			defer loops.Done()
+			i.RunWatch(loopCtx)
 		}()
 		// Writes a short description of footage that had something in
 		// it, while the AI assistant is on.

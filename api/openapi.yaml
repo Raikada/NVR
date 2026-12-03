@@ -271,6 +271,34 @@ tags:
       and so is a conversation that has grown too long for the model.
       In a chat these arrive as an `error` event.
 
+      The assistant has a memory (`/v1/ai/memory`): notes about the
+      site and its cameras, the people and vehicles the owner wants
+      it to know, with pictures, and standing instructions such as
+      "Welcome Makayla home". It is kept on the recorder and the
+      owner can read and change all of it. Every `/v1/ai/memory`
+      route is for an administrator or the owner only, whatever
+      permissions another role has, because the memory holds
+      people's names and faces. The assistant is given it
+      at the start of its work. In a conversation with an
+      administrator it can add to it and change it; working on its
+      own it can only write and tidy its own notes and say that a
+      standing instruction was done, so nothing a camera shows or
+      hears can become a person it trusts or an order it follows.
+      Faces are compared on the recorder by a model from the model
+      library (`face`) and are never sent anywhere; a face that
+      matches nobody is not kept. Vehicles and plates are looked at
+      by the assistant's model. None of this has a setting: face
+      recognition is on while the `face` model is installed, and the
+      rest runs while the assistant is on. Every change to the
+      memory is logged, by a person (actor kind `user`) or by the
+      assistant (`ai`, with who it worked for): `memory.remembered`,
+      `memory.updated`, `memory.forgotten`, `memory.picture.added`,
+      `memory.picture.removed`, `memory.instruction.done` and
+      `memory.consolidated` (the assistant merged its own learned
+      notes of one camera). An entry carries the kind, the id and
+      the name or the first 80 characters of the text; never a
+      picture and never a face's numbers.
+
       A conversation is written down on the recorder step by step
       while it lasts, as text only: no pictures, and none of Claude's
       reasoning. (An OpenAI-compatible server may demand the reasoning
@@ -2741,15 +2769,23 @@ components:
       description: One entry of the model library.
       required: [id, kind, name, summary, version, size_bytes, source, license, sha256, supported, state, used_by]
       properties:
-        id: { type: string, description: '`onnxruntime`, `yolo26n`, `sherpa-tts` or `voice-en-us-ryan`.' }
-        kind: { type: string, enum: [runtime, detector, voice] }
+        id: { type: string, description: '`onnxruntime`, `yolo26n`, `sherpa-tts`, `voice-en-us-ryan` or `face`.' }
+        kind:
+          type: string
+          enum: [runtime, detector, voice, face]
+          description: |
+            `face` is local face recognition: one entry that holds two
+            files (a face finder and a face embedder) and is shown as
+            one model whose size is their sum. Installing it turns
+            face recognition on and removing it turns it off; there is
+            no other switch.
         name: { type: string }
         summary: { type: string, description: 'One plain sentence saying what it is for.' }
-        version: { type: string }
-        size_bytes: { type: integer, format: int64, description: 'The size of the download for this recorder''s processor. When there is no build for it, the size of the Intel/AMD build, so the row is not blank.' }
+        version: { type: string, description: 'For `face` it names both files: `2023mar-2021dec`.' }
+        size_bytes: { type: integer, format: int64, description: 'The size of the download for this recorder''s processor; of all its files together when the entry has more than one. When there is no build for it, the size of the Intel/AMD build, so the row is not blank.' }
         source: { type: string, description: 'The page of whoever publishes it.' }
         license: { type: string }
-        sha256: { type: string, description: 'Of the download. Empty when there is no build for this recorder''s processor.' }
+        sha256: { type: string, description: 'Of the download; of the first file when the entry has more than one (each further file is checked against its own). Empty when there is no build for this recorder''s processor.' }
         supported: { type: boolean, description: 'False when there is no build for this recorder''s processor.' }
         state:
           type: string
@@ -2762,7 +2798,7 @@ components:
         used_by:
           type: array
           description: What uses it. Never null.
-          items: { type: string, enum: [local_detection, speak] }
+          items: { type: string, enum: [local_detection, speak, face_recognition] }
 
     ModelList:
       type: object
@@ -2825,8 +2861,8 @@ components:
         several reports (see the Events tag). It can change after it
         was first listed: `type_id`, `source` and `payload` when a
         report upgrades it, and `label`, `last_at`, `reports`,
-        `steps`, `assistant` and `updated_at` at any time. `id`,
-        `occurred_at` and `received_at` never change.
+        `steps`, `assistant`, `recognised` and `updated_at` at any
+        time. `id`, `occurred_at` and `received_at` never change.
       required: [id, camera_id, type_id, source, occurred_at, received_at, severity, expires_at]
       properties:
         id: { type: string }
@@ -2867,6 +2903,7 @@ components:
             stored before the trail existed.
           items: { $ref: '#/components/schemas/EventStep' }
         assistant: { $ref: '#/components/schemas/EventAssistant' }
+        recognised: { $ref: '#/components/schemas/EventRecognition' }
         updated_at: { type: string, format: date-time, description: 'When the event last changed after it was stored. Absent when it never did.' }
         payload:
           description: |
@@ -2892,6 +2929,22 @@ components:
             one within 30 seconds of local detection's first report.
             Present on any event local detection reported into,
             including one a camera raised first; absent otherwise.
+        face_snapshot_url:
+          type: string
+          description: |
+            The picture face recognition looked at (`.../face`,
+            signed): the camera's full picture at the moment of the
+            best look, at most 1920 wide. The boxes of
+            `recognised.faces` are fractions of this picture. Present
+            when a face was found on the event; it may be replaced by
+            a better look.
+        vehicle_snapshot_url:
+          type: string
+          description: |
+            The picture of the vehicle the assistant was shown
+            (`.../vehicle`, signed), cut out of the camera's full
+            picture, at most 1280 wide. Present when a vehicle on the
+            event was looked at.
         audio_url: { type: string, description: 'On a `talk` event recorded while `talk_record_audio` was on: what was said (`.../audio`, signed).' }
         clip_id: { type: string }
 
@@ -2901,7 +2954,10 @@ components:
       required: [at, by, said]
       properties:
         at: { type: string, format: date-time, description: 'The recorder''s clock.' }
-        by: { type: string, enum: [camera, local_detection, assistant, user, recorder] }
+        by:
+          type: string
+          enum: [camera, local_detection, assistant, user, recorder, face_recognition]
+          description: '`face_recognition` is the recorder''s own face recognition; it sends nothing anywhere.'
         source: { type: string, description: 'For a camera: the channel it reported on, such as `amcrest` or `onvif`.' }
         said:
           type: string
@@ -2909,9 +2965,12 @@ components:
             The event type the reporter gave (`motion`, `person`). For
             the assistant it is what it was doing: `notification` (it
             decided about the event's notification) or `triage` (it
-            scored the incident the event is part of).
-        label: { type: string, description: 'Local detection: the model''s word.' }
-        score: { type: number, minimum: 0, maximum: 1, description: 'Local detection: how sure the model was.' }
+            scored the incident the event is part of). A recognition
+            step says `face` (by `face_recognition`) or `vehicle` (by
+            `assistant`); an event has at most one of each, and a
+            later look replaces the earlier one.
+        label: { type: string, description: 'Local detection: the model''s word. A recognition step: the name of the person or vehicle, absent when nobody on file matched.' }
+        score: { type: number, minimum: 0, maximum: 1, description: 'Local detection: how sure the model was. A face step: the similarity of the best face.' }
         track_id: { type: string, description: 'Local detection: the thing it was following.' }
         box:
           type: array
@@ -2919,9 +2978,9 @@ components:
           maxItems: 4
           items: { type: number }
           description: 'Local detection: x, y, width and height as fractions of the picture, from the top left.'
-        model: { type: string, description: 'The detector''s id in the model library (local detection) or the model''s id (assistant).' }
+        model: { type: string, description: 'The detector''s id in the model library (local detection), the model''s id (assistant) or the face model''s name (face recognition).' }
         title: { type: string, description: 'The assistant: a few words.' }
-        text: { type: string, description: 'The assistant: what it said in a sentence or two. From triage it begins "Scored N of 100.".' }
+        text: { type: string, description: 'The assistant: what it said in a sentence or two. From triage it begins "Scored N of 100.". A recognition step: a plain line such as "Makayla (face match)", "Possibly Makayla", "A face that is not on file" or "Looks like Makayla''s truck; plate not readable".' }
         urgency: { type: string, enum: [low, normal, high], description: 'The assistant, from a notification decision.' }
         count: { type: integer, minimum: 2, description: 'How many reports the step stands for, when more than one: repeats of the same report are counted, not listed.' }
         last_at: { type: string, format: date-time, description: 'When the latest of those reports came. Present with `count`.' }
@@ -2943,6 +3002,81 @@ components:
         category: { type: string, description: 'From triage.' }
         model: { type: string, description: 'The model that judged it: the one chosen on the AI assistant card.' }
         at: { type: string, format: date-time }
+
+    EventRecognition:
+      type: object
+      description: |
+        Who and what was recognised on an event. Faces come from the
+        recorder's own face recognition, which runs when a person or
+        doorbell event is raised and compares the faces it finds with
+        the people in the assistant's memory. The vehicle comes from
+        the assistant, which is shown the vehicle and the vehicles in
+        its memory. Absent on an event where nothing was looked at or
+        nothing was found.
+
+        Faces are looked for only while at least one person has a
+        face on file. A vehicle is looked at whenever the assistant is
+        on, also with no vehicle on file: the event then carries its
+        description and plate with `match: none`. Anyone who may read
+        events reads the names here; the profiles themselves and their
+        pictures are for an administrator or the owner.
+      properties:
+        faces:
+          type: array
+          description: The faces found in the face picture, at most 8. Absent when none were.
+          items: { $ref: '#/components/schemas/EventFace' }
+        vehicle: { $ref: '#/components/schemas/EventVehicle' }
+
+    EventFace:
+      type: object
+      description: |
+        One face found on an event. A face that matches nobody on
+        file is a box with `match: unknown` and nothing else. Nothing
+        about such a face is kept anywhere; a face's numbers
+        (its embedding) are never served.
+      required: [box, match]
+      properties:
+        box:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items: { type: number }
+          description: 'x, y, width and height as fractions of the face picture (`face_snapshot_url`), from the top left.'
+        match:
+          type: string
+          enum: [sure, possible, unknown]
+          description: |
+            `sure`: the face is at least 0.45 like a picture of this
+            person and at least 0.05 more like them than like anybody
+            else on file. `possible`: at least 0.363 like them, the
+            line the face model's makers give for "the same person".
+            `unknown`: nobody on file. Only a `sure` face is found by
+            `profile_id` on `GET /v1/events`.
+        profile_id: { type: string, description: 'The person profile. Never present when `match` is `unknown`.' }
+        name: { type: string, description: 'The profile''s name when the look was made.' }
+        similarity: { type: number, minimum: 0, maximum: 1, description: 'How alike, to two decimals. Absent when `match` is `unknown`.' }
+
+    EventVehicle:
+      type: object
+      description: |
+        What the assistant made of the vehicle on an event. The
+        recorder decides the match from the assistant's answer by
+        fixed rules: a plate read with certainty that equals one
+        profile's plate is `sure`; a look alone is never more than
+        `likely`; a readable plate that differs from the plate of the
+        profile the assistant chose is `none`.
+      required: [match, plate_readable]
+      properties:
+        match: { type: string, enum: [sure, likely, none] }
+        how: { type: string, enum: [look, plate, look_and_plate], description: 'What the match rests on. Absent when `match` is `none`.' }
+        profile_id: { type: string, description: 'The vehicle profile. Absent when `match` is `none`.' }
+        name: { type: string }
+        owner_id: { type: string, description: 'The person profile the vehicle belongs to, when it has one.' }
+        owner_name: { type: string }
+        plate: { type: string, description: 'The plate as read, capital letters and digits only. Absent when it could not be read.' }
+        plate_readable: { type: boolean, description: 'False when any character of the plate was unclear. A plate is never guessed or completed from memory.' }
+        description: { type: string, description: 'Colour and kind in a few words, such as "white pickup".' }
+        model: { type: string, description: 'The model that looked: the one chosen on the AI assistant card.' }
 
     EventStreamMessage:
       type: object
@@ -2976,17 +3110,25 @@ components:
           nullable: true
           allOf:
             - $ref: '#/components/schemas/EventAssistant'
+        Recognised:
+          nullable: true
+          description: As `recognised` on `StoredEvent`; null when nothing was recognised.
+          allOf:
+            - $ref: '#/components/schemas/EventRecognition'
         UpdatedAt: { type: string, format: date-time, description: 'The zero time when the event never changed.' }
         Change:
           type: string
-          enum: ['', upgraded, repeated, judged]
+          enum: ['', upgraded, repeated, judged, recognised]
           description: |
             What the message is about. Empty: a new event. `upgraded`:
             a report gave an event a higher type (motion became
             person). `repeated`: another report joined it and its
             type did not change. `judged`: the assistant's judgement
-            was attached. The last three carry the `ID` of an event
-            sent before.
+            was attached. `recognised`: a face or a vehicle was
+            recognised and `Recognised` and `Steps` were updated;
+            nothing else about the event changed, and no
+            notification follows from it. The last four carry the
+            `ID` of an event sent before.
 
     ExtensionRequirement:
       type: object
@@ -3408,6 +3550,261 @@ components:
           type: string
           format: date-time
           description: Set when older decisions remain. Send it as `before` to read the next page.
+
+    AINote:
+      type: object
+      description: |
+        One thing the assistant keeps in mind about the site or about
+        one camera. A note is something to know, never an order. A
+        person writes it here or tells the assistant in a
+        conversation (`source: person`), or the assistant learns it
+        from watching (`source: assistant`). At most 40 notes from
+        people and 12 learned notes are kept per camera, and the same
+        for the whole site; when the learned ones pass 12 the
+        assistant merges them into at most 6. It never merges,
+        shortens or removes a note a person wrote.
+      required: [id, camera_id, text, source, written_by, created_at, updated_at]
+      properties:
+        id: { type: string }
+        camera_id: { type: string, description: 'The camera the note is about. Empty: the whole site.' }
+        text: { type: string, maxLength: 400 }
+        source: { type: string, enum: [person, assistant] }
+        written_by: { $ref: '#/components/schemas/CaseActor' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AINoteCreate:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 400, description: 'Counted after spaces at the ends are removed.' }
+        camera_id: { type: string, description: 'A camera''s id. Left out or empty: the whole site.' }
+
+    AINoteUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        text: { type: string, minLength: 1, maxLength: 400 }
+        camera_id: { type: string, description: 'A camera''s id, or empty for the whole site.' }
+
+    AIProfilePicture:
+      type: object
+      description: |
+        One picture of a person or vehicle in the assistant's memory.
+        The picture itself is fetched from
+        `GET /v1/ai/memory/pictures/{id}`. What face recognition
+        keeps of a face (its embedding) is never served.
+      required: [id, profile_id, width, height, source, face, created_at]
+      properties:
+        id: { type: string }
+        profile_id: { type: string }
+        width: { type: integer }
+        height: { type: integer }
+        source: { type: string, enum: [upload, event], description: '`event`: taken from an event''s picture.' }
+        event_id: { type: string, description: 'The event it was taken from, when `source` is `event`.' }
+        face:
+          type: string
+          enum: ['', ok, no_face, pending]
+          description: |
+            Empty on a vehicle's picture. `ok`: the face is on file
+            and is compared with faces seen at the cameras.
+            `no_face`: no face could be found in it; the picture
+            stays but is not used for recognition. `pending`: face
+            recognition was not ready when the picture was added; the
+            recorder looks at it within a minute of becoming ready.
+        created_at: { type: string, format: date-time }
+
+    AIProfile:
+      type: object
+      description: |
+        A person or a vehicle the owner wants the assistant to know.
+        At most 50 of each kind, and 8 pictures each. Profiles are
+        only ever made by a person: here, or by telling the assistant
+        in a conversation. The assistant working on its own cannot
+        add or change one, so nothing a camera shows can become a
+        person it trusts.
+      required: [id, kind, name, description, notes, pictures, faces, written_by, created_at, updated_at]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [person, vehicle] }
+        name: { type: string, maxLength: 60, description: 'Unique among profiles of the same kind; capital and small letters count as the same.' }
+        description: { type: string, maxLength: 600, description: 'Who they are and what they look like.' }
+        notes: { type: string, maxLength: 1000 }
+        owner_id: { type: string, description: 'A vehicle: the person profile it belongs to.' }
+        owner_name: { type: string }
+        plate: { type: string, description: 'A vehicle: its plate as it was written. It is compared by its letters and digits only.' }
+        pictures:
+          type: array
+          description: Oldest first. Never null.
+          items: { $ref: '#/components/schemas/AIProfilePicture' }
+        faces: { type: integer, description: 'How many of the pictures have a face on file. A person with none cannot be recognised by face.' }
+        written_by: { $ref: '#/components/schemas/CaseActor' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AIProfileCreate:
+      type: object
+      additionalProperties: false
+      required: [kind, name]
+      properties:
+        kind: { type: string, enum: [person, vehicle] }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        description: { type: string, maxLength: 600 }
+        notes: { type: string, maxLength: 1000 }
+        owner_id: { type: string, description: 'Only on a vehicle: a person profile''s id.' }
+        plate: { type: string, description: 'Only on a vehicle. Kept as written; it must hold 2 to 10 letters and digits.' }
+
+    AIProfileUpdate:
+      type: object
+      description: Only the fields to change. `kind` cannot be changed.
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        description: { type: string, maxLength: 600 }
+        notes: { type: string, maxLength: 1000 }
+        owner_id: { type: string, description: 'Only on a vehicle. Empty takes the owner away.' }
+        plate: { type: string, description: 'Only on a vehicle. Empty takes the plate away.' }
+
+    AIProfileDeleted:
+      type: object
+      required: [deleted_instructions]
+      properties:
+        deleted_instructions:
+          type: array
+          description: The ids of the standing instructions that named the profile and were deleted with it. Never null.
+          items: { type: string }
+
+    AIProfilePictureFromEvent:
+      type: object
+      description: Keep an event's picture as a picture of the profile.
+      additionalProperties: false
+      required: [event_id]
+      properties:
+        event_id: { type: string }
+        face:
+          type: integer
+          minimum: 0
+          description: |
+            For a person: the index of a face in the event's
+            `recognised.faces`. The picture kept is then that face's
+            box grown by 60% on every side, so the profile holds that
+            person only. Left out: the whole picture.
+
+    AIInstruction:
+      type: object
+      description: |
+        Something the owner told the assistant to do whenever it
+        applies, such as "Welcome Makayla home". At most 30. An
+        instruction with `profile_ids` is looked at when one of them
+        is recognised at one of its cameras; one without is looked at
+        for every person, vehicle, animal, object or doorbell event
+        there. The recorder, not the model, decides whether it is
+        due and whether it applies. An instruction that names a
+        person is never set off by that person's vehicle alone. To
+        stop an instruction, delete it.
+      required: [id, text, repeat, profile_ids, camera_ids, due, written_by, created_at, updated_at]
+      properties:
+        id: { type: string }
+        text: { type: string, maxLength: 600 }
+        repeat:
+          type: string
+          enum: [each_time, hourly, daily, once]
+          description: |
+            How often it may be carried out: every time it applies;
+            when it was last done more than 60 minutes ago; once per
+            calendar day in the recorder's time zone; or once ever.
+        profile_ids:
+          type: array
+          description: The people or vehicles it is about. Never null. Empty means anyone.
+          items: { type: string }
+        camera_ids:
+          type: array
+          description: The cameras it applies at. Never null. Empty means every camera.
+          items: { type: string }
+        last_done_at: { type: string, format: date-time, description: 'When it was last carried out. Absent when never.' }
+        last_event_id: { type: string, description: 'The event it was carried out on.' }
+        last_note: { type: string, description: 'The assistant''s line on what it did.' }
+        due: { type: boolean, description: 'True when it may be carried out the next time it applies.' }
+        written_by: { $ref: '#/components/schemas/CaseActor' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AIInstructionCreate:
+      type: object
+      additionalProperties: false
+      required: [text, repeat]
+      properties:
+        text: { type: string, minLength: 1, maxLength: 600 }
+        repeat: { type: string, enum: [each_time, hourly, daily, once] }
+        profile_ids:
+          type: array
+          description: Every id must be a profile.
+          items: { type: string }
+        camera_ids:
+          type: array
+          description: Every id must be a camera.
+          items: { type: string }
+
+    AIInstructionUpdate:
+      type: object
+      description: |
+        Only the fields to change. Changing the text, the repeat or
+        the lists does not change when it was last done;
+        `clear_done` does.
+      additionalProperties: false
+      properties:
+        text: { type: string, minLength: 1, maxLength: 600 }
+        repeat: { type: string, enum: [each_time, hourly, daily, once] }
+        profile_ids:
+          type: array
+          items: { type: string }
+        camera_ids:
+          type: array
+          items: { type: string }
+        clear_done: { type: boolean, description: 'True forgets that it was done, so it is due again.' }
+
+    AIFaceStatus:
+      type: object
+      description: Whether local face recognition is working. There is no setting for it.
+      required: [state]
+      properties:
+        state:
+          type: string
+          enum: [ready, not_installed, detection_off, starting, error]
+          description: |
+            `not_installed`: the `face` model is not installed; face
+            recognition is off until it is. `detection_off`: it is
+            installed, but face recognition runs inside local
+            detection, which is off. `starting`: local detection is
+            starting. `error`: the model could not be loaded;
+            `detail` says why. Pictures added while it is not `ready`
+            wait as `pending`.
+        detail: { type: string, description: 'A plain sentence.' }
+        model: { type: string, description: 'The name of the face model in use, such as `sface_2021dec`.' }
+
+    AIMemory:
+      type: object
+      description: Everything the assistant remembers. No list is ever null.
+      required: [notes, people, vehicles, instructions, face]
+      properties:
+        notes:
+          type: array
+          description: The most recently changed first.
+          items: { $ref: '#/components/schemas/AINote' }
+        people:
+          type: array
+          description: By name.
+          items: { $ref: '#/components/schemas/AIProfile' }
+        vehicles:
+          type: array
+          description: By name.
+          items: { $ref: '#/components/schemas/AIProfile' }
+        instructions:
+          type: array
+          description: Oldest first.
+          items: { $ref: '#/components/schemas/AIInstruction' }
+        face: { $ref: '#/components/schemas/AIFaceStatus' }
 
     SystemSettings:
       type: object
@@ -5903,7 +6300,8 @@ paths:
         use) answers with `items` of `StoredEvent`, `item_count` and
         `next_cursor`, and takes `camera_id`, `type_id`, `source`,
         `from`, `to`, `min_severity`, `unacknowledged`, `label`,
-        `cursor` and `items_per_page`. `source=local_detection` lists
+        `profile_id`, `plate`, `cursor` and `items_per_page`.
+        `source=local_detection` lists
         the events whose present type the recorder's own detector
         gave. `type_id=person` also finds events that began as
         motion and were upgraded, because an event's type is its
@@ -5919,6 +6317,28 @@ paths:
             detector's word, such as `dog` or `backpack`. Several are
             given separated by commas; an event with any of them
             matches. Only a recorder with its event store takes it.
+          schema:
+            type: string
+        - name: profile_id
+          in: query
+          required: false
+          description: |
+            Only events on which this person or vehicle from the
+            assistant's memory was recognised: a face matched `sure`,
+            or the vehicle matched `sure` or `likely`. The id of a
+            profile from `GET /v1/ai/memory`. Only a recorder with its
+            event store takes it.
+          schema:
+            type: string
+        - name: plate
+          in: query
+          required: false
+          description: |
+            Only events on which a plate containing these characters
+            was read. Any writing of a plate is taken (`abc-1234`,
+            `ABC 1234`); only its letters and digits count. 400 when
+            fewer than 2 or more than 10 letters and digits are left.
+            Only a recorder with its event store takes it.
           schema:
             type: string
         - name: camera_id
@@ -6944,15 +7364,18 @@ paths:
       description: |
         Reached only through the signed addresses an event carries
         (`snapshot_url`, `thumbnail_url`, `best_snapshot_url`,
-        `audio_url`): `exp` and `sig` stand in for a session, so an
-        `<img>` tag or a webhook receiver can fetch it. `full` and
-        `thumb` are the event's picture and its small copy, `best` is
-        the best picture local detection got of the object, and
-        `audio` is what was said on a `talk` event (WAV).
+        `face_snapshot_url`, `vehicle_snapshot_url`, `audio_url`):
+        `exp` and `sig` stand in for a session, so an `<img>` tag or
+        a webhook receiver can fetch it. `full` and `thumb` are the
+        event's picture and its small copy, `best` is the best
+        picture local detection got of the object, `face` is the
+        picture face recognition looked at, `vehicle` is the picture
+        of the vehicle the assistant was shown, and `audio` is what
+        was said on a `talk` event (WAV).
       security: []
       parameters:
         - { name: event_id, in: path, required: true, schema: { type: string } }
-        - { name: kind, in: path, required: true, schema: { type: string, enum: [full, thumb, best, audio] } }
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [full, thumb, best, face, vehicle, audio] } }
         - { name: exp, in: query, required: true, schema: { type: integer, format: int64 }, description: 'Unix seconds after which the address no longer works.' }
         - { name: sig, in: query, required: true, schema: { type: string } }
       responses:
@@ -6964,7 +7387,7 @@ paths:
             audio/wav:
               schema: { type: string, format: binary }
         '400':
-          description: '"kind must be full, thumb, best or audio".'
+          description: The kind is not one of the six.
           content:
             application/json:
               schema:
@@ -7362,6 +7785,576 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           description: The recorder database is not open.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory:
+    get:
+      tags: [AI]
+      summary: Read everything the assistant remembers.
+      description: |
+        The assistant's memory: notes, the people and vehicles it
+        knows, standing instructions, and whether local face
+        recognition is working. The assistant is given the same
+        content at the start of its work, and the owner can read and
+        change all of it here. The memory is kept on the recorder.
+        Faces are compared on the recorder and are never sent
+        anywhere; profile pictures leave it only through
+        `GET /v1/ai/memory/pictures/{id}` and, when the assistant is
+        shown them, to the AI provider the owner chose.
+
+        Needs `system.settings.read`, and the caller must be an
+        administrator or the owner. That second rule holds for every
+        route under `/v1/ai/memory`: a viewer may read the recorder's
+        settings, but not who lives here and what they look like, and
+        gets 403.
+      responses:
+        '200':
+          description: 'The memory.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIMemory'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/notes:
+    post:
+      tags: [AI]
+      summary: Add a note.
+      description: |
+        Stored with `source: person`. Needs `system.settings.write`.
+        Logged as `memory.remembered` with the kind, the id and the
+        first 80 characters of the text.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AINoteCreate'
+      responses:
+        '201':
+          description: 'The note.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AINote'
+        '400':
+          description: 'The text is empty or longer than 400 characters, `camera_id` is not a camera, or the body has a field that is not known.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The camera (or the whole site) already has 40 notes written by people.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/notes/{id}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The note.' }
+    patch:
+      tags: [AI]
+      summary: Change a note.
+      description: Needs `system.settings.write`. Logged as `memory.updated`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AINoteUpdate'
+      responses:
+        '200':
+          description: 'The note as it now stands.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AINote'
+        '400':
+          description: 'As for adding a note.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such note.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Delete a note.
+      description: Needs `system.settings.write`. Logged as `memory.forgotten`.
+      responses:
+        '204':
+          description: 'Deleted.'
+        '404':
+          description: 'No such note.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/profiles:
+    post:
+      tags: [AI]
+      summary: Add a person or a vehicle.
+      description: |
+        Needs `system.settings.write`. Logged as `memory.remembered`
+        with the kind, the id and the name.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIProfileCreate'
+      responses:
+        '201':
+          description: 'The profile, without pictures yet.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfile'
+        '400':
+          description: 'The name is empty or too long, a text is too long, `kind` is not `person` or `vehicle`, `owner_id` is given for a person or is not a person profile, `plate` is given for a person or does not hold 2 to 10 letters and digits, or the body has a field that is not known.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'Another profile of this kind has the name, or there are already 50 of this kind.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/profiles/{id}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The profile.' }
+    patch:
+      tags: [AI]
+      summary: Change a person or a vehicle.
+      description: Needs `system.settings.write`. Logged as `memory.updated`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIProfileUpdate'
+      responses:
+        '200':
+          description: 'The profile as it now stands.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfile'
+        '400':
+          description: 'As for adding a profile.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such profile.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'Another profile of this kind has the name.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Delete a person or a vehicle.
+      description: |
+        Deletes the profile, its pictures (and the faces on file from
+        them) and every standing instruction that names it: an
+        instruction about somebody who is no longer known must not
+        turn into one about everybody. A vehicle that belonged to a
+        deleted person stays, without an owner. Events already
+        recorded keep the name they were given. Needs
+        `system.settings.write`. Logged as `memory.forgotten`.
+      responses:
+        '200':
+          description: 'Deleted; the instructions that went with it.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfileDeleted'
+        '404':
+          description: 'No such profile.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/profiles/{id}/pictures:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The profile.' }
+    post:
+      tags: [AI]
+      summary: Add a picture of a person or a vehicle.
+      description: |
+        Two ways. Send the picture itself as the body, with
+        `Content-Type: image/jpeg` or `image/png`: it is turned
+        upright (a phone's JPEG says which way up it is), made at
+        most 1280 on its longer side and stored as JPEG. Or send JSON
+        naming an event: the picture kept is that event's `face`
+        picture, else its `best`, else its `full` one (for a vehicle:
+        `vehicle`, else `best`, else `full`). With `face` in the JSON
+        only the event's `face` picture is used, cut to that face.
+
+        The body may be at most 10 MiB and the picture at most 40
+        million pixels. Whatever is not `application/json` is read as
+        a picture, and what it is is told from its first bytes, not
+        from the `Content-Type`.
+
+        For a person, when face recognition is `ready`, the largest
+        face in the picture is put on file (`face: ok`); a picture in
+        which no face can be found is refused and not kept. When face
+        recognition is not ready the picture is kept as `pending`. A
+        vehicle's picture is stored as it is.
+
+        Needs `system.settings.write`. Logged as
+        `memory.picture.added`; never with the picture.
+      requestBody:
+        required: true
+        content:
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/png:
+            schema: { type: string, format: binary }
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIProfilePictureFromEvent'
+      responses:
+        '201':
+          description: 'The picture''s entry.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfilePicture'
+        '400':
+          description: 'The picture cannot be read or has more than 40 million pixels, `event_id` is empty, `face` is given for a vehicle or is not the number of a face of the event, or the body has a field that is not known.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such profile or event (an event may have been removed by event retention), or "This event has no picture."'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The profile already has 8 pictures.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          description: 'The body is larger than 10 MiB.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: '"Use a JPEG or PNG picture."'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: '"No face could be found in this picture. Use one where the face is clear and at least 40 pixels wide." Nothing was kept.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open, or the recorder has no folder to keep pictures in.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/pictures/{id}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The picture.' }
+    get:
+      tags: [AI]
+      summary: Fetch a picture of a person or a vehicle.
+      description: |
+        Unlike an event's pictures this address is not signed: it
+        needs a signed-in session with `system.settings.read`, so a
+        page fetches it with its token and not from an `<img>` tag.
+      parameters:
+        - name: w
+          in: query
+          required: false
+          description: The width wanted. Anything else gives the picture as stored.
+          schema: { type: integer, enum: [128, 256, 512] }
+      responses:
+        '200':
+          description: 'The picture. Sent with `Cache-Control: private, no-store`.'
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        '404':
+          description: 'No such picture.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open, or the recorder has no folder to keep pictures in.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Remove a picture.
+      description: |
+        Removes the picture, its file and the face on file from it.
+        Needs `system.settings.write`. Logged as
+        `memory.picture.removed`.
+      responses:
+        '204':
+          description: 'Removed.'
+        '404':
+          description: 'No such picture.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open, or the recorder has no folder to keep pictures in.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/instructions:
+    post:
+      tags: [AI]
+      summary: Add a standing instruction.
+      description: |
+        Needs `system.settings.write`. Logged as `memory.remembered`.
+        When the assistant later carries it out, that is logged as
+        `memory.instruction.done` with actor kind `ai`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIInstructionCreate'
+      responses:
+        '201':
+          description: 'The instruction.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIInstruction'
+        '400':
+          description: 'The text is empty or longer than 600 characters, `repeat` is not one of the four, an id in `profile_ids` is not a profile or one in `camera_ids` is not a camera, or the body has a field that is not known.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'There are already 30 standing instructions.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/instructions/{id}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The instruction.' }
+    patch:
+      tags: [AI]
+      summary: Change a standing instruction, or make it due again.
+      description: Needs `system.settings.write`. Logged as `memory.updated`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIInstructionUpdate'
+      responses:
+        '200':
+          description: 'The instruction as it now stands.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIInstruction'
+        '400':
+          description: 'As for adding an instruction.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such instruction.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Delete a standing instruction.
+      description: |
+        This is how an instruction is stopped; there is no switch.
+        Needs `system.settings.write`. Logged as `memory.forgotten`.
+      responses:
+        '204':
+          description: 'Deleted.'
+        '404':
+          description: 'No such instruction.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
           content:
             application/json:
               schema:

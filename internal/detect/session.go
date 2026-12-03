@@ -28,6 +28,7 @@ type session struct {
 	s    *Service
 	r    *run
 	proc *Process
+	cfg  proto.Config // what the worker was started with
 	out  *outbox
 	jobs chan<- job
 
@@ -43,6 +44,9 @@ type session struct {
 	nextNum       uint16
 	opened        chan openResult
 	nextReconcile time.Time
+	// planned: the recorder ends this worker itself, to start another
+	// with or without the face models.
+	planned bool
 }
 
 // watch is one camera in a session.
@@ -103,14 +107,15 @@ func (l readerLog) Log(level logger.Level, format string, args ...any) {
 }
 
 // session starts one worker and serves it until it ends or the run is
-// stopped. It returns why the worker ended, for a person to read.
-func (s *Service) session(ctx context.Context, r *run, cfg proto.Config, jobs chan<- job) string {
+// stopped. It returns why the worker ended, for a person to read, and
+// whether the recorder ended it on purpose to start another (planned).
+func (s *Service) session(ctx context.Context, r *run, cfg proto.Config, jobs chan<- job) (string, bool) {
 	proc, err := s.d.Spawn()
 	if err != nil {
-		return "it could not be started: " + err.Error()
+		return "it could not be started: " + err.Error(), false
 	}
 	se := &session{
-		s: s, r: r, proc: proc, out: newOutbox(), jobs: jobs,
+		s: s, r: r, proc: proc, cfg: cfg, out: newOutbox(), jobs: jobs,
 		done:       make(chan struct{}),
 		readerDone: make(chan struct{}),
 		watches:    map[string]*watch{},
@@ -154,7 +159,7 @@ func (s *Service) session(ctx context.Context, r *run, cfg proto.Config, jobs ch
 	if reason == "" {
 		reason = ended
 	}
-	return reason
+	return reason, se.planned
 }
 
 // serve is the session's loop. It returns why the session must end, or
@@ -190,12 +195,15 @@ func (se *session) serve(ctx context.Context, msgs <-chan message, writeErr <-ch
 					s.logf(logger.Info, "the detection worker is ready (model input %dx%d, layout %s)",
 						ready.Input[0], ready.Input[1], ready.Layout)
 					se.r.set(StateRunning, "")
+					se.facesReady(ready)
 					se.reconcile(ctx)
 				}
 			case proto.MsgResult:
 				if se.ready {
 					se.result(m.p)
 				}
+			case proto.MsgFaceResult:
+				se.faceResult(m.p)
 			case proto.MsgCamError:
 				var ce proto.CamError
 				if err := json.Unmarshal(m.p, &ce); err == nil {
@@ -234,6 +242,13 @@ func (se *session) serve(ctx context.Context, msgs <-chan message, writeErr <-ch
 			}
 			se.dropLost()
 			if !time.Now().Before(se.nextReconcile) {
+				// The face models were installed or removed: this
+				// worker is replaced by one started with what is
+				// there now.
+				if reason, changed := se.faceFilesChanged(); changed {
+					se.planned = true
+					return reason
+				}
 				se.reconcile(ctx)
 			}
 			se.openDue()
@@ -246,6 +261,7 @@ func (se *session) serve(ctx context.Context, msgs <-chan message, writeErr <-ch
 func (se *session) shutdown() string {
 	s := se.s
 	close(se.done)
+	se.facesGone()
 	for id, w := range se.watches {
 		se.closeWatch(w)
 		delete(se.watches, id)

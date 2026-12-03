@@ -9,6 +9,36 @@ const (
 	EventByAssistant      = "assistant"
 	EventByUser           = "user"
 	EventByRecorder       = "recorder"
+	// EventByFaceRecognition is the recorder's own face recognition,
+	// which runs on the recorder and sends nothing anywhere.
+	EventByFaceRecognition = "face_recognition"
+)
+
+// What a recognition step says (EventStep.Said): whose face it is, or
+// which vehicle. A face step is by face_recognition, a vehicle step by
+// the assistant.
+const (
+	EventSaidFace    = "face"
+	EventSaidVehicle = "vehicle"
+)
+
+// How sure a face match is (EventFace.Match).
+const (
+	FaceMatchSure     = "sure"
+	FaceMatchPossible = "possible"
+	FaceMatchUnknown  = "unknown"
+)
+
+// How sure a vehicle match is (EventVehicle.Match), and what it rests on
+// (EventVehicle.How).
+const (
+	VehicleMatchSure   = "sure"
+	VehicleMatchLikely = "likely"
+	VehicleMatchNone   = "none"
+
+	VehicleHowLook         = "look"
+	VehicleHowPlate        = "plate"
+	VehicleHowLookAndPlate = "look_and_plate"
 )
 
 // What the assistant was doing when it judged an event.
@@ -20,11 +50,14 @@ const (
 // EventStep is one entry of an event's trail: who said what about it, and when.
 type EventStep struct {
 	At time.Time `json:"at"` // the recorder's clock
-	By string    `json:"by"` // camera | local_detection | assistant | user | recorder
+	By string    `json:"by"` // camera | local_detection | assistant | user | recorder | face_recognition
 	// Source is, for a camera, the channel it reported on ("amcrest", "onvif").
 	Source string `json:"source,omitempty"`
 	// Said is the event type the reporter gave ("motion", "person"); for the
-	// assistant it is the task: "notification" or "triage".
+	// assistant it is the task: "notification" or "triage". A recognition
+	// step says "face" (by face_recognition) or "vehicle" (by the assistant);
+	// its Label is the name, Score the similarity of a face, and Text a
+	// plain sentence.
 	Said string `json:"said"`
 	// Label, Score, TrackID and Box are local detection's: the model's word,
 	// its score 0..1, the track, and the box as fractions of the picture.
@@ -55,4 +88,35 @@ type EventAssistant struct {
 	Category string    `json:"category,omitempty"` // from triage
 	Model    string    `json:"model"`
 	At       time.Time `json:"at"`
+}
+
+// EventRecognition is who and what was recognised on an event.
+type EventRecognition struct {
+	Faces   []EventFace   `json:"faces,omitempty"`
+	Vehicle *EventVehicle `json:"vehicle,omitempty"`
+}
+
+// EventFace is one face found on an event's face picture. A face that
+// matches nobody on file is a box with match "unknown" and nothing else:
+// nothing about it is kept anywhere.
+type EventFace struct {
+	Box        [4]float64 `json:"box"`                  // x, y, width, height as fractions of the face picture
+	Match      string     `json:"match"`                // sure | possible | unknown
+	ProfileID  string     `json:"profile_id,omitempty"` // never set when match is unknown
+	Name       string     `json:"name,omitempty"`
+	Similarity float64    `json:"similarity,omitempty"` // 0..1, two decimals; absent when unknown
+}
+
+// EventVehicle is what the assistant made of the vehicle on an event.
+type EventVehicle struct {
+	Match         string `json:"match"`         // sure | likely | none
+	How           string `json:"how,omitempty"` // look | plate | look_and_plate; absent when none
+	ProfileID     string `json:"profile_id,omitempty"`
+	Name          string `json:"name,omitempty"`
+	OwnerID       string `json:"owner_id,omitempty"` // the person profile the vehicle belongs to
+	OwnerName     string `json:"owner_name,omitempty"`
+	Plate         string `json:"plate,omitempty"` // plate key; absent when not readable
+	PlateReadable bool   `json:"plate_readable"`
+	Description   string `json:"description,omitempty"` // "white pickup"
+	Model         string `json:"model,omitempty"`
 }

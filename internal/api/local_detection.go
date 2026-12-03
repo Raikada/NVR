@@ -145,3 +145,38 @@ func (e *LocalDetectionExtension) Status(context.Context) defs.ExtensionStatus {
 	}
 	return defs.ExtensionStatus{State: defs.ExtensionStateError, Detail: "The detection service is not running."}
 }
+
+// faceFinder is local face recognition as the assistant's memory uses
+// it: the detection worker, when the face model is installed.
+type faceFinder struct {
+	svc *detect.Service
+}
+
+// NewFaceFinder returns the detection service as a FaceFinder; nil
+// when the recorder has no detection service.
+func NewFaceFinder(s *detect.Service) FaceFinder {
+	if s == nil {
+		return nil
+	}
+	return faceFinder{svc: s}
+}
+
+// Faces implements FaceFinder.
+func (f faceFinder) Faces(ctx context.Context, jpeg []byte, regions [][4]float64) ([]FoundFace, error) {
+	found, err := f.svc.Faces(ctx, jpeg, regions)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FoundFace, 0, len(found))
+	for _, face := range found {
+		out = append(out, FoundFace{Box: face.Box, Score: face.Score, Embedding: face.Embedding})
+	}
+	return out, nil
+}
+
+// FaceStatus implements FaceFinder. The states have the same names in
+// both packages.
+func (f faceFinder) FaceStatus() defs.AIFaceStatus {
+	st := f.svc.FaceStatus()
+	return defs.AIFaceStatus{State: st.State, Detail: st.Detail, Model: st.Model}
+}

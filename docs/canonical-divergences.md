@@ -1560,3 +1560,91 @@ All additive on the wire and recorder-local; see ADR 0001 decision 20.
   conversation entity at all is a platform decision. Going down drops
   them. Nothing is backfilled.
 - No new endpoint, permission, setting, Go module or npm package.
+
+### D37. The assistant's memory: `/v1/ai/memory`, `recognised` on events, the `face` model
+
+All additive on the wire and recorder-local; see ADR 0001 decision 21.
+
+- New routes under `/v1/ai/memory` (read with
+  `system.settings.read`, write with `system.settings.write`, and in
+  both cases only for the role administrator or owner: a role check
+  beside the permission, which the permission model does not have
+  anywhere else):
+  `GET /v1/ai/memory`; `POST`, `PATCH` and `DELETE` for
+  `notes`, `profiles` and `instructions`;
+  `POST /v1/ai/memory/profiles/{id}/pictures` (the picture as the
+  body, or JSON naming an event); `GET` and `DELETE`
+  `/v1/ai/memory/pictures/{id}`. New shapes `AIMemory`, `AINote`,
+  `AIProfile`, `AIProfilePicture`, `AIInstruction`, `AIFaceStatus`,
+  `AIProfileDeleted`, and the request bodies `AINoteCreate`,
+  `AINoteUpdate`, `AIProfileCreate`, `AIProfileUpdate`,
+  `AIProfilePictureFromEvent`, `AIInstructionCreate` and
+  `AIInstructionUpdate`. None has a canonical counterpart. A person
+  profile with face pictures is personal data of somebody who is not
+  a user of the system; whether the platform wants such an entity,
+  and under which classification, is a platform decision.
+- A profile picture's address is not signed, unlike an event's
+  pictures: it needs a session. A face's embedding is never served
+  by any route.
+- `StoredEvent` gains `recognised` (`EventRecognition` with
+  `EventFace` and `EventVehicle`), `face_snapshot_url` and
+  `vehicle_snapshot_url`. `GET /v1/events` gains the query
+  parameters `profile_id` and `plate`.
+  `/v1/media/snapshots/{event_id}/{kind}` gains the kinds `face` and
+  `vehicle`. `recognised` carries the names of people the owner put
+  on file, and is served to everyone who may read events.
+- `EventStep.by` gains `face_recognition`, and `EventStep.said` the
+  values `face` and `vehicle`. An event has at most one step of each.
+- The event stream's `Change` gains `recognised`, and its message
+  the field `Recognised`. A client that does not know the value
+  should treat it as a change to an event it already has, as with
+  `judged`.
+- `Model.kind` gains `face` and `Model.used_by` gains
+  `face_recognition`. The `face` entry is one model made of two
+  files: its `size_bytes` is their sum and its `sha256` the first
+  file's.
+- The cloud outbox row of an event is the whole event, so a row
+  written when an event with a recognition is later upgraded carries
+  `Recognised` (names and profile ids, no embedding). The canonical
+  Event has no such field. Nothing consumes it; it is to be stripped
+  or specified when the platform decides about person profiles.
+- New audit actions, by actor kind `user` or `ai`:
+  `memory.remembered`, `memory.updated`, `memory.forgotten`,
+  `memory.picture.added`, `memory.picture.removed`,
+  `memory.instruction.done`, `memory.consolidated`. New tool names
+  in `AIChatEvent.tool.name` and `ai.tool.called`: `remember`,
+  `update_memory`, `forget`, `recall`, `instruction_done`.
+  `search_events` takes `who` and `plate`.
+- Migration 0041 adds four tables (`ai_notes`, `ai_profiles`,
+  `ai_profile_pictures`, `ai_instructions`) and three columns on
+  `events` (`recognised_json`, `known`, `plate`). It has no trigger
+  and no full-text table. Going down drops them; profile picture
+  files under `<identity folder>/memory` are then left on disk.
+  Nothing is backfilled: events from before have no recognition.
+
+Where this differs from the design spec, by the owner's decisions:
+
+- **No settings and no limits for any of it.** The spec gave memory,
+  recognition and standing instructions their own switches,
+  thresholds and caps as settings. There are none. Face recognition
+  is on while the `face` model is installed; everything else runs
+  while the assistant is on. Every threshold and cap is a constant.
+- **No cost tracking.** Vehicle looks, instruction turns and the
+  merging of learned notes call the model without any count, price
+  or budget (ADR 0001 decision 9).
+- **No approval before a standing instruction acts.** The spec had
+  physical actions wait for a person. The owner approved the
+  instruction when he wrote it, and only a person can write one
+  (decision 10). What stands in for the approval is fixed in code:
+  the recorder decides when an instruction is due and applies, a
+  vehicle alone never sets off an instruction about a person, and
+  the assistant on its own cannot add or change people, vehicles or
+  instructions.
+- **No separate plate model.** The spec named a local plate reader.
+  Plates are read by the assistant's model, and the recorder accepts
+  a plate only when the model says every character was clear.
+- **A single model for all of it.** Vehicle looks, instruction turns
+  and the merging of notes use the model chosen on the AI assistant
+  card (decision 17). The only other models are the two local face
+  files, which are not language models and are in the model library.
+- No new permission, setting, Go module or npm package.

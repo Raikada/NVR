@@ -578,3 +578,32 @@ func TestAutoRestartTakesUpRecentLeftoversAndCatchesUp(t *testing.T) {
 	require.Equal(t, 3, n)
 	require.Equal(t, 1, investigated)
 }
+
+// A name put on an event is not a report: the pump hands on nothing
+// for a "recognised" message, so nothing is triaged or investigated
+// because of it.
+func TestAutoPumpDropsRecognitions(t *testing.T) {
+	env := newAutoEnv(t)
+	bus := make(chan events.Event, 8)
+	env.p.subscribe = func() (<-chan events.Event, func()) { return bus, func() {} }
+	env.enable(t, nil)
+	run := env.run(t)
+	send := func(id string, change events.Change) {
+		at := env.clock.Now()
+		bus <- events.Event{
+			ID: id, CameraID: env.cam1, TypeID: "person", Source: "onvif", OccurredAt: at, ReceivedAt: at,
+			UpdatedAt: at, LastAt: at, Change: change,
+			Recognised: &defs.EventRecognition{Faces: []defs.EventFace{{Match: defs.FaceMatchSure, ProfileID: "p", Name: "Makayla"}}},
+		}
+	}
+
+	send("ev-recognised", events.Recognised)
+	send("ev-recognised-again", events.Recognised)
+	send("ev-created", events.Created)
+	require.True(t, waitFor(func() bool { return run.receivedEvents.Load() == 1 }), "the new event was not counted")
+	env.closeWindow(t)
+	list := env.settled(t, 1)
+	require.Equal(t, []string{"ev-created"}, list[0].EventIDs, "only the new event became an incident")
+	require.EqualValues(t, 1, run.receivedEvents.Load(), "a recognition is not counted as a report")
+	require.Zero(t, run.droppedEvents.Load())
+}

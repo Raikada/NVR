@@ -265,6 +265,7 @@ func TestAIToolsThatActAreMarked(t *testing.T) {
 		"add_clip": true, "add_snapshot": true, "add_frame_sequence": true, "add_event": true,
 		"add_audit_excerpt": true, "add_note": true, "set_summary": true,
 		"move_camera": true, "sound_siren": true, "set_light": true, "speak": true,
+		"remember": true, "update_memory": true, "forget": true, "instruction_done": true,
 	}, acts)
 	for _, tool := range aiReadTools {
 		require.False(t, tool.acts, "tool %s", tool.def.Name)

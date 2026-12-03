@@ -508,8 +508,10 @@ func (w *smartWorker) snapshot(ctx context.Context, e *notifications.SmartEvent,
 // eventAsStored is the event's label and trail as the events table has
 // them now, which may be more than the message that brought the event
 // here carried; that message's own when the row cannot be read.
-func (w *smartWorker) eventAsStored(ctx context.Context, e *notifications.SmartEvent) (label string, steps []defs.EventStep) {
-	label, steps = e.Event.Label, e.Event.Steps
+func (w *smartWorker) eventAsStored(
+	ctx context.Context, e *notifications.SmartEvent,
+) (label string, steps []defs.EventStep, recognised *defs.EventRecognition) {
+	label, steps, recognised = e.Event.Label, e.Event.Steps, e.Event.Recognised
 	if row, err := w.api.Store.Events.GetByID(ctx, e.Event.ID); err == nil && row != nil {
 		if row.Label != "" {
 			label = row.Label
@@ -517,8 +519,14 @@ func (w *smartWorker) eventAsStored(ctx context.Context, e *notifications.SmartE
 		if trail := eventTrail(row); len(trail) > 0 {
 			steps = trail
 		}
+		if row.RecognisedJSON != "" {
+			var rec defs.EventRecognition
+			if json.Unmarshal([]byte(row.RecognisedJSON), &rec) == nil {
+				recognised = &rec
+			}
+		}
 	}
-	return label, steps
+	return label, steps, recognised
 }
 
 // smartByLocalDetection says whether local detection is among those
@@ -672,9 +680,20 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 		return
 	}
 
-	label, steps := w.eventAsStored(ctx, &e)
+	// A person's face is looked for the moment the event comes in.
+	// The first look is waited for, briefly, so that the decision can
+	// say who it is.
+	if e.Event.TypeID == elevate.TypePerson || e.Event.TypeID == eventTypeDoorbell {
+		a.awaitRecognition(ctx, e.Event.ID, smartAwaitRecognition)
+	}
+	label, steps, recognised := w.eventAsStored(ctx, &e)
 	jpg := w.snapshot(ctx, &e, smartActorID(model), smartByLocalDetection(steps))
 	in, known := w.textInput(ctx, &e, label, steps, w.now(), jpg != nil)
+	// Who was recognised, and what the assistant remembers about this
+	// camera and the people and vehicles on file. Standing instructions
+	// are not shown here: they are carried out by their own turn.
+	in.Recognised = recognised
+	in.Memory = a.aiMemoryBlock(ctx, aiMemoryBlockOpts{CameraIDs: []string{e.Event.CameraID}})
 	var images [][]byte
 	if jpg != nil {
 		images = [][]byte{jpg}
@@ -789,7 +808,7 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 		go func() {
 			defer w.guards.Done()
 			defer w.guardBusy.Store(false)
-			w.guardTurn(r, e, in.Event, in.Loc, dec, assistant)
+			w.guardTurn(r, e, in, dec, assistant)
 		}()
 	}
 }
@@ -873,14 +892,14 @@ func (w *smartWorker) join(r *smartRun, e notifications.SmartEvent, occ elevate.
 // guardTurn lets the assistant look and act after an urgent
 // notification, and records what it did against the decision.
 func (w *smartWorker) guardTurn(
-	r *smartRun, e notifications.SmartEvent, line smartEventLine, loc *time.Location, dec smartDecision, assistant aiSettings,
+	r *smartRun, e notifications.SmartEvent, in smartTextInput, dec smartDecision, assistant aiSettings,
 ) {
 	var mu sync.Mutex
 	var did []string
 	model, effort := aiModelFor(aiPurposeNotification, assistant)
 	_, err := w.api.runAITask(r.ctx, aiTaskSpec{
 		Task: aiTaskNotifications, ConnectionID: assistant.ConnectionID, Model: model, Effort: effort,
-		System: smartGuardPrompt, Brief: smartGuardBrief(line, e.Event.CameraID, loc, dec),
+		System: smartGuardPrompt, Brief: smartGuardBrief(in.Event, e.Event.CameraID, in.Loc, dec, in.Recognised, in.Memory),
 		Tools: w.tools(), OnBehalfOf: autoOnBehalfOf, CorrelationID: e.Event.ID,
 		Timeout:    w.guardTimeout,
 		ExtraAudit: map[string]string{"event": e.Event.ID},

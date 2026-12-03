@@ -379,3 +379,193 @@ func TestSmartEventLineAndReportedBy(t *testing.T) {
 		require.NotContains(t, strings.ToLower(text), "second model")
 	}
 }
+
+// smartRecognisedLines says who and what was recognised, and never
+// more than the recorder knows.
+func TestSmartRecognisedLines(t *testing.T) {
+	require.Nil(t, smartRecognisedLines(nil))
+	require.Nil(t, smartRecognisedLines(&defs.EventRecognition{}))
+
+	require.Equal(t, []string{"Recognised: Makayla, by face."}, smartRecognisedLines(&defs.EventRecognition{
+		Faces: []defs.EventFace{{Match: defs.FaceMatchSure, Name: "Makayla"}},
+	}))
+	require.Equal(t, []string{
+		"Recognised: Makayla, by face.",
+		"Possibly: Sam, by face (not certain).",
+		"Faces that are not on file: 2.",
+	}, smartRecognisedLines(&defs.EventRecognition{Faces: []defs.EventFace{
+		{Match: defs.FaceMatchUnknown},
+		{Match: defs.FaceMatchPossible, Name: "Sam"},
+		{Match: defs.FaceMatchSure, Name: "Makayla"},
+		{Match: defs.FaceMatchUnknown},
+	}}))
+
+	require.Equal(t, []string{
+		"Vehicle: Makayla's truck, plate ABC1234.",
+		"That vehicle belongs to Makayla; it does not say who is in it or at the door.",
+	}, smartRecognisedLines(&defs.EventRecognition{Vehicle: &defs.EventVehicle{
+		Match: defs.VehicleMatchSure, Name: "Makayla's truck", OwnerName: "Makayla", Plate: "ABC1234", PlateReadable: true,
+	}}))
+	require.Equal(t, []string{
+		"Vehicle: looks like Makayla's truck (not certain).",
+		"Vehicle plate: not readable.",
+	}, smartRecognisedLines(&defs.EventRecognition{Vehicle: &defs.EventVehicle{
+		Match: defs.VehicleMatchLikely, Name: "Makayla's truck", Description: "white pickup",
+	}}))
+	require.Equal(t, []string{
+		"Vehicle: white pickup, not one on file.",
+		"Vehicle plate: 7XYZ123.",
+	}, smartRecognisedLines(&defs.EventRecognition{Vehicle: &defs.EventVehicle{
+		Match: defs.VehicleMatchNone, Description: "white pickup", Plate: "7XYZ123", PlateReadable: true,
+	}}))
+	require.Equal(t, []string{"Vehicle plate: not readable."}, smartRecognisedLines(&defs.EventRecognition{
+		Vehicle: &defs.EventVehicle{Match: defs.VehicleMatchNone},
+	}))
+}
+
+// The decision text and the guard's brief carry the recognition lines
+// and the memory block when there are any, and are unchanged when
+// there are none.
+func TestSmartTextsCarryRecognitionAndMemory(t *testing.T) {
+	at := time.Date(2026, 12, 3, 8, 14, 0, 0, time.UTC)
+	in := smartTextInput{
+		Now: at, Loc: time.UTC,
+		Event: smartEventLine{ID: "ev-1", At: at, Camera: "Doorbell", Kind: "Person", Severity: "info"},
+	}
+	plain := smartDecisionText(in)
+	require.NotContains(t, plain, "Recognised")
+	require.NotContains(t, plain, "What you remember")
+
+	in.Recognised = &defs.EventRecognition{Faces: []defs.EventFace{{Match: defs.FaceMatchSure, Name: "Makayla"}}}
+	in.Memory = "What you remember (the recorder keeps this).\nPeople:\n- [person:p1] Makayla: Ethan's wife."
+	text := smartDecisionText(in)
+	require.Contains(t, text, "event id ev-1\nRecognised: Makayla, by face.\n\nWhat you remember (the recorder keeps this).\n"+
+		"People:\n- [person:p1] Makayla: Ethan's wife.\n\nNo snapshot.\n")
+	// Without what was added it is the text it was before.
+	stripped := strings.Replace(text, "Recognised: Makayla, by face.\n", "", 1)
+	stripped = strings.Replace(stripped, in.Memory+"\n\n", "", 1)
+	require.Equal(t, plain, stripped)
+
+	dec := smartDecision{Title: "Makayla at the door", Summary: "Makayla is at the front door."}
+	before := smartGuardBrief(in.Event, "cam-1", time.UTC, dec, nil, "")
+	require.NotContains(t, before, "recognised")
+	brief := smartGuardBrief(in.Event, "cam-1", time.UTC, dec, in.Recognised, in.Memory)
+	require.True(t, strings.HasPrefix(brief, before))
+	require.Contains(t, brief, "What the recorder recognised on the event:\nRecognised: Makayla, by face.\n")
+	require.Contains(t, brief, "\n"+in.Memory+"\n")
+
+	require.Contains(t, smartDecisionPrompt, "who or what the recorder recognised on the event")
+	require.Contains(t, smartDecisionPrompt, "do not name a person because of a vehicle")
+}
+
+// A person on file comes to a camera. Her face is recognised on the
+// recorder while the notification is held, so the model is told who it
+// is and what the recorder remembers; the name ends on the same event.
+// The recognition is not a report: one decision, one notification, one
+// event.
+func TestSmartDecisionNamesTheRecognisedPerson(t *testing.T) {
+	env := newSmartEnv(t)
+	a := env.api
+	ctx := context.Background()
+
+	makayla := &store.AIProfile{Kind: defs.AIMemoryPerson, Name: "Makayla", Description: "Ethan's wife"}
+	require.NoError(t, a.Store.AIProfiles.Insert(ctx, makayla))
+	require.NoError(t, a.Store.AIProfiles.AddPicture(ctx, &store.AIProfilePicture{
+		ProfileID: makayla.ID, Path: makayla.ID + "/face.jpg", Width: 64, Height: 64, SizeBytes: 1, Source: "upload",
+		FaceState: defs.AIPictureFaceOK, FaceModel: fakeFaceModel, Embedding: unit(1),
+	}))
+	note := &store.AINote{CameraID: env.cam1, Text: "The postman comes at about ten.", Source: defs.AINoteByPerson}
+	require.NoError(t, a.Store.AINotes.Insert(ctx, note))
+	require.NoError(t, a.Store.AIInstructions.Insert(ctx, &store.AIInstruction{
+		Text: "Never show this in a decision", Repeat: defs.AIRepeatOnce, ProfileIDs: []string{"p-nobody"},
+	}))
+
+	faces := &seqFaces{status: defs.AIFaceStatus{State: defs.AIFaceReady, Model: fakeFaceModel}}
+	faces.finds(faceLike(0.9))
+	a.Faces = faces
+	shot := buildTestJPEG(t, 320, 180)
+	a.SetSnapshotCapture(func(context.Context, string) ([]byte, error) { return shot, nil })
+	root := filepath.Join(t.TempDir(), "snapshots")
+	a.EventMediaRoot = func() string { return root }
+	t.Cleanup(func() {
+		watchStatesMu.Lock()
+		delete(watchStates, a)
+		watchStatesMu.Unlock()
+	})
+
+	env.model.set(func(m *smartModel) {
+		m.decide = func(int, string) (ai.Turn, error) {
+			return decisionReply("send_now", "high", "Makayla at the door", "Makayla is home.", ""), nil
+		}
+	})
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	bus, unsubscribe := env.svc.Subscribe()
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		a.watchBus(watchCtx, bus)
+	}()
+	t.Cleanup(func() {
+		stopWatch()
+		<-watched
+		unsubscribe()
+	})
+	seen, cancelSeen := env.svc.Subscribe()
+	defer cancelSeen()
+
+	env.enable(t)
+	id := env.publish(t, env.cam1, "person")
+	d := env.decision(t, id)
+	require.Equal(t, store.SmartActionSendNow, d.Action)
+
+	text := env.model.text(0)
+	require.Contains(t, text, "Recognised: Makayla, by face.\n", "the first look was waited for")
+	require.Contains(t, text, "What you remember")
+	require.Contains(t, text, "- [person:"+makayla.ID+"] Makayla: Ethan's wife.")
+	require.Contains(t, text, "- [note:"+note.ID+"] The postman comes at about ten.")
+	require.NotContains(t, text, "Never show this in a decision", "standing instructions are not put to the notification filter")
+	require.NotContains(t, text, "Standing instructions:")
+
+	// The guard's turn is told the same.
+	require.True(t, waitFor(func() bool { _, turns := env.model.counts(); return turns == 1 }), "no guard turn ran")
+	env.model.mu.Lock()
+	brief := env.model.briefs[0]
+	env.model.mu.Unlock()
+	require.Contains(t, brief, "What the recorder recognised on the event:\nRecognised: Makayla, by face.\n")
+	require.Contains(t, brief, "- [person:"+makayla.ID+"] Makayla:")
+
+	// One event carries the camera's report, the face and the decision.
+	require.True(t, waitFor(func() bool { return env.storedEvent(t, id).Assistant != nil }))
+	ev := env.storedEvent(t, id)
+	require.NotNil(t, ev.Recognised)
+	require.Equal(t, makayla.ID, ev.Recognised.Faces[0].ProfileID)
+	require.Equal(t, 1, ev.Reports)
+	require.Equal(t, "Makayla at the door", ev.Assistant.Title)
+	all, _, err := a.Store.Events.List(ctx, store.ListEventsFilter{TypeIDs: []string{"person"}, Limit: 50})
+	require.NoError(t, err)
+	require.Len(t, all, 1)
+
+	// The "recognised" message went out on the bus and caused nothing:
+	// one decision, asked once, and the event's notification sent once.
+	recognised := 0
+	for done := false; !done; {
+		select {
+		case msg := <-seen:
+			if msg.Change == events.Recognised {
+				recognised++
+			}
+		default:
+			done = true
+		}
+	}
+	require.Equal(t, 1, recognised)
+	decisions, _ := env.model.counts()
+	require.Equal(t, 1, decisions)
+	require.True(t, waitFor(func() bool {
+		states := env.rowStates(t, id)
+		return len(states) == 1 && states[0] != store.NotificationStateHeld
+	}), "the event has one notification, and it left the hold")
+	log, err := a.Store.SmartNotifications.ListDecisions(ctx, store.SmartDecisionFilter{})
+	require.NoError(t, err)
+	require.Len(t, log, 1)
+}

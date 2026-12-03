@@ -32,6 +32,14 @@ import (
 // local detection kept of the object an event is about.
 const bestSnapshotKind = detect.SnapshotKindBest
 
+// The event_snapshots kinds of the pictures recognition keeps: the
+// full-resolution picture faces were found in, and the picture of a
+// vehicle the assistant was shown.
+const (
+	faceSnapshotKind    = "face"
+	vehicleSnapshotKind = "vehicle"
+)
+
 const (
 	mediaURLTTL = 15 * time.Minute
 	// defaultClipRollSeconds pads event clips on both sides when the
@@ -83,8 +91,10 @@ func (a *API) verifySignedRequest(ctx *gin.Context, path string) bool {
 func (a *API) onV1MediaSnapshot(ctx *gin.Context) {
 	eventID := ctx.Param("event_id")
 	kind := ctx.Param("kind")
-	if kind != "full" && kind != "thumb" && kind != bestSnapshotKind && kind != talkAudioKind {
-		a.writeError(ctx, http.StatusBadRequest, errors.New("kind must be full, thumb, best or audio"))
+	switch kind {
+	case "full", "thumb", bestSnapshotKind, talkAudioKind, faceSnapshotKind, vehicleSnapshotKind:
+	default:
+		a.writeError(ctx, http.StatusBadRequest, errors.New("kind must be full, thumb, best, face, vehicle or audio"))
 		return
 	}
 	path := "/v1/media/snapshots/" + eventID + "/" + kind

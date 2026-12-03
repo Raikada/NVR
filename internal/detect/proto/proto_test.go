@@ -285,3 +285,117 @@ func TestConcurrentWritersDoNotInterleave(t *testing.T) {
 		t.Fatalf("%d messages read, want %d", count, writers*each)
 	}
 }
+
+func TestFacesRoundTrip(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	pic := []byte{0xff, 0xd8, 1, 2, 3, 0xff, 0xd9}
+	req := FacesRequest{ID: 1 << 40, Regions: [][4]float64{{0.1, 0.2, 0.3, 0.4}, {0, 0, 1, 1}}}
+	emb := make([]float32, FaceEmbeddingSize)
+	for i := range emb {
+		emb[i] = float32(i) / 1000
+	}
+	res := FaceResult{ID: 1 << 40, Width: 1920, Height: 1080, Faces: []Face{{
+		Box: [4]float64{0.1, 0.2, 0.05, 0.08}, Score: 0.93,
+		Landmarks: [5][2]float64{{0.11, 0.22}, {0.13, 0.22}, {0.12, 0.24}, {0.11, 0.26}, {0.13, 0.26}},
+		Embedding: emb,
+	}}}
+	for i, step := range []func() error{
+		func() error { return w.Faces(req, pic) },
+		func() error { return w.Faces(FacesRequest{ID: 2}, nil) },
+		func() error { return w.JSON(MsgFaceResult, res) },
+		func() error { return w.JSON(MsgFaceResult, FaceResult{ID: 3, Error: "The picture could not be read."}) },
+		func() error {
+			return w.JSON(MsgReady, Ready{Version: Version, Faces: false, FaceError: "The face finder file is missing."})
+		},
+		func() error {
+			return w.JSON(MsgConfig, Config{Version: Version, FaceFinder: "/m/face/yunet.onnx", FaceEmbedder: "/m/face/sface.onnx"})
+		},
+	} {
+		if err := step(); err != nil {
+			t.Fatalf("step %d: %v", i, err)
+		}
+	}
+
+	r := NewReader(&buf)
+	typ, p, err := r.Next()
+	if err != nil || typ != 5 {
+		t.Fatalf("type %d, %v", typ, err)
+	}
+	gotReq, gotPic, err := DecodeFaces(p)
+	if err != nil || gotReq.ID != req.ID || len(gotReq.Regions) != 2 || gotReq.Regions[0] != req.Regions[0] || !bytes.Equal(gotPic, pic) {
+		t.Fatalf("faces request = %+v, %v, %v", gotReq, gotPic, err)
+	}
+	// The wire: a length, the header in JSON with these names, the picture.
+	n := binary.BigEndian.Uint32(p[:4])
+	if string(p[4:4+n]) != `{"id":1099511627776,"regions":[[0.1,0.2,0.3,0.4],[0,0,1,1]]}` {
+		t.Errorf("header = %s", p[4:4+n])
+	}
+
+	_, p, _ = r.Next()
+	gotReq, gotPic, err = DecodeFaces(p)
+	if err != nil || gotReq.ID != 2 || gotReq.Regions != nil || len(gotPic) != 0 {
+		t.Fatalf("faces request without regions or picture = %+v, %v, %v", gotReq, gotPic, err)
+	}
+
+	typ, p, err = r.Next()
+	if err != nil || typ != 69 {
+		t.Fatalf("type %d, %v", typ, err)
+	}
+	var gotRes FaceResult
+	if err := json.Unmarshal(p, &gotRes); err != nil {
+		t.Fatal(err)
+	}
+	if gotRes.ID != res.ID || gotRes.Width != 1920 || gotRes.Height != 1080 || len(gotRes.Faces) != 1 ||
+		gotRes.Faces[0].Box != res.Faces[0].Box || gotRes.Faces[0].Landmarks != res.Faces[0].Landmarks ||
+		len(gotRes.Faces[0].Embedding) != FaceEmbeddingSize || gotRes.Faces[0].Embedding[127] != emb[127] {
+		t.Fatalf("face result = %+v", gotRes)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(p, &keys); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"id", "width", "height", "faces", "error"} {
+		if _, ok := keys[k]; !ok {
+			t.Errorf("the face result has no %q", k)
+		}
+	}
+
+	_, p, _ = r.Next()
+	gotRes = FaceResult{}
+	if err := json.Unmarshal(p, &gotRes); err != nil || gotRes.ID != 3 || gotRes.Error == "" || len(gotRes.Faces) != 0 {
+		t.Fatalf("face result with an error = %+v, %v", gotRes, err)
+	}
+
+	_, p, _ = r.Next()
+	var rd Ready
+	if err := json.Unmarshal(p, &rd); err != nil || rd.Faces || rd.FaceError != "The face finder file is missing." {
+		t.Fatalf("ready = %+v, %v", rd, err)
+	}
+	_, p, _ = r.Next()
+	var cfg Config
+	if err := json.Unmarshal(p, &cfg); err != nil || cfg.FaceFinder != "/m/face/yunet.onnx" || cfg.FaceEmbedder != "/m/face/sface.onnx" {
+		t.Fatalf("config = %+v, %v", cfg, err)
+	}
+
+	// Cut short.
+	if _, _, err := DecodeFaces([]byte{0, 0}); err == nil {
+		t.Error("a faces message of two bytes was read")
+	}
+	if _, _, err := DecodeFaces([]byte{0, 0, 0, 9, '{', '}'}); err == nil {
+		t.Error("a faces message shorter than its header says was read")
+	}
+	if _, _, err := DecodeFaces([]byte{0, 0, 0, 2, '{', 'x'}); err == nil {
+		t.Error("a faces message with a broken header was read")
+	}
+	// A picture over the protocol's limit is refused, not cut.
+	if err := w.Faces(FacesRequest{ID: 4}, make([]byte, MaxMessage)); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("an oversize faces message: %v", err)
+	}
+}
+
+func TestVersionIsTwo(t *testing.T) {
+	if Version != 2 {
+		t.Errorf("Version = %d; face recognition is version 2", Version)
+	}
+}

@@ -329,3 +329,32 @@ func TestNewLocalDetectionExtensionKeepsTheService(t *testing.T) {
 	// Off: the service says so, and the card would not be asked.
 	require.NoError(t, card.Apply(context.Background(), false, nil))
 }
+
+// The face finder is the detection service seen through the memory's
+// own interface. A recorder without a detection service has none; one
+// whose detection is off says so and finds nothing.
+func TestNewFaceFinder(t *testing.T) {
+	require.Nil(t, NewFaceFinder(nil), "no detection service, no face finder")
+
+	finder := NewFaceFinder(detect.New(detect.Deps{}))
+	require.NotNil(t, finder)
+	st := finder.FaceStatus()
+	require.Equal(t, defs.AIFaceDetectionOff, st.State)
+	require.NotEmpty(t, st.Detail)
+	require.Empty(t, st.Model)
+	faces, err := finder.Faces(context.Background(), []byte{0xFF, 0xD8, 0xFF}, nil)
+	require.ErrorIs(t, err, detect.ErrFacesUnavailable)
+	require.Empty(t, faces)
+
+	// The states have the same names on both sides.
+	require.Equal(t, detect.FaceStateReady, defs.AIFaceReady)
+	require.Equal(t, detect.FaceStateNotInstalled, defs.AIFaceNotInstalled)
+	require.Equal(t, detect.FaceStateDetectionOff, defs.AIFaceDetectionOff)
+	require.Equal(t, detect.FaceStateStarting, defs.AIFaceStarting)
+	require.Equal(t, detect.FaceStateError, defs.AIFaceError)
+
+	// With it wired and nothing enrolled, the API reports that state.
+	a := &API{Faces: finder}
+	require.Equal(t, defs.AIFaceDetectionOff, a.faceStatus().State)
+	require.False(t, a.facesWanted(context.Background()))
+}

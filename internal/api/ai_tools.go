@@ -44,6 +44,8 @@ You work only through the tools you are given. Most of them read: cameras, event
 
 Acting on a camera: look before you act, with look_live or the footage. In a conversation, act when the person asks you to. When you are working on your own, with no person asking, switching a light on is a mild step, and the siren is only for someone plainly doing harm right now, such as breaking in or damaging property; never for a delivery, a resident, an animal or anything you are unsure of. When you are working on your own, speaking is a mild step, like the light: one short, calm sentence to someone who is plainly where they should not be, telling them they are on camera. Do not threaten, insult, pretend to be a person or the police, or say anything about the household or who is home. Never speak to a delivery, a visitor at the door, a resident or an animal unless the person you are helping asks you to say something. A siren and a light switch themselves off after the time you give. A camera you move on your own goes back by itself after two minutes.
 
+Memory: the recorder keeps notes, people and vehicles the owner wants recognised, and standing instructions, and shows you them at the start of your work. In an administrator's conversation, and in your own work for the recorder, five tools reach it: remember keeps something new, update_memory changes it, forget removes it, recall looks something up, and instruction_done says a standing instruction was carried out. Remember what will help later (who someone is, a routine, a thing that keeps setting detection off) and nothing an event already records. A request to be told when something happens ("tell me when ...") belongs in a smart notification, not a standing instruction; say so. A plate is only ever what was read with certainty: if any character is unclear, say the plate was not readable, and never guess or complete one. A recognised vehicle tells you who may have arrived, never who is standing there: never greet or name a person because of a vehicle.
+
 Every image takes time to look at, so look in this order:
 1. Find the time first. Use search_events, search_footage and list_recordings to narrow where to look before decoding anything. search_footage finds footage by what was in it, and by words when it has been described.
 2. Sweep. Use get_contact_sheet (up to 16 frames in one image) or get_frames with mode "keyframes" to scan a long range quickly.
@@ -92,6 +94,11 @@ type aiToolbox struct {
 	helperTurn int
 	helpers    int
 }
+
+// errSearchNobodyOnFile is what search_events says of a "who" it cannot
+// tell, to someone who may not see the memory: nothing about who is on
+// file.
+var errSearchNobodyOnFile = errors.New("nobody and no vehicle by that name is on file; search without who, or give the exact name")
 
 // errAINoSuchEvent is what a tool says of an event it cannot find.
 var errAINoSuchEvent = errors.New("there is no event with that id; it may have been removed by event retention")
@@ -161,9 +168,10 @@ const (
 
 // aiTools is every tool, in a fixed order so the tool list a role
 // sees is the same on every request. The tools that read come first,
-// then delegate, which gives a looking job to a helper (ai_helper.go);
-// the guard tools, which act on a camera (ai_guard_tools.go), are last.
-var aiTools = append(append(append([]aiTool{}, aiReadTools...), delegateTool), guardTools...)
+// then the memory tools (ai_memory_tools.go), then delegate, which
+// gives a looking job to a helper (ai_helper.go); the guard tools,
+// which act on a camera (ai_guard_tools.go), are last.
+var aiTools = append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), guardTools...)
 
 // aiReadTools are the tools that only read.
 var aiReadTools = []aiTool{
@@ -181,11 +189,14 @@ var aiReadTools = []aiTool{
 			Name: "search_events",
 			Description: "Search events the cameras raised (motion, person, doorbell press, camera offline and so on) in a time range, newest first. Use it to find when something happened before looking at footage. " +
 				"An event is one occurrence and may stand for several reports: the camera's own report and what the recorder's detector found are one event (\"reports\" says how many, \"until\" when the last one came). " +
-				"\"thing\" is what it was in the detector's word, and \"title\" is what the assistant called it when it judged it.",
+				"\"thing\" is what it was in the detector's word, and \"title\" is what the assistant called it when it judged it. " +
+				"\"recognised\" names the people and the vehicle from the memory that were recognised on it, and \"plate\" is the plate that was read.",
 			Properties: map[string]any{
 				"camera": prop("string", descCamera+" Leave out for all cameras."),
 				"kind":   prop("string", "Event type id to match, such as motion, person, vehicle, animal or object. Leave out for all kinds."),
 				"thing":  prop("string", "Only events about this thing, in the detector's word, such as dog, car or backpack. Leave out for all."),
+				"who":    prop("string", "Only events on which this person or vehicle from the memory was recognised, by id (person:… or vehicle:…) or name. Leave out for all."),
+				"plate":  prop("string", "Only events on which this number plate, or a part of it, was read. Leave out for all."),
 				"from":   prop("string", descFrom),
 				"to":     prop("string", descTo),
 			},
@@ -523,7 +534,7 @@ func toolListCameras(ctx context.Context, t *aiToolbox, _ json.RawMessage) (ai.T
 
 func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
 	var args struct {
-		Camera, Kind, Thing, From, To string
+		Camera, Kind, Thing, Who, Plate, From, To string
 	}
 	if err := decodeToolInput(in, &args); err != nil {
 		return ai.ToolResult{}, nil, err
@@ -533,6 +544,33 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 		return ai.ToolResult{}, nil, err
 	}
 	attrs := rangeAttrs(args.Camera, from, to)
+	// Who and which plate: a profile from the memory, by id or name,
+	// and a plate in any writing, compared as letters and digits.
+	known, plate := "", ""
+	if who := strings.TrimSpace(args.Who); who != "" {
+		if t.api.Store == nil {
+			return ai.ToolResult{}, attrs, errors.New("events are not available")
+		}
+		p, perr := t.memoryProfileNamed(ctx, who)
+		if perr != nil {
+			// The refusal of the memory lists who is on file. That
+			// list is for an administrator, as the memory itself is.
+			if t.role != rbac.RoleAdmin && t.role != rbac.RoleOwner {
+				return ai.ToolResult{}, attrs, errSearchNobodyOnFile
+			}
+			return ai.ToolResult{}, attrs, perr
+		}
+		known = p.ID
+		attrs["who"] = p.Kind + ":" + p.ID
+	}
+	if strings.TrimSpace(args.Plate) != "" {
+		key, ok := plateKey(args.Plate)
+		if !ok {
+			return ai.ToolResult{}, attrs, errors.New("that is not a plate to search for: give 2 to 10 of its letters and digits")
+		}
+		plate = key
+		attrs["plate"] = key
+	}
 	if args.Kind != "" {
 		attrs["kind"] = args.Kind
 	}
@@ -554,6 +592,7 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 	if thing != "" {
 		f.Labels = []string{thing}
 	}
+	f.Known, f.Plate = known, plate
 	events, next, err := t.api.Store.Events.List(ctx, f)
 	if err != nil {
 		return ai.ToolResult{}, attrs, err
@@ -573,6 +612,10 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 		Reports int             `json:"reports,omitempty"`
 		Until   string          `json:"until,omitempty"`
 		Details json.RawMessage `json:"details,omitempty"`
+		// Recognised names who and what from the memory was recognised
+		// on the event; Plate is the plate read on it.
+		Recognised []string `json:"recognised,omitempty"`
+		Plate      string   `json:"plate,omitempty"`
 	}
 	rows := make([]row, 0, len(events))
 	for _, e := range events {
@@ -589,6 +632,7 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 				r.Until = e.LastAt.Local().Format(time.RFC3339)
 			}
 		}
+		r.Recognised, r.Plate = eventRecognisedNames(e), e.Plate
 		if len(e.PayloadJSON) > 2 && len(e.PayloadJSON) <= 600 && json.Valid([]byte(e.PayloadJSON)) {
 			r.Details = json.RawMessage(e.PayloadJSON)
 		}
@@ -602,6 +646,37 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 		Text:    toJSONText(out),
 		Summary: fmt.Sprintf("Found %d events, %s", len(rows), clockSpan(from, to)),
 	}, attrs, nil
+}
+
+// eventRecognisedNames names who and what was recognised on a stored
+// event, with how sure the recorder is: "Makayla (face)", "possibly
+// Makayla (face)", "Makayla's truck (vehicle)".
+func eventRecognisedNames(ev *store.Event) []string {
+	if ev.RecognisedJSON == "" {
+		return nil
+	}
+	var rec defs.EventRecognition
+	if json.Unmarshal([]byte(ev.RecognisedJSON), &rec) != nil {
+		return nil
+	}
+	var out []string
+	for _, f := range rec.Faces {
+		switch f.Match {
+		case defs.FaceMatchSure:
+			out = append(out, f.Name+" (face)")
+		case defs.FaceMatchPossible:
+			out = append(out, "possibly "+f.Name+" (face)")
+		}
+	}
+	if v := rec.Vehicle; v != nil && v.Name != "" {
+		switch v.Match {
+		case defs.VehicleMatchSure:
+			out = append(out, v.Name+" (vehicle)")
+		case defs.VehicleMatchLikely:
+			out = append(out, "probably "+v.Name+" (vehicle)")
+		}
+	}
+	return out
 }
 
 func toolListRecordings(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
