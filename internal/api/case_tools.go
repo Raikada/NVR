@@ -548,8 +548,12 @@ func (t *aiToolbox) caseBrief(ctx context.Context, d *defs.CaseDetail) caseBrief
 // ---- get_event (both chats) ------------------------------------------
 
 // scaleDownJPEG returns a picture (JPEG or PNG) as a JPEG no wider
-// than width. A JPEG that already fits is returned as it is. It
-// fails when the picture cannot be decoded or is too large to try.
+// than width. The picture is always decoded in full and written
+// again, also when it already fits: a camera's own file can pass a
+// look at its header and still be cut short or in a form the AI
+// provider refuses, and one refused picture stops the whole
+// conversation. It fails when the picture cannot be decoded or is too
+// large to try.
 func scaleDownJPEG(data []byte, width int) ([]byte, error) {
 	isJPEG := len(data) > 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF
 	decodeConfig, decode := png.DecodeConfig, png.Decode
@@ -562,9 +566,6 @@ func scaleDownJPEG(data []byte, width int) ([]byte, error) {
 	}
 	if cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width*cfg.Height > aiEventSnapshotMaxPixels {
 		return nil, errors.New("the picture is too large to scale down")
-	}
-	if isJPEG && cfg.Width <= width {
-		return data, nil
 	}
 	src, err := decode(bytes.NewReader(data))
 	if err != nil {
