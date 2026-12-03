@@ -1765,6 +1765,10 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 			out.err, out.message = errAIResumeGone, errAIResumeGone.Error()
 			return out
 		}
+		// What the failed try said no longer stands.
+		cctx, ccancel := aiJournalCtx(context.Background())
+		_ = convs.SetTurnError(cctx, sess.id, "")
+		ccancel()
 	} else {
 		// The message is stored before the model sees it: what the
 		// recorder put in front, and the question, apart.
@@ -1955,6 +1959,18 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 			msg = "Stopped."
 		}
 		out.err, out.message = runErr, msg
+		if !errors.Is(runErr, context.Canceled) {
+			// Kept, so that the conversation read back later says why,
+			// and logged, because nothing else records it.
+			a.Log(logger.Warn, "assistant: a turn failed (conversation %s, model %s): %v", sess.id, sess.model, runErr)
+			if kept {
+				wctx, wcancel := aiJournalCtx(context.Background())
+				if err := a.Store.AIConversations.SetTurnError(wctx, sess.id, cutRunes(oneLine(msg), 500)); err != nil {
+					a.Log(logger.Warn, "assistant: why a turn failed could not be kept (%s): %v", sess.id, err)
+				}
+				wcancel()
+			}
+		}
 		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: msg + hint, Resumable: true})
 		return out
 	}

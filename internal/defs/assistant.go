@@ -105,6 +105,9 @@ type AIChatMessage struct {
 	Ended string `json:"ended,omitempty"`
 	// Cut: the assistant's turn was stopped or failed before it ended.
 	Cut bool `json:"cut,omitempty"`
+	// Error is why a cut turn failed, in a sentence, when the recorder
+	// knows: only on the newest turn, and not when a person stopped it.
+	Error string `json:"error,omitempty"`
 }
 
 // AIAbout names what a question is about.

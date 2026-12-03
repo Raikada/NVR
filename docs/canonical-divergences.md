@@ -1786,6 +1786,9 @@ a profile, and a sighting count.
   and `ai.tool.called`: `list_models`, `install_model`,
   `remove_model`, `merge_profiles`, and `ask_owner` (never in a
   chat).
+- `AIChatMessage` gains `error`: on the newest turn of a conversation
+  read back, why it failed (`ai_conversations.turn_error`, migration
+  0046). Absent when a person stopped it.
 - `AIProfilePicture.source` gains `footage` (ADR 0001 decision 25):
   a frame the assistant chose from recorded footage with the `frame`
   field of `remember` / `update_memory`.

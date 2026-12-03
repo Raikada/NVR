@@ -1203,3 +1203,27 @@ func TestAIConversations_DeleteTakesPicturesAndApprovals(t *testing.T) {
 		t.Fatalf("%d pictures left after the row was deleted by SQL", len(list))
 	}
 }
+
+// Why a turn failed is kept on the conversation and cleared by the
+// next message.
+func TestAIConversationTurnError(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	c := &AIConversation{ID: "c-err", Kind: AIConvChat, State: AIConvIdle, Task: "copilot", ConnectionID: "x", Model: "m"}
+	if err := s.AIConversations.Insert(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AIConversations.SetTurnError(ctx, c.ID, "It failed."); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.AIConversations.Get(ctx, c.ID)
+	if err != nil || got.TurnError != "It failed." {
+		t.Fatalf("got %v %v", got, err)
+	}
+	if _, _, err := s.AIConversations.AppendUser(ctx, c.ID, "", "again", 0); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = s.AIConversations.Get(ctx, c.ID); err != nil || got.TurnError != "" {
+		t.Fatalf("not cleared: %v %v", got, err)
+	}
+}

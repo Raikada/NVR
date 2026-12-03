@@ -76,6 +76,9 @@ type AIConversation struct {
 	Subjects                  string
 	Turn, NextSeq             int
 	TurnEnded                 string
+	// TurnError is why the newest turn failed, in a sentence; "" when
+	// it did not.
+	TurnError string
 	Compacted                 string
 	CompactedSeq              int
 	KeptJSON                  string
@@ -135,7 +138,7 @@ type AIConversationsRepo struct{ db *sql.DB }
 const aiConversationCols = `id, kind, state, task, user_id, role, connection_id, model, effort,
 	case_id, job_key, parent_id, correlation_id, subjects, actor_name, turn, next_seq, turn_ended,
 	compacted, compacted_seq, kept_json, input_tokens, output_tokens, created_at, updated_at,
-	title, title_by, live, last_message_at`
+	title, title_by, live, last_message_at, turn_error`
 
 func scanAIConversation(row rowScanner) (*AIConversation, error) {
 	var c AIConversation
@@ -144,7 +147,7 @@ func scanAIConversation(row rowScanner) (*AIConversation, error) {
 	if err := row.Scan(&c.ID, &c.Kind, &c.State, &c.Task, &c.UserID, &c.Role, &c.ConnectionID, &c.Model, &c.Effort,
 		&c.CaseID, &c.JobKey, &c.ParentID, &c.CorrelationID, &c.Subjects, &c.ActorName, &c.Turn, &c.NextSeq, &c.TurnEnded,
 		&c.Compacted, &c.CompactedSeq, &c.KeptJSON, &c.InputTokens, &c.OutputTokens, &created, &updated,
-		&c.Title, &c.TitleBy, &live, &lastMessage); err != nil {
+		&c.Title, &c.TitleBy, &live, &lastMessage, &c.TurnError); err != nil {
 		return nil, err
 	}
 	c.Live = live != 0
@@ -181,7 +184,7 @@ func (r *AIConversationsRepo) Insert(ctx context.Context, c *AIConversation) err
 	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO ai_conversations (`+aiConversationCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, '')`,
 		c.ID, c.Kind, c.State, c.Task, c.UserID, c.Role, c.ConnectionID, c.Model, c.Effort,
 		c.CaseID, c.JobKey, c.ParentID, c.CorrelationID, c.Subjects, c.ActorName, c.Turn, c.NextSeq, c.TurnEnded,
 		c.Compacted, c.CompactedSeq, c.KeptJSON, c.InputTokens, c.OutputTokens,
@@ -264,6 +267,12 @@ func (r *AIConversationsRepo) SetState(ctx context.Context, id, state string) er
 	return changedOne(res, err, ErrAIConversationNotFound)
 }
 
+// SetTurnError records why the newest turn failed; "" clears it.
+func (r *AIConversationsRepo) SetTurnError(ctx context.Context, id, text string) error {
+	res, err := r.db.ExecContext(ctx, `UPDATE ai_conversations SET turn_error = ? WHERE id = ?`, text, id)
+	return changedOne(res, err, ErrAIConversationNotFound)
+}
+
 // Claim sets the state to `to` only when it is `from`, and reports whether it did.
 func (r *AIConversationsRepo) Claim(ctx context.Context, id, from, to string) (bool, error) {
 	res, err := r.db.ExecContext(ctx,
@@ -327,7 +336,7 @@ func (r *AIConversationsRepo) AppendUser(ctx context.Context, id, lead, text str
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
-			UPDATE ai_conversations SET turn = ?, turn_ended = '', state = ?, updated_at = ?, last_message_at = ?
+			UPDATE ai_conversations SET turn = ?, turn_ended = '', turn_error = '', state = ?, updated_at = ?, last_message_at = ?
 			WHERE id = ?`,
 			turn, AIConvRunning, now, now, id)
 		return err

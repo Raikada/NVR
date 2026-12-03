@@ -3638,6 +3638,19 @@ finds a face in it; the result says which. The picture's `source` is
 CHECK). A live picture (`look_live`) cannot be kept this way; the
 same moment is in the footage a few seconds later.
 
+### 26. A failed turn says why when it is read back (2026-12-03)
+
+The owner kept seeing "This answer was stopped before it finished."
+on the Assistant page. The reason was sent once on the stream and
+kept nowhere: not in the journal, the audit log or the recorder's
+log, so the page that re-read the conversation could not say it and
+nobody could find it afterwards. Now the sentence is written to
+`ai_conversations.turn_error` (migration 0046) and to the log, sent
+as `AIChatMessage.error` on the newest turn, and cleared by the next
+message or a retry. A turn a person stopped has none. Why those
+turns failed on the owner's recorder was not found: nothing had
+recorded it.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is

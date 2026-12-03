@@ -735,3 +735,28 @@ func TestChatListIsKeptAcrossARestart(t *testing.T) {
 	require.Equal(t, "and the Monday before?", afterTimeLine(t, h[2].Text))
 	require.Equal(t, "Monday at the gate", listConversations(t, env)[1].Title)
 }
+
+// A turn that failed says why when the conversation is read back, and
+// the next message clears it.
+func TestConversationReadBackSaysWhyATurnFailed(t *testing.T) {
+	env, p := newJournalEnv(t)
+	p.script = func(int, []ai.ToolResult) (ai.Turn, error) {
+		return ai.Turn{}, errors.New("Anthropic refused the request (400): too many pictures")
+	}
+	_, events, _ := env.chat(t, defs.AIChatRequest{Message: "what happened at the gate?"})
+	require.NotEmpty(t, events)
+	id := events[0].SessionID
+	_, got := readConversation(t, env, id)
+	msgs := messagesOf(got)
+	last := msgs[len(msgs)-1]
+	require.True(t, last.Cut)
+	require.Contains(t, last.Error, "too many pictures")
+
+	p.script = func(int, []ai.ToolResult) (ai.Turn, error) { return ai.Turn{Text: "Hello.", Stop: ai.StopEnd}, nil }
+	code, _, msg := env.chat(t, defs.AIChatRequest{SessionID: id, Message: "again"})
+	require.Equal(t, http.StatusOK, code, msg)
+	_, got = readConversation(t, env, id)
+	for _, m := range messagesOf(got) {
+		require.Empty(t, m.Error)
+	}
+}

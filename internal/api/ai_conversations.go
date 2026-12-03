@@ -659,6 +659,9 @@ func (a *API) aiConversationItems(ctx context.Context, c *store.AIConversation) 
 			case newest:
 				// Stopped or failed, unless it is being written now.
 				answer.Cut = !running
+				if answer.Cut {
+					answer.Error = c.TurnError
+				}
 			case lastHadCalls:
 				// It never came to an answer: its last reply asked for
 				// tools, and they were settled without one.
@@ -669,9 +672,11 @@ func (a *API) aiConversationItems(ctx context.Context, c *store.AIConversation) 
 			items = append(items, defs.AIChatItem{Kind: defs.AIChatItemMessage, At: answerAt, Message: answer})
 		case asked && !running:
 			// A message that got no reply at all.
-			items = append(items, defs.AIChatItem{Kind: defs.AIChatItemMessage, At: askedAt, Message: &defs.AIChatMessage{
-				Turn: turn, Role: string(ai.RoleAssistant), Cut: true,
-			}})
+			none := &defs.AIChatMessage{Turn: turn, Role: string(ai.RoleAssistant), Cut: true}
+			if newest {
+				none.Error = c.TurnError
+			}
+			items = append(items, defs.AIChatItem{Kind: defs.AIChatItemMessage, At: askedAt, Message: none})
 		}
 		answer, asked, lastHadCalls = nil, false, false
 	}

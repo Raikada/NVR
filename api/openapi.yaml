@@ -4064,6 +4064,7 @@ components:
               note: { type: string, description: 'A line from the recorder, such as that older parts were summarised.' }
         ended: { type: string, enum: [answered, steps, refused, truncated], description: 'An assistant message: why it stopped.' }
         cut: { type: boolean, description: 'An assistant message: the turn was stopped or failed before it ended. A turn with no answer at all is a `cut` message with no parts.' }
+        error: { type: string, description: 'On the newest turn, when it is `cut` because it failed: why, in a sentence. Absent when a person stopped it.' }
 
     AIAbout:
       type: object
