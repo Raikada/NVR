@@ -45,7 +45,7 @@ func TestAutoExtensionCardSettingsAndRequirements(t *testing.T) {
 	require.Equal(t, []string{"notify"}, schema.Order)
 	require.Len(t, schema.Properties, 1)
 	require.Equal(t, "boolean", schema.Properties["notify"].Type)
-	require.Equal(t, "Send a notification when a case is opened", schema.Properties["notify"].Title)
+	require.Equal(t, "Notify me when it opens an investigation", schema.Properties["notify"].Title)
 
 	// It cannot be switched on before the assistant is on and has a
 	// connection.

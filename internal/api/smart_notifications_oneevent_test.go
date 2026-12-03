@@ -373,7 +373,7 @@ func TestSmartEventLineAndReportedBy(t *testing.T) {
 	require.Contains(t, smartDecisionPrompt, "An event is one occurrence: the camera's own report and what the recorder's detector "+
 		"found are the same event, and your title and summary are stored on it.")
 	require.Contains(t, smartDecisionPrompt, "(a person, a vehicle or an animal, or a bag, a knife or a bat, a doorbell press, a line crossing, tampering)")
-	require.Contains(t, smartNotificationsSummary, "Its title and summary are stored on the event, so the event list shows them.")
+	require.Contains(t, smartNotificationsSummary, "the alert is sent anyway, so nothing is lost")
 	for _, text := range []string{smartDecisionPrompt, smartGuardPrompt, smartNotificationsSummary} {
 		require.NotContains(t, strings.ToLower(text), "small model")
 		require.NotContains(t, strings.ToLower(text), "second model")

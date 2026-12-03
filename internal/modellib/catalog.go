@@ -122,11 +122,10 @@ func Builtin() []Entry {
 	sherpaKeep := []string{"bin/sherpa-onnx-offline-tts", "lib/"}
 	return []Entry{
 		{
-			ID:   IDOnnxRuntime,
-			Kind: defs.ModelKindRuntime,
-			Name: "Detection engine (ONNX Runtime)",
-			Summary: "The program that runs the object detector on this recorder's processor. It finds " +
-				"nothing by itself: local detection needs it and the object detector together.",
+			ID:      IDOnnxRuntime,
+			Kind:    defs.ModelKindRuntime,
+			Name:    "Detection engine (ONNX Runtime)",
+			Summary: "Runs the object detector. Local detection needs both.",
 			Version: "1.31.0",
 			License: "MIT",
 			Source:  "https://pypi.org/project/onnxruntime/1.31.0/",
@@ -154,11 +153,10 @@ func Builtin() []Entry {
 			},
 		},
 		{
-			ID:   IDDetector,
-			Kind: defs.ModelKindDetector,
-			Name: "Object detector (YOLO26n)",
-			Summary: "Looks at a picture and says what is in it: people, vehicles, animals and about " +
-				"sixty everyday things such as bags, bottles and chairs. Local detection uses it on every camera.",
+			ID:      IDDetector,
+			Kind:    defs.ModelKindDetector,
+			Name:    "Object detector (YOLO26n)",
+			Summary: "Tells people, vehicles, animals and everyday things apart.",
 			Version: "a8dc7e1",
 			License: "AGPL-3.0",
 			Source:  "https://huggingface.co/onnx-community/yolo26n-ONNX",
@@ -176,11 +174,10 @@ func Builtin() []Entry {
 			InputSize: 640,
 		},
 		{
-			ID:   IDSpeechEngine,
-			Kind: defs.ModelKindRuntime,
-			Name: "Speech engine (sherpa-onnx)",
-			Summary: "The program that turns text into speech on this recorder. It needs a voice, below. " +
-				"Used when the assistant speaks through a camera.",
+			ID:      IDSpeechEngine,
+			Kind:    defs.ModelKindRuntime,
+			Name:    "Speech engine (sherpa-onnx)",
+			Summary: "Turns text into speech. Needs a voice.",
 			Version: "1.13.8",
 			License: "Apache-2.0",
 			Source:  "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8",
@@ -206,11 +203,10 @@ func Builtin() []Entry {
 			},
 		},
 		{
-			ID:   IDVoice,
-			Kind: defs.ModelKindVoice,
-			Name: "Voice: Ryan (US English)",
-			Summary: "The voice the assistant speaks with through a camera's loudspeaker. English. " +
-				"It needs the speech engine.",
+			ID:      IDVoice,
+			Kind:    defs.ModelKindVoice,
+			Name:    "Voice: Ryan (US English)",
+			Summary: "The voice the assistant speaks with. English.",
 			Version: "2025-12-02",
 			License: "MIT (Piper voice)",
 			Source:  "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",
@@ -226,11 +222,10 @@ func Builtin() []Entry {
 			},
 		},
 		{
-			ID:   IDFace,
-			Kind: defs.ModelKindFace,
-			Name: "Face recognition (YuNet + SFace)",
-			Summary: "Finds faces when a person is detected and compares them with the people you added in " +
-				"Memory. Runs on this recorder; nothing is sent anywhere.",
+			ID:      IDFace,
+			Kind:    defs.ModelKindFace,
+			Name:    "Face recognition (YuNet + SFace)",
+			Summary: "Recognises the people you added in Memory. Runs on this recorder; faces are not sent anywhere.",
 			Version: "2023mar-2021dec",
 			License: "MIT (YuNet), Apache-2.0 (SFace)",
 			Source:  "https://huggingface.co/opencv",
@@ -254,13 +249,10 @@ func Builtin() []Entry {
 			},
 		},
 		{
-			ID:   IDSpeech,
-			Kind: defs.ModelKindSpeech,
-			Name: "Speech understanding (Moonshine base, English)",
-			Summary: "Lets the assistant hold a short spoken conversation at a doorbell: it hears what a " +
-				"visitor says and answers through the camera's loudspeaker. Installing this switches " +
-				"doorbell conversations on, and removing it switches them off. It runs on this recorder: " +
-				"the sound never leaves it, and only the words go to the AI provider you connected. English only.",
+			ID:      IDSpeech,
+			Kind:    defs.ModelKindSpeech,
+			Name:    "Speech understanding (Moonshine base, English)",
+			Summary: "Lets the assistant talk with a visitor at the doorbell. The sound stays on this recorder; only the words go to your AI provider. English only.",
 			Version: "2026-02-27",
 			License: "MIT (Moonshine), MIT (Silero VAD)",
 			Source:  "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models",

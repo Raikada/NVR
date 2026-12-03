@@ -848,10 +848,7 @@ func TestFootageBacklogOfMotionCostsNoCalls(t *testing.T) {
 // The card on the Extensions page says what is sent and what is not.
 func TestAIAssistantSummarySaysWhatFootageIsSent(t *testing.T) {
 	summary := (&AIAssistantExtension{}).Info().Summary
-	require.True(t, strings.HasSuffix(summary, "While it is on, the recorder also has it write a short description of recorded "+
-		"footage in which a person, a vehicle or an animal, or a bag, a knife or a bat was seen, or a camera reported more than motion (a doorbell press, "+
-		"a line crossing, tampering), so footage can be searched by words; the frames it looks at for that are sent to the "+
-		"provider you connect. Footage in which something only moved, or nothing happened, is never sent."), summary)
+	require.Contains(t, summary, "Pictures it looks at are sent to the AI provider you connect; footage where nothing happened is never sent.")
 	require.NotContains(t, summary, "had activity")
 }
 

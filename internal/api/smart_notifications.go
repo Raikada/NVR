@@ -98,17 +98,7 @@ const (
 	smartPassedStopped = "Sent as usual: smart notifications was switched off."
 )
 
-const smartNotificationsSummary = "The assistant looks at each event that would send a notification and reports more than motion " +
-	"(a person, a vehicle or an animal, or a bag, a knife or a bat, a doorbell press, a line crossing, tampering), with its " +
-	"snapshot and what else has just happened, and decides: send it now, hold it for a few seconds so " +
-	"related events go out as one message, or not send it. Notifications for plain motion, and for a " +
-	"camera going offline or coming back, are not shown to it: they are sent as usual. When a camera " +
-	"reports the same kind of event again within three minutes, the assistant is not asked again and " +
-	"the repeat follows its last decision, for up to ten minutes; a doorbell press is always put to " +
-	"it. Its title and summary are stored on the event, so the event list shows them. Every decision and its reason is kept in the triage log. If the assistant has not answered " +
-	"within 15 seconds, or is off, the notification is sent as usual, so an alert is never lost. " +
-	"Snapshots it looks at are sent to the provider you connect. Notifications about cases are not " +
-	"affected."
+const smartNotificationsSummary = "The assistant looks at each alert before it goes out and decides: send it, combine it with others about the same thing, or skip it. Plain motion and camera offline alerts are sent as usual. If it cannot decide within 15 seconds, the alert is sent anyway, so nothing is lost. Pictures it looks at are sent to the AI provider you connect."
 
 // SmartNotificationsExtension is the smart notifications card. It
 // holds a worker that runs for as long as the card is on.

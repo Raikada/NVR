@@ -85,8 +85,8 @@ const autoInvestigationsSchema = `{
   "properties": {
     "notify": {
       "type": "boolean",
-      "title": "Send a notification when a case is opened",
-      "description": "The notification goes to every enabled notification target.",
+      "title": "Notify me when it opens an investigation",
+      "description": "Sent the same way as your other alerts.",
       "default": true
     }
   }
@@ -132,14 +132,8 @@ func (e *AutoInvestigationsExtension) Info() extensions.Info {
 		ID:      autoExtensionID,
 		Section: defs.ExtensionSectionAIAssistant,
 		Name:    "Auto investigations",
-		Summary: "The recorder watches its own events, has the assistant score each incident, and lets it " +
-			"open and build an investigation only when the score says it matters. You then confirm or dismiss it. Most incidents " +
-			"stop at the score and are only logged. Only events that report more than motion start an incident: a person, a vehicle, " +
-			"a doorbell press, a line crossing or tampering. Plain motion never does, and a camera that keeps reporting the same " +
-			"thing is scored once, not once for every event. While investigating it can look at a camera live, move it, switch its light, " +
-			"sound its siren and speak through a camera; each such act is logged, and a camera it moves goes back by itself. It never deletes, exports, " +
-			"or messages anyone but your notification targets. Snapshots and frames it looks at are sent to the provider you connect.",
-		Schema: json.RawMessage(autoInvestigationsSchema),
+		Summary: "When something happens (a person, a vehicle, a doorbell press), the assistant decides whether it matters. If it does, it puts together an investigation for you to confirm or dismiss. Plain motion is ignored. While investigating it can switch a camera's light and siren and speak through a camera. It never deletes, exports, or messages anyone but your notification targets. Pictures it looks at are sent to the AI provider you connect.",
+		Schema:  json.RawMessage(autoInvestigationsSchema),
 	}
 }
 

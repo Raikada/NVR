@@ -3529,9 +3529,16 @@ at 1280 and 390 px wide.
 
 #### Left out, and why
 
-- **The triage log does not move.** It was never on the Extensions
-  page; it stays a tab of Investigations, and Assistant, Settings
-  links to it.
+- **The triage log.** At first it stayed a tab of Investigations.
+  Later the same day (v1.22.1) the owner asked for it to read like
+  messages from the assistant, so the client now shows it as the
+  Activity thread on the Assistant page, drawn from the same two
+  endpoints; the tab is gone. A reply under an entry starts a chat
+  that names the entry. In the same change Search became one box over
+  events and footage notes (the client reads names from Memory, plates
+  and kinds of thing out of what is typed), and in v1.22.3 the words
+  on the extension cards, the model list and the Storage page were
+  shortened for people who are not technical; no behaviour changed.
 - **No approval for anything but models.**
 - **No read or unread marks per message.** The count on the
   Assistant entry is what waits for the owner.

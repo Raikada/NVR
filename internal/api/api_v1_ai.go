@@ -512,14 +512,14 @@ var aiAssistantSchema = `{
     "model": {
       "type": "string",
       "title": "Model",
-      "description": "The model that answers. It must be able to look at images and call tools. Until you choose one, the provider's usual model is used.",
+      "description": "Which AI model answers.",
       "format": "ai-model",
       "maxLength": ` + strconv.Itoa(ai.MaxModelID) + `
     },
     "effort": {
       "type": "string",
       "title": "Effort",
-      "description": "How hard the model thinks before answering. Higher is more thorough and slower.",
+      "description": "Higher is more thorough, and slower.",
       "enum": ["low", "medium", "high", "xhigh"],
       "x-enum-labels": ["Low", "Medium", "High", "Extra high"],
       "default": "` + aiDefaultEffort + `"
@@ -564,15 +564,8 @@ func (e *AIAssistantExtension) Info() extensions.Info {
 		ID:      aiExtensionID,
 		Section: defs.ExtensionSectionAIAssistant,
 		Name:    "AI assistant",
-		Summary: "Ask about what your cameras recorded and what happened on the recorder. The assistant searches events, " +
-			"looks at frames from recordings and, for administrators, reads the audit log. It can also look at a camera live, move it, switch " +
-			"its light and sound its siren when you ask, and each such act is logged. It cannot delete anything or change a " +
-			"setting. Frames it looks at are sent to the provider you connect, under your own key. " +
-			"While it is on, the recorder also has it write a short description of recorded footage in which a person, a vehicle " +
-			"or an animal, or a bag, a knife or a bat was seen, or a camera reported more than motion (a doorbell press, a line crossing, tampering), so " +
-			"footage can be searched by words; the frames it looks at for that are sent to the provider you connect. Footage " +
-			"in which something only moved, or nothing happened, is never sent.",
-		Schema: json.RawMessage(aiAssistantSchema),
+		Summary: "Ask about what your cameras saw. The assistant looks through events and recordings, and can watch a camera live, move it, and switch its light or siren when you ask. It also writes short descriptions of footage with people, vehicles or animals in it, so you can search by words. Pictures it looks at are sent to the AI provider you connect; footage where nothing happened is never sent.",
+		Schema:  json.RawMessage(aiAssistantSchema),
 	}
 }
 

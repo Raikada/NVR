@@ -17,34 +17,27 @@ func TestBuiltinNamesAndSummaries(t *testing.T) {
 	want := map[string][2]string{
 		IDOnnxRuntime: {
 			"Detection engine (ONNX Runtime)",
-			"The program that runs the object detector on this recorder's processor. It finds nothing by itself: " +
-				"local detection needs it and the object detector together.",
+			"Runs the object detector. Local detection needs both.",
 		},
 		IDDetector: {
 			"Object detector (YOLO26n)",
-			"Looks at a picture and says what is in it: people, vehicles, animals and about sixty everyday things " +
-				"such as bags, bottles and chairs. Local detection uses it on every camera.",
+			"Tells people, vehicles, animals and everyday things apart.",
 		},
 		IDSpeechEngine: {
 			"Speech engine (sherpa-onnx)",
-			"The program that turns text into speech on this recorder. It needs a voice, below. " +
-				"Used when the assistant speaks through a camera.",
+			"Turns text into speech. Needs a voice.",
 		},
 		IDVoice: {
 			"Voice: Ryan (US English)",
-			"The voice the assistant speaks with through a camera's loudspeaker. English. It needs the speech engine.",
+			"The voice the assistant speaks with. English.",
 		},
 		IDFace: {
 			"Face recognition (YuNet + SFace)",
-			"Finds faces when a person is detected and compares them with the people you added in Memory. " +
-				"Runs on this recorder; nothing is sent anywhere.",
+			"Recognises the people you added in Memory. Runs on this recorder; faces are not sent anywhere.",
 		},
 		IDSpeech: {
 			"Speech understanding (Moonshine base, English)",
-			"Lets the assistant hold a short spoken conversation at a doorbell: it hears what a visitor says and " +
-				"answers through the camera's loudspeaker. Installing this switches doorbell conversations on, " +
-				"and removing it switches them off. It runs on this recorder: the sound never leaves it, and " +
-				"only the words go to the AI provider you connected. English only.",
+			"Lets the assistant talk with a visitor at the doorbell. The sound stays on this recorder; only the words go to your AI provider. English only.",
 		},
 	}
 	entries := Builtin()
