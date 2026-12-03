@@ -228,13 +228,18 @@ func IsRecordingSegmentPinnedByClip(segmentPath string) bool {
 	return defaultClipStore().IsSegmentPathPinned(segmentPath)
 }
 
-// init wires the recordcleaner's pin predicate to the process-wide
-// ClipStore. Done at package init rather than core-startup so the
-// predicate is in place before the cleaner runs its first sweep,
-// even when api package isn't otherwise initialized (e.g., test
-// processes that exercise the cleaner directly).
+// init wires the recordcleaner's pin predicate. Done at package init
+// rather than core-startup so the predicate is in place before the
+// cleaner runs its first sweep, even when api package isn't otherwise
+// initialized (e.g., test processes that exercise the cleaner
+// directly).
+//
+// The predicate is "a clip uses it, or an open investigation holds
+// it" (see case_holds.go). The investigation half answers true for
+// everything until its holds have been loaded from the database, so
+// nothing is removed in the gap after a restart.
 func init() {
-	recordcleanerSetSegmentPinPredicate(IsRecordingSegmentPinnedByClip)
+	recordcleanerSetSegmentPinPredicate(IsRecordingSegmentHeld)
 }
 
 // FindByEventID returns the clip linked to an event, if any (SP4

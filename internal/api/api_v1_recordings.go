@@ -2,6 +2,7 @@ package api //nolint:revive
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -601,6 +602,19 @@ func (a *API) onV1RecordingsDelete(ctx *gin.Context) {
 	if !ok {
 		a.writeError(ctx, http.StatusNotFound, fmt.Errorf("recording not found"))
 		return
+	}
+
+	// Nothing is removed if any part of the recording is held by a
+	// clip or an investigation: a recording with a hole where the
+	// evidence was would be worse than a refusal.
+	for _, s := range r.Segments {
+		if s.Path == "" {
+			continue
+		}
+		if why := a.segmentHoldReason(ctx.Request.Context(), s.Path); why != "" {
+			a.writeError(ctx, http.StatusConflict, errors.New(why))
+			return
+		}
 	}
 
 	// Walk the parent Recording's segment list and remove each from

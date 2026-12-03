@@ -79,6 +79,25 @@ func fmtFloat(f float64) string {
 // velocities (each in -1..1; zero = no movement on that axis). Motion
 // continues until Stop.
 func (c *PTZClient) ContinuousMove(ctx context.Context, profileToken string, panX, tiltY, zoom float64) error {
+	return c.continuousMove(ctx, profileToken, panX, tiltY, zoom, 0)
+}
+
+// ContinuousMoveFor is ContinuousMove with a time limit the camera
+// keeps itself: it stops after limit even when no Stop reaches it. The
+// limit is sent in whole seconds, rounded up, at least one.
+func (c *PTZClient) ContinuousMoveFor(ctx context.Context, profileToken string, panX, tiltY, zoom float64, limit time.Duration) error {
+	seconds := int((limit + time.Second - 1) / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	return c.continuousMove(ctx, profileToken, panX, tiltY, zoom, seconds)
+}
+
+func (c *PTZClient) continuousMove(ctx context.Context, profileToken string, panX, tiltY, zoom float64, limitSeconds int) error {
+	timeout := ""
+	if limitSeconds > 0 {
+		timeout = `<tptz:Timeout>PT` + strconv.Itoa(limitSeconds) + `S</tptz:Timeout>`
+	}
 	envelope := `<?xml version="1.0" encoding="UTF-8"?>` +
 		`<s:Envelope xmlns:s="` + NSEnvelope + `" xmlns:tptz="` + NSPTZ + `"` +
 		` xmlns:tt="http://www.onvif.org/ver10/schema">` +
@@ -89,6 +108,7 @@ func (c *PTZClient) ContinuousMove(ctx context.Context, profileToken string, pan
 		`<tt:PanTilt x="` + fmtFloat(panX) + `" y="` + fmtFloat(tiltY) + `"/>` +
 		`<tt:Zoom x="` + fmtFloat(zoom) + `"/>` +
 		`</tptz:Velocity>` +
+		timeout +
 		`</tptz:ContinuousMove></s:Body>` +
 		`</s:Envelope>`
 	resp, err := c.do(ctx, ActionPTZContinuousMove, envelope)
@@ -188,12 +208,39 @@ func (c *PTZClient) GotoPreset(ctx context.Context, profileToken, presetToken st
 // SetPreset saves the current position under a name; returns the
 // camera-assigned preset token.
 func (c *PTZClient) SetPreset(ctx context.Context, profileToken, name string) (string, error) {
+	return c.setPreset(ctx, profileToken, "", name)
+}
+
+// SetPresetAt saves the current position over an existing preset,
+// named by its token, and gives it the name. It returns the preset's
+// token as the camera reports it (the one given when the camera
+// reports none).
+func (c *PTZClient) SetPresetAt(ctx context.Context, profileToken, presetToken, name string) (string, error) {
+	if presetToken == "" {
+		return "", fmt.Errorf("preset token is required")
+	}
+	got, err := c.setPreset(ctx, profileToken, presetToken, name)
+	if err != nil {
+		return "", err
+	}
+	if got == "" {
+		got = presetToken
+	}
+	return got, nil
+}
+
+func (c *PTZClient) setPreset(ctx context.Context, profileToken, presetToken, name string) (string, error) {
+	token := ""
+	if presetToken != "" {
+		token = `<tptz:PresetToken>` + xmlEscape(presetToken) + `</tptz:PresetToken>`
+	}
 	envelope := `<?xml version="1.0" encoding="UTF-8"?>` +
 		`<s:Envelope xmlns:s="` + NSEnvelope + `" xmlns:tptz="` + NSPTZ + `">` +
 		`<s:Header>` + c.authHeader() + `</s:Header>` +
 		`<s:Body><tptz:SetPreset>` +
 		`<tptz:ProfileToken>` + xmlEscape(profileToken) + `</tptz:ProfileToken>` +
 		`<tptz:PresetName>` + xmlEscape(name) + `</tptz:PresetName>` +
+		token +
 		`</tptz:SetPreset></s:Body>` +
 		`</s:Envelope>`
 	respBody, err := c.do(ctx, ActionPTZSetPreset, envelope)
@@ -214,7 +261,10 @@ func (c *PTZClient) SetPreset(ctx context.Context, profileToken, name string) (s
 		}
 		return "", fmt.Errorf("decode response: %w", err)
 	}
-	return env.Body.Response.PresetToken, nil
+	if f := parseSOAPFault(respBody); f != nil {
+		return "", f
+	}
+	return strings.TrimSpace(env.Body.Response.PresetToken), nil
 }
 
 // SystemReboot asks the camera to reboot; returns the camera's

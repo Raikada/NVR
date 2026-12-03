@@ -1,6 +1,7 @@
 package api //nolint:revive
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -132,6 +133,14 @@ func (a *API) onV1RecordingSegmentsDelete(ctx *gin.Context) {
 	if segPath == "" {
 		a.writeError(ctx, http.StatusInternalServerError,
 			fmt.Errorf("segment path missing from registry"))
+		return
+	}
+
+	// Retention asks whether a clip or an investigation holds a
+	// segment before removing it; deleting by hand must not get round
+	// that.
+	if why := a.segmentHoldReason(ctx.Request.Context(), segPath); why != "" {
+		a.writeError(ctx, http.StatusConflict, errors.New(why))
 		return
 	}
 

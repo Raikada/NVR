@@ -47,6 +47,24 @@ func TestHasPermission(t *testing.T) {
 
 		// Unknown role: fail closed.
 		{Role("nonexistent"), PermCameraRead, false},
+		// Investigations: anyone who watches can read, operators build
+		// and download, only administrators delete.
+		{RoleViewer, PermCaseRead, true},
+		{RoleViewer, PermCaseWrite, false},
+		{RoleViewer, PermCaseExport, false},
+		{RoleOperator, PermCaseWrite, true},
+		{RoleOperator, PermCaseExport, true},
+		{RoleOperator, PermCaseDelete, false},
+		{RoleAdmin, PermCaseDelete, true},
+		{RoleOwner, PermCaseDelete, true},
+		{RoleAudit, PermCaseRead, false},
+		// A camera's siren and light: the people who run the site day
+		// to day, not someone who only watches or reads the logs.
+		{RoleAdmin, PermCameraOutput, true},
+		{RoleOwner, PermCameraOutput, true},
+		{RoleOperator, PermCameraOutput, true},
+		{RoleViewer, PermCameraOutput, false},
+		{RoleAudit, PermCameraOutput, false},
 		{Role("nonexistent"), PermCameraList, false},
 		{Role(""), PermCameraRead, false},
 	}

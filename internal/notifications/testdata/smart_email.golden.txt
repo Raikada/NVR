@@ -1,0 +1,15 @@
+[Flower & Sons <HQ>] Urgent: Person, then a car at "Front door" <1>
+<!DOCTYPE html>
+<html><body style="font-family: sans-serif">
+<h2>Person, then a car at &#34;Front door&#34; &lt;1&gt;</h2>
+<p>Flower &amp; Sons &lt;HQ&gt;</p>
+<p style="white-space: pre-wrap">A person walked up to the front door &amp; waited.
+A car then pulled into the drive.</p>
+<table cellpadding="4" style="border-collapse: collapse">
+<tr><th align="left">Time</th><th align="left">Camera</th><th align="left">Event</th><th align="left">Picture</th></tr>
+<tr><td>Wed 2 Dec 22:04:05</td><td>Front door &lt;1&gt;</td><td>Person</td><td><a href="https://nvr.example.net:9997/v1/media/snapshots/ev-0001/full?exp=1&amp;sig=abc">Snapshot</a></td></tr>
+<tr><td>Wed 2 Dec 22:04:19</td><td>Front door &lt;1&gt;</td><td>Vehicle</td><td><a href="https://nvr.example.net:9997/v1/media/snapshots/ev-0002/full?exp=1&amp;sig=abc">Snapshot</a></td></tr>
+</table>
+<p><a href="https://nvr.example.net:9997/#/alerts">Open alerts</a></p>
+<p style="color: #666">Smart notifications combined 2 events into this message.</p>
+</body></html>

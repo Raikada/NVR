@@ -40,6 +40,12 @@ const (
 	AuditActorKindServiceAccount  AuditActorKind = "service_account"
 	AuditActorKindSystem          AuditActorKind = "system"
 	AuditActorKindUnauthenticated AuditActorKind = "unauthenticated"
+	// AuditActorKindAI is an AI operator: the copilot answering a
+	// user, or auto investigations acting on its own. ActorID names
+	// the task and the model ("copilot:claude-opus-5-5"); the
+	// on_behalf_of attribute says who it acted for (a user id, or
+	// "auto"). See docs/adr/0001-extensions-ai-cases.md.
+	AuditActorKindAI AuditActorKind = "ai"
 )
 
 // AuditOutcome enumerates audit outcomes per domain-model.md.

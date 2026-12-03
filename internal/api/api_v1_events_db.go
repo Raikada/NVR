@@ -37,10 +37,13 @@ type eventDBWire struct {
 	ExpiresAt      time.Time       `json:"expires_at"`
 	SnapshotURL    string          `json:"snapshot_url,omitempty"`
 	ThumbnailURL   string          `json:"thumbnail_url,omitempty"`
+	// BestSnapshotURL is the best picture local detection kept of the
+	// object the event is about; only its own events have one.
+	BestSnapshotURL string `json:"best_snapshot_url,omitempty"`
 	// AudioURL is what the operator said, on a `talk` event recorded
 	// while talk_record_audio was on.
 	AudioURL string `json:"audio_url,omitempty"`
-	ClipID         string          `json:"clip_id,omitempty"`
+	ClipID   string `json:"clip_id,omitempty"`
 }
 
 // eventDBWireFromRow converts + enriches one event.
@@ -72,6 +75,8 @@ func (a *API) eventDBWireFromRow(ctx *gin.Context, ev *events.Event) eventDBWire
 					w.SnapshotURL = u
 				case "thumb":
 					w.ThumbnailURL = u
+				case bestSnapshotKind:
+					w.BestSnapshotURL = u
 				case talkAudioKind:
 					w.AudioURL = u
 				}

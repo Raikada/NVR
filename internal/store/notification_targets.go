@@ -73,6 +73,26 @@ func (r *NotificationTargetsRepo) List(ctx context.Context) ([]*NotificationTarg
 	return out, rows.Err()
 }
 
+// ListEnabled returns the targets that are switched on, oldest first.
+// A notification that is not routed by subscriptions (one about a
+// case) goes to these.
+func (r *NotificationTargetsRepo) ListEnabled(ctx context.Context) ([]*NotificationTarget, error) {
+	rows, err := r.db.QueryContext(ctx, notificationTargetSelect+` WHERE enabled = 1 ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*NotificationTarget
+	for rows.Next() {
+		t, err := scanNotificationTarget(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
 // Update mutates name + webhook_url + email_address + enabled.
 // Secret rotation is via RotateWebhookSecret.
 func (r *NotificationTargetsRepo) Update(ctx context.Context, t *NotificationTarget) error {

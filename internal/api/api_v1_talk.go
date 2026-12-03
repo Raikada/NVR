@@ -90,7 +90,11 @@ type talkProbeResult struct {
 type talkState struct {
 	mu     sync.Mutex
 	probes map[string]talkProbeResult
-	busy   map[string]bool
+	// said is the last answer of each camera that was written to the
+	// log, so the hourly probe can keep quiet about one that has not
+	// changed.
+	said map[string]string
+	busy map[string]bool
 	// live are the open talk sockets, so shutdown can end them.
 	live   map[string]*websocket.Conn
 	closed bool
@@ -108,6 +112,31 @@ func (s *talkState) cached(id string, now time.Time) (talkProbeResult, bool) {
 		ttl = talkYesTTL
 	}
 	return r, now.Sub(r.at) < ttl
+}
+
+// known reports what the camera last said about being talked to,
+// however long ago: ok is whether it can be, found whether it was ever
+// asked. It is for listing what a camera can do; a talk asks again.
+func (s *talkState) known(id string) (ok, found bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r, found := s.probes[id]
+	return r.ok, found
+}
+
+// changed notes the answer a camera gave and reports whether it is
+// another one than the last that was noted.
+func (s *talkState) changed(id, answer string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, found := s.said[id]; found && last == answer {
+		return false
+	}
+	if s.said == nil {
+		s.said = map[string]string{}
+	}
+	s.said[id] = answer
+	return true
 }
 
 func (s *talkState) forget(id string) {
@@ -253,8 +282,20 @@ func (a *API) vendors() *camvendor.Registry {
 // camera's drivers in order (its maker's first) unless the answer is
 // still fresh. A camera that could not be asked is not remembered.
 func (a *API) talkResolve(ctx context.Context, cam camvendor.Camera) talkProbeResult {
+	return a.talkAsk(ctx, cam, false)
+}
+
+// talkAsk is talkResolve. With onlyChanges, which the hourly probe of
+// every camera uses, the answer is written to the log only when it is
+// not the one the camera gave last time.
+func (a *API) talkAsk(ctx context.Context, cam camvendor.Camera, onlyChanges bool) talkProbeResult {
 	if r, fresh := a.talk.cached(cam.ID, time.Now()); fresh {
 		return r
+	}
+	say := func(answer, format string, args ...any) {
+		if a.talk.changed(cam.ID, answer) || !onlyChanges {
+			a.Log(logger.Info, format, args...)
+		}
 	}
 	// A camera added by its stream URL has no make on record: find out.
 	cam = a.vendors().Identified(ctx, cam)
@@ -272,7 +313,7 @@ func (a *API) talkResolve(ctx context.Context, cam camvendor.Camera) talkProbeRe
 		case err == nil:
 			r := talkProbeResult{info: info, ok: true, via: d.ID(), detail: info.Note, at: time.Now()}
 			a.talk.remember(cam.ID, r)
-			a.Log(logger.Info, "camera %s can be talked to through %s", cam.ID, d.Name())
+			say("yes: "+d.ID(), "camera %s can be talked to through %s", cam.ID, d.Name())
 			return r
 		case errors.Is(err, camvendor.ErrUnsupported):
 			notes = append(notes, d.Name()+": not offered by the camera")
@@ -289,7 +330,7 @@ func (a *API) talkResolve(ctx context.Context, cam camvendor.Camera) talkProbeRe
 	if certain {
 		a.talk.remember(cam.ID, r)
 	}
-	a.Log(logger.Info, "camera %s cannot be talked to (%s)", cam.ID, r.detail)
+	say("no: "+r.detail, "camera %s cannot be talked to (%s)", cam.ID, r.detail)
 	return r
 }
 

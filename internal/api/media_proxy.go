@@ -78,12 +78,12 @@ func isMediaProxyPath(path string) bool {
 func (a *API) registerMediaProxies(router gin.IRouter) {
 	if a.HLSProxyTarget != "" {
 		h := gin.WrapH(newMediaProxy(a.HLSProxyTarget, "/hls"))
-		router.GET("/hls/*any", h)
+		router.GET("/hls/*any", a.middlewareAuditMediaProxy, h)
 		router.HEAD("/hls/*any", h)
 	}
 	if a.PlaybackProxyTarget != "" {
 		h := gin.WrapH(newMediaProxy(a.PlaybackProxyTarget, "/playback"))
-		router.GET("/playback/*any", h)
+		router.GET("/playback/*any", a.middlewareAuditMediaProxy, h)
 		router.HEAD("/playback/*any", h)
 	}
 }

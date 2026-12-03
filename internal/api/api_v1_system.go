@@ -23,9 +23,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/bluenviron/mediamtx/internal/notifications"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 )
 
@@ -52,6 +55,11 @@ var systemSettingsAllowList = map[string]struct{}{
 	"snapshot_root":                   {},
 	"clip_root":                       {},
 	"talk_record_audio":               {},
+	"storage_pressure_enabled":        {},
+	"storage_pressure_min_free_gb":    {},
+	"storage_pressure_min_keep_hours": {},
+	"external_url":                    {}, // validated: http(s) address with no path
+	"retention_keep_interesting":      {}, // validated: true or false
 }
 
 func (a *API) registerV1SystemEndpoints(r gin.IRouter) {
@@ -136,13 +144,36 @@ func (a *API) onV1SystemSettingsPatch(ctx *gin.Context) {
 			updates["smtp_password_nonce"] = hex.EncodeToString(nonce)
 			continue
 		}
+		if k == "external_url" {
+			// Links in notifications are built from this, so a value
+			// that is not a plain address is refused, not stored.
+			normalized, err := notifications.NormalizeExternalURL(v)
+			if err != nil {
+				a.writeError(ctx, http.StatusBadRequest, err)
+				return
+			}
+			updates[k] = normalized
+			continue
+		}
+		if k == "retention_keep_interesting" && v != "true" && v != "false" {
+			// The switch decides what footage is removed sooner, so a
+			// value that could be read either way is refused.
+			a.writeError(ctx, http.StatusBadRequest, errors.New("retention_keep_interesting must be true or false"))
+			return
+		}
 		updates[k] = v
 	}
 	if err := a.Store.SystemSettings.UpsertMany(ctx.Request.Context(), updates, principal.Sub); err != nil {
 		a.writeError(ctx, http.StatusInternalServerError, err)
 		return
 	}
-	a.emitMutationAudit(ctx, "system.settings_updated", "system", "", nil)
+	// Which settings changed, never their values (one is a password).
+	keys := make([]string, 0, len(req))
+	for k := range req {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	a.emitMutationAudit(ctx, "system.settings_updated", "system", "", map[string]string{"keys": strings.Join(keys, ",")})
 	a.onV1SystemSettingsGet(ctx)
 }
 
@@ -262,4 +293,3 @@ func (a *API) onV1SystemInfo(ctx *gin.Context) {
 	}
 	ctx.JSON(http.StatusOK, out)
 }
-

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -28,9 +29,9 @@ import (
 // eventListResponse (item_count, page_count, items) for consistency
 // across the canonical /v1/* surface.
 type auditListResponse struct {
-	ItemCount int                   `json:"item_count"`
-	PageCount int                   `json:"page_count"`
-	Items     []defs.AuditLogEntry  `json:"items"`
+	ItemCount int                  `json:"item_count"`
+	PageCount int                  `json:"page_count"`
+	Items     []defs.AuditLogEntry `json:"items"`
 }
 
 // auditFilters captures the query-string filters accepted by GET
@@ -43,6 +44,9 @@ type auditFilters struct {
 	actorID        string
 	outcome        defs.AuditOutcome
 	resourceKind   string
+	resourceID     string
+	sourceIP       string
+	correlationID  string
 }
 
 // parseAuditActorKind validates an actor_kind query value.
@@ -55,7 +59,8 @@ func parseAuditActorKind(v string) (defs.AuditActorKind, bool) {
 		defs.AuditActorKindLocalUser,
 		defs.AuditActorKindServiceAccount,
 		defs.AuditActorKindSystem,
-		defs.AuditActorKindUnauthenticated:
+		defs.AuditActorKindUnauthenticated,
+		defs.AuditActorKindAI:
 		return defs.AuditActorKind(v), true
 	}
 	return "", false
@@ -111,6 +116,9 @@ func parseAuditFilters(ctx *gin.Context) (auditFilters, error) {
 		f.outcome = o
 	}
 	f.resourceKind = ctx.Query("resource_kind")
+	f.resourceID = ctx.Query("resource_id")
+	f.sourceIP = ctx.Query("source_ip")
+	f.correlationID = ctx.Query("correlation_id")
 
 	return f, nil
 }
@@ -130,7 +138,8 @@ func (f auditFilters) match(e *defs.AuditLogEntry) bool {
 	if len(f.kinds) > 0 {
 		ok := false
 		for _, k := range f.kinds {
-			if e.Action == k {
+			// "ai.*" matches every action under that prefix.
+			if e.Action == k || (strings.HasSuffix(k, ".*") && strings.HasPrefix(e.Action, k[:len(k)-1])) {
 				ok = true
 				break
 			}
@@ -151,6 +160,15 @@ func (f auditFilters) match(e *defs.AuditLogEntry) bool {
 	if f.resourceKind != "" && e.ResourceKind != f.resourceKind {
 		return false
 	}
+	if f.resourceID != "" && e.ResourceID != f.resourceID {
+		return false
+	}
+	if f.sourceIP != "" && bareIP(e.SourceIP) != bareIP(f.sourceIP) {
+		return false
+	}
+	if f.correlationID != "" && e.CorrelationID != f.correlationID {
+		return false
+	}
 	return true
 }
 
@@ -163,7 +181,22 @@ func (a *API) onV1AuditList(ctx *gin.Context) {
 		return
 	}
 
+	// Without a start time the recent entries held in memory answer
+	// the request. A start time may reach further back than those, so
+	// then the whole log is read (from disk when it is durable).
 	all := defaultAuditSink().Snapshot()
+	if filters.occurredAfter != nil {
+		var to time.Time
+		if filters.occurredBefore != nil {
+			to = *filters.occurredBefore
+		}
+		ranged, rerr := auditEntriesBetween(*filters.occurredAfter, to)
+		if rerr != nil {
+			a.writeError(ctx, http.StatusInternalServerError, rerr)
+			return
+		}
+		all = ranged
+	}
 
 	filtered := make([]defs.AuditLogEntry, 0, len(all))
 	for i := range all {

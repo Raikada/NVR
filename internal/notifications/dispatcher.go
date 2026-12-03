@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"strconv"
 	"sync"
@@ -46,6 +47,57 @@ type Dispatcher struct {
 	cache        []SubscriptionView
 	cacheStaleAt time.Time
 	logger       logger.Writer
+	// fallbackBaseURL is the address used for links to the web client
+	// while the external_url setting is empty. Guarded by mu.
+	fallbackBaseURL string
+	// sendEmail is SendEmail except in tests, which must not send mail.
+	sendEmail func(ctx context.Context, s SMTPSettings, recipient, subject, htmlBody string) error
+	// gate is smart notifications, when the recorder has it. Guarded
+	// by mu: it is set after Run has started.
+	gate SmartGate
+	// detections says what local detection sees at a camera, when the
+	// recorder has it. Guarded by mu like gate.
+	detections DetectionSource
+	// smartMu is held while a combined notification is read and sent
+	// (the ticker, on the bus consumer) and while a decision is
+	// carried out (the smart worker's goroutine). Without it the
+	// ticker could send from a copy a decision has just changed.
+	smartMu sync.Mutex
+	// lastSmartPrune is when old decisions were last removed. Only the
+	// bus consumer touches it.
+	lastSmartPrune time.Time
+}
+
+// DetectionSource says what local detection sees at a camera; nil JSON
+// when it has nothing. It must not block.
+type DetectionSource func(cameraID string, at time.Time) json.RawMessage
+
+// SetDetectionSource gives the dispatcher local detection. From then on
+// an event handed to smart notifications carries what local detection
+// sees at the event's camera at the event's time. Nil takes it away.
+func (d *Dispatcher) SetDetectionSource(fn DetectionSource) {
+	d.mu.Lock()
+	d.detections = fn
+	d.mu.Unlock()
+}
+
+// detectionsFor asks the detection source about an event; nil without
+// a source or when it has nothing.
+func (d *Dispatcher) detectionsFor(ev events.Event) json.RawMessage {
+	d.mu.RLock()
+	fn := d.detections
+	d.mu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(ev.CameraID, ev.OccurredAt)
+}
+
+// claimedRow is what the outbox worker needs to know about a row
+// besides its payload.
+type claimedRow struct {
+	targetID string
+	kind     string
 }
 
 // NewDispatcher wires a Dispatcher and immediately subscribes to the
@@ -65,6 +117,7 @@ func NewDispatcher(
 		site: site, signURL: signURL,
 		httpClient: &http.Client{Timeout: 5 * time.Second},
 		logger:     log,
+		sendEmail:  SendEmail,
 	}
 }
 
@@ -78,10 +131,19 @@ func (d *Dispatcher) Run(ctx context.Context) {
 }
 
 func (d *Dispatcher) runBusConsumer(ctx context.Context) {
+	// Held notifications and combined ones waiting to go out are in
+	// the database with their times, so whatever a previous run left
+	// is dealt with first, and then once a second. This runs whether
+	// or not smart notifications is switched on.
+	d.smartTick(ctx, time.Now())
+	ticker := time.NewTicker(smartTickEvery)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case now := <-ticker.C:
+			d.smartTick(ctx, now)
 		case ev, ok := <-d.bus:
 			if !ok {
 				return
@@ -105,6 +167,14 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
 		return
 	}
 	now := time.Now().UTC()
+	// With smart notifications on and ready, the rows are stored held:
+	// the assistant decides what becomes of them, and if it has not by
+	// releaseAt they go out as they are. A bookmark or a talk is made
+	// by a person in the client and is never held.
+	gate := d.smartGate()
+	hold := gate != nil && ev.TypeID != "bookmark" && ev.TypeID != "talk" && gate.Active()
+	releaseAt := now.Add(SmartMaxWait)
+	var heldTargets []string
 	for _, sub := range subs {
 		if !matches(sub, ev, now) {
 			continue
@@ -120,10 +190,40 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
 			PayloadJSON: string(raw), State: "pending",
 			NextAttemptAt: now, CreatedAt: now,
 		}
-		if err := d.store.NotificationOutbox.Insert(ctx, row); err != nil && d.logger != nil {
-			d.logger.Log(logger.Warn, "[notifications] enqueue: %v", err)
+		if hold {
+			err = d.store.NotificationOutbox.InsertHeld(ctx, row, releaseAt)
+		} else {
+			err = d.store.NotificationOutbox.Insert(ctx, row)
+		}
+		if err != nil {
+			if d.logger != nil {
+				d.logger.Log(logger.Warn, "[notifications] enqueue: %v", err)
+			}
+			continue
+		}
+		if hold && !containsString(heldTargets, sub.TargetID) {
+			heldTargets = append(heldTargets, sub.TargetID)
 		}
 	}
+	if hold && len(heldTargets) > 0 && !gate.Offer(SmartEvent{
+		Event: ev, Camera: cam, Type: evType, TargetIDs: heldTargets, ReleaseAt: releaseAt,
+		Detections: d.detectionsFor(ev),
+	}) {
+		// Not taken (its queue is full, or it has just stopped): the
+		// notifications go out now, as if it were off.
+		if _, err := d.store.NotificationOutbox.ReleaseHeldEvent(ctx, ev.ID); err != nil && d.logger != nil {
+			d.logger.Log(logger.Warn, "[notifications] release held: %v", err)
+		}
+	}
+}
+
+func containsString(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Dispatcher) subscriptions(ctx context.Context) ([]SubscriptionView, error) {
@@ -192,7 +292,25 @@ func inQuietHours(minute, start, end int) bool {
 	return minute >= start || minute < end
 }
 
+// reclaimInterrupted puts back rows a previous run claimed and never
+// finished. Nothing in this process has claimed a row yet when this is
+// called, and only one recorder uses the database, so every in_flight
+// row is such a leftover; without this it would stay undelivered for
+// good.
+func (d *Dispatcher) reclaimInterrupted(ctx context.Context) {
+	n, err := d.store.NotificationOutbox.ReclaimInFlight(ctx, time.Now())
+	if d.logger == nil {
+		return
+	}
+	if err != nil {
+		d.logger.Log(logger.Warn, "[notifications] reclaim interrupted deliveries: %v", err)
+	} else if n > 0 {
+		d.logger.Log(logger.Info, "[notifications] %d deliveries interrupted by the last shutdown will be sent again", n)
+	}
+}
+
 func (d *Dispatcher) runOutbox(ctx context.Context) {
+	d.reclaimInterrupted(ctx)
 	wsender := &WebhookSender{HTTP: d.httpClient, Timeout: 5 * time.Second}
 	cfg := outbox.Config{
 		Workers:     d.workersFromSettings(ctx),
@@ -206,15 +324,21 @@ func (d *Dispatcher) runOutbox(ctx context.Context) {
 			}
 			out := make([]*outbox.Job, len(rows))
 			for i, r := range rows {
-				out[i] = &outbox.Job{ID: r.ID, Attempts: r.Attempts, PayloadJSON: r.PayloadJSON, Extra: r.TargetID}
+				out[i] = &outbox.Job{ID: r.ID, Attempts: r.Attempts, PayloadJSON: r.PayloadJSON, Extra: claimedRow{targetID: r.TargetID, kind: r.Kind}}
 			}
 			return out, nil
 		},
 		Dispatch: func(ctx context.Context, j *outbox.Job) (outbox.Result, string, error) {
-			targetID := j.Extra.(string)
-			tgt, err := d.store.NotificationTargets.GetByID(ctx, targetID)
+			claimed := j.Extra.(claimedRow)
+			tgt, err := d.store.NotificationTargets.GetByID(ctx, claimed.targetID)
 			if err != nil || tgt == nil || !tgt.Enabled {
 				return outbox.ResultDead, "target missing or disabled", nil
+			}
+			if claimed.kind == store.NotificationKindCase {
+				return d.dispatchCase(ctx, wsender, tgt, j.PayloadJSON)
+			}
+			if claimed.kind == store.NotificationKindSmart {
+				return d.dispatchSmart(ctx, wsender, tgt, j.PayloadJSON)
 			}
 			var p Payload
 			if err := json.Unmarshal([]byte(j.PayloadJSON), &p); err != nil {
@@ -246,7 +370,7 @@ func (d *Dispatcher) runOutbox(ctx context.Context) {
 				if err != nil {
 					return outbox.ResultDead, "render: " + err.Error(), nil
 				}
-				if err := SendEmail(ctx, ss, tgt.EmailAddress, subject, html); err != nil {
+				if err := d.sendEmail(ctx, ss, tgt.EmailAddress, subject, html); err != nil {
 					return outbox.ResultRetry, "smtp send: " + err.Error(), nil
 				}
 				return outbox.ResultDelivered, "", nil
@@ -259,6 +383,52 @@ func (d *Dispatcher) runOutbox(ctx context.Context) {
 		MarkDead:      d.store.NotificationOutbox.MarkDead,
 	}
 	outbox.NewProcessor(funcs, cfg, d.logger).Run(ctx)
+}
+
+// dispatchCase delivers one notification about a case. The outcomes
+// mirror the event branch above: 2xx delivered, 4xx given up on,
+// anything else tried again later.
+func (d *Dispatcher) dispatchCase(ctx context.Context, wsender *WebhookSender, tgt *store.NotificationTarget, payloadJSON string) (outbox.Result, string, error) {
+	var p CasePayload
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return outbox.ResultDead, "payload unmarshal: " + err.Error(), nil
+	}
+	switch tgt.Kind {
+	case "webhook":
+		secret, derr := d.vault.Decrypt(tgt.WebhookSecretCiphertext, tgt.WebhookSecretNonce)
+		if derr != nil {
+			return outbox.ResultDead, "decrypt secret: " + derr.Error(), nil
+		}
+		status, body, err := wsender.SendCase(ctx, tgt.WebhookURL, secret, &p)
+		if err != nil {
+			return outbox.ResultRetry, fmt.Sprintf("transport: %v", err), nil
+		}
+		if status >= 200 && status < 300 {
+			return outbox.ResultDelivered, "", nil
+		}
+		if status >= 400 && status < 500 {
+			return outbox.ResultDead, fmt.Sprintf("HTTP %d: %s", status, body), nil
+		}
+		return outbox.ResultRetry, fmt.Sprintf("HTTP %d: %s", status, body), nil
+	case "email":
+		ss, err := d.smtpSettings(ctx)
+		if err != nil {
+			return outbox.ResultRetry, "smtp settings: " + err.Error(), nil
+		}
+		subject, html, err := RenderCaseEmail(&p)
+		if err != nil {
+			return outbox.ResultDead, "render: " + err.Error(), nil
+		}
+		// A title can hold any script; a mail header cannot, so the
+		// subject is sent as an encoded word when it is not plain ASCII.
+		subject = mime.QEncoding.Encode("utf-8", subject)
+		if err := d.sendEmail(ctx, ss, tgt.EmailAddress, subject, html); err != nil {
+			return outbox.ResultRetry, "smtp send: " + err.Error(), nil
+		}
+		return outbox.ResultDelivered, "", nil
+	default:
+		return outbox.ResultDead, "unknown kind: " + tgt.Kind, nil
+	}
 }
 
 func (d *Dispatcher) workersFromSettings(ctx context.Context) int {
@@ -320,7 +490,7 @@ type TestResult struct {
 	Status   int    `json:"status"`         // HTTP status (webhook); 0 means transport error or non-HTTP target
 	Body     string `json:"body,omitempty"` // first 256 bytes of response body (webhook)
 	Error    string `json:"error,omitempty"`
-	Kind     string `json:"kind"`           // 'webhook' | 'email'
+	Kind     string `json:"kind"` // 'webhook' | 'email'
 }
 
 // SendTest synthesizes a __test__ event payload and delivers it

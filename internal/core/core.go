@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -31,15 +32,19 @@ import (
 	"github.com/bluenviron/mediamtx/internal/cloudbridge"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/confwatcher"
+	"github.com/bluenviron/mediamtx/internal/detect"
 	"github.com/bluenviron/mediamtx/internal/discovery"
 	"github.com/bluenviron/mediamtx/internal/events"
+	"github.com/bluenviron/mediamtx/internal/extensions"
 	"github.com/bluenviron/mediamtx/internal/externalcmd"
+	"github.com/bluenviron/mediamtx/internal/footage"
 	"github.com/bluenviron/mediamtx/internal/identity"
 	"github.com/bluenviron/mediamtx/internal/localauth"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/mdns"
 	"github.com/bluenviron/mediamtx/internal/mediasign"
 	"github.com/bluenviron/mediamtx/internal/metrics"
+	"github.com/bluenviron/mediamtx/internal/modellib"
 	"github.com/bluenviron/mediamtx/internal/motion"
 	"github.com/bluenviron/mediamtx/internal/notifications"
 	"github.com/bluenviron/mediamtx/internal/onvif"
@@ -169,18 +174,35 @@ type Core struct {
 	scheduleResolver *schedule.Resolver
 	notifDispatcher  *notifications.Dispatcher
 	retentionMgr     *retention.Manager
-	cloudSvc         *cloudbridge.Service
-	pathBridge       *cameras.PathBridge
-	pmAdapter        *pathManagerAdapter
-	discoverySvc     *discovery.Service
-	healthCollector  *camerahealth.Collector
-	vendorEvents     *vendorevents.Manager
-	onvifDispatch    *onvifchannel.Dispatcher
-	snapshotsSvc     *snapshots.Service
-	mediaSigner      *mediasign.Signer
-	pathLister       *pathListerAdapter
-	credVault        *cameracred.Vault
-	auditEmit        *audit.Emitter
+	// footageSvc notes, for every recorded segment, what local
+	// detection and the events say was in it. Built once.
+	footageSvc *footage.Service
+	// footageStop stops footageSvc and returns once it has written the
+	// minutes it still held (footage.Service.Start).
+	footageStop func()
+	// footageDescStop stops the background loops of the current API:
+	// footage descriptions, the guard's undo loop and case upkeep.
+	footageDescStop func()
+	// auditStop closes the durable audit log (api.OpenDurableAudit).
+	auditStop func()
+	// caseHoldsStop stops the refresher of the investigations' footage
+	// holds (api.StartCaseHolds).
+	caseHoldsStop func()
+	// caseExportsStop stops the worker that builds investigation
+	// downloads (api.StartCaseExports).
+	caseExportsStop func()
+	cloudSvc        *cloudbridge.Service
+	pathBridge      *cameras.PathBridge
+	pmAdapter       *pathManagerAdapter
+	discoverySvc    *discovery.Service
+	healthCollector *camerahealth.Collector
+	vendorEvents    *vendorevents.Manager
+	onvifDispatch   *onvifchannel.Dispatcher
+	snapshotsSvc    *snapshots.Service
+	mediaSigner     *mediasign.Signer
+	pathLister      *pathListerAdapter
+	credVault       *cameracred.Vault
+	auditEmit       *audit.Emitter
 	// tlsReloader watches tls.crt + tls.key via fsnotify and writes
 	// a system.tls_reload_failed audit row on parse failures. The
 	// actual cert swap lives in internal/certloader. Phase 6 Task 6.5.
@@ -482,6 +504,22 @@ func (p *Core) createResources(initial bool) error {
 			return fmt.Errorf("local auth store open: %w", err)
 		}
 		p.localAuthStore = s
+
+		// The audit log is kept on disk next to the database, so it
+		// survives restarts and its hash chain carries on. If it cannot
+		// be opened the recorder still starts, with the log in memory
+		// only: recording must not wait on auditing.
+		if p.auditStop == nil {
+			stop, aerr := api.OpenDurableAudit(
+				filepath.Join(idDir, "audit"),
+				int64(p.conf.AuditMaxDiskBytes), p.conf.AuditRetentionDays, p)
+			if aerr != nil {
+				p.Log(logger.Error, "audit log: %v; continuing with an in-memory log that is lost on restart", aerr)
+			} else {
+				p.auditStop = stop
+			}
+		}
+
 		signingKey, err := localauth.LoadOrCreateSigningKey(idDir)
 		if err != nil {
 			return fmt.Errorf("local auth signing key: %w", err)
@@ -610,6 +648,9 @@ func (p *Core) createResources(initial bool) error {
 			p.localAuthStore, p.credVault, p.eventsService,
 			site, signURL, p,
 		)
+		// Case notifications link to the web client; this is the address
+		// used while the external_url setting is empty.
+		p.notifDispatcher.SetFallbackBaseURL(apiBaseURL(p.conf.APIAddress))
 		go p.notifDispatcher.Run(p.fndCtx)
 	}
 
@@ -629,8 +670,34 @@ func (p *Core) createResources(initial bool) error {
 		evs := retention.NewEventsSweeper(p.localAuthStore.Events, 0, 0, p)
 		evs.AttachSnapshots(p.localAuthStore.EventSnapshots)
 		clips := retention.NewClipsSweeper(p.localAuthStore.Clips, 0, 0, p)
-		p.retentionMgr = retention.NewManager(p, segs, evs, clips)
+		pressure := newPressureSweeper(
+			p.localAuthStore,
+			func() map[string]*conf.Path { return snapshotPathConfs(p.pathManager) },
+			api.EmitSystemAudit, p,
+		)
+		// With "Keep interesting footage longer" on, footage with
+		// nothing in it goes sooner than its policy says, and first
+		// when the disk is full.
+		pressure.Tiers = pressureTiers(p.localAuthStore)
+		tiers := newTierSweeper(
+			p.localAuthStore,
+			func() map[string]*conf.Path { return snapshotPathConfs(p.pathManager) },
+			api.EmitSystemAudit, p,
+		)
+		p.retentionMgr = retention.NewManager(p, segs, evs, clips, pressure, tiers)
 		go p.retentionMgr.Run(p.fndCtx)
+	}
+
+	// Footage records: one per recorded segment, from what local
+	// detection reports and from the events. Always on; it only reads
+	// the recordings.
+	if p.footageSvc == nil && p.localAuthStore != nil {
+		p.footageSvc = footage.New(footage.Deps{
+			Store:     p.localAuthStore,
+			PathConfs: func() map[string]*conf.Path { return snapshotPathConfs(p.pathManager) },
+			Log:       p,
+		})
+		p.footageStop = p.footageSvc.Start()
 	}
 
 	// Cloud bridge: foundation ships a nop processor + horizon sweeper.
@@ -842,6 +909,30 @@ func (p *Core) createResources(initial bool) error {
 				p.Log(logger.Warn, "[cameras.bridge] re-bootstrap: %v", err)
 			}
 		}
+	}
+
+	// Investigations hold the footage their items use. The sweepers
+	// started above cannot remove anything until this first load has
+	// finished (the hold predicate answers "held" for every file until
+	// then), so it comes as soon as the recording paths are known.
+	if p.localAuthStore != nil && p.pathManager != nil {
+		if p.caseHoldsStop == nil {
+			p.caseHoldsStop = api.StartCaseHolds(
+				p.localAuthStore,
+				func() map[string]*conf.Path { return snapshotPathConfs(p.pathManager) },
+				p,
+			)
+		} else {
+			// A configuration reload may have changed the paths.
+			api.RefreshCaseHoldsSoon()
+		}
+	}
+
+	// Investigation downloads are built in the background. Starting
+	// the worker also marks as failed any build the last run of the
+	// recorder did not finish.
+	if p.localAuthStore != nil && p.caseExportsStop == nil {
+		p.caseExportsStop = api.StartCaseExports(p.localAuthStore, p)
 	}
 
 	// SP2: LAN discovery cache. Independent of the mdns toggle — the
@@ -1168,9 +1259,113 @@ func (p *Core) createResources(initial bool) error {
 			HLSProxyTarget:      localProxyTarget(p.conf.HLS && !p.conf.HLSEncryption, p.conf.HLSAddress),
 			PlaybackProxyTarget: localProxyTarget(p.conf.Playback && !p.conf.PlaybackEncryption, p.conf.PlaybackAddress),
 		}
+		// Optional features built into the binary. Each starts off and
+		// is switched on from the client's Extensions page.
+		if p.localAuthStore != nil {
+			reg := extensions.NewRegistry(api.ExtensionStore{Repo: p.localAuthStore.Extensions})
+
+			// The model library keeps what local detection and the
+			// assistant's voice download, under the identity
+			// directory. Without it those two say so on their cards
+			// and everything else works.
+			modelsDir := p.conf.IdentityDir
+			if modelsDir == "" {
+				// The same fallback the identity itself uses.
+				if p.confPath != "" {
+					modelsDir = filepath.Join(filepath.Dir(p.confPath), "identity")
+				} else {
+					modelsDir = "identity"
+				}
+			}
+			lib, lerr := modellib.New(modellib.Options{
+				Dir:       filepath.Join(modelsDir, "models"),
+				UserAgent: "raikada-nvr/" + string(version),
+				Log: func(format string, args ...any) {
+					p.Log(logger.Info, "[models] "+format, args...)
+				},
+			})
+			if lerr != nil {
+				p.Log(logger.Warn, "[models] the model library is not available: %v", lerr)
+			} else {
+				// This also sets the library's audit hook, before
+				// reg.Start below can start a download.
+				i.SetModels(lib)
+			}
+
+			// Local detection: a worker process that looks at every
+			// camera's video and raises person, vehicle and animal
+			// events. It only reads from the streams.
+			var detection *detect.Service
+			if i.Models != nil && p.camerasService != nil && p.eventsService != nil {
+				deps := detect.Deps{
+					Models:    i.Models,
+					Cameras:   p.camerasService,
+					Paths:     p.pathManager,
+					Events:    p.eventsService,
+					Shots:     p.localAuthStore.EventSnapshots,
+					MediaRoot: snapshotRootFn(p.localAuthStore, p.conf.PathDefaults.RecordPath),
+					Log:       p,
+				}
+				// Every picture detection examines is counted towards
+				// the record of the footage it belongs to.
+				if p.footageSvc != nil {
+					deps.Observe = p.footageSvc.Observe
+				}
+				detection = detect.New(deps)
+				// Smart notifications are told what local detection
+				// sees at the camera of each event they decide on.
+				if p.notifDispatcher != nil {
+					p.notifDispatcher.SetDetectionSource(detection.Current)
+				}
+			}
+			if rerr := reg.Register(api.NewLocalDetectionExtension(i, detection)); rerr != nil {
+				return rerr
+			}
+			if rerr := reg.Register(api.NewAIAssistantExtension(i)); rerr != nil {
+				return rerr
+			}
+			// Auto investigations take camera events from i.EventsService
+			// and notify through i.NotifDispatcher, both set above.
+			if rerr := reg.Register(api.NewAutoInvestigationsExtension(i)); rerr != nil {
+				return rerr
+			}
+			// Smart notifications tell i.NotifDispatcher to offer them
+			// events whose notifications are held for a decision.
+			if rerr := reg.Register(api.NewSmartNotificationsExtension(i)); rerr != nil {
+				return rerr
+			}
+			i.Extensions = reg
+			reg.Start(context.Background())
+		}
 		err = i.Initialize()
 		if err != nil {
 			return err
+		}
+		// The loops below belong to this API object. Closing the API
+		// stops them and waits, so a rebuilt API does not start a
+		// second set beside them.
+		loopCtx, loopCancel := context.WithCancel(p.fndCtx)
+		var loops sync.WaitGroup
+		loops.Add(2)
+		// Switches off what the assistant switched on at a camera, and
+		// sends back a camera it turned, also after a restart.
+		go func() {
+			defer loops.Done()
+			i.RunGuard(loopCtx)
+		}()
+		// Closes automatic cases nobody reviewed in time and prunes
+		// the triage log, also while auto investigations is off.
+		go func() {
+			defer loops.Done()
+			i.RunAutoUpkeep(loopCtx)
+		}()
+		// Writes a short description of footage that had something in
+		// it, while the AI assistant is on.
+		descStop := i.StartFootageDescriptions()
+		p.footageDescStop = func() {
+			descStop()
+			loopCancel()
+			loops.Wait()
 		}
 		p.api = i
 
@@ -1644,6 +1839,21 @@ func (p *Core) closeResources(newConf *conf.Conf, calledByAPI bool) {
 
 	if p.api != nil {
 		if closeAPI {
+			if p.api.Extensions != nil {
+				p.api.Extensions.Stop(context.Background())
+			}
+			if p.api.Models != nil {
+				// After the extensions, which may be waiting on a
+				// download: this cancels it.
+				p.api.Models.Close()
+			}
+			// The background loops belong to this API object; wait
+			// for them so a rebuilt API does not start a second set
+			// beside them.
+			if p.footageDescStop != nil {
+				p.footageDescStop()
+				p.footageDescStop = nil
+			}
 			p.api.Close()
 			p.api = nil
 		} else if !calledByAPI { // avoid a loop
@@ -1686,6 +1896,7 @@ func (p *Core) closeResources(newConf *conf.Conf, calledByAPI bool) {
 		p.pathLister = nil
 		p.notifDispatcher = nil
 		p.retentionMgr = nil
+		p.footageSvc = nil
 		p.cloudSvc = nil
 		p.tlsReloader = nil
 		p.mdnsRefresher = nil
@@ -1697,6 +1908,28 @@ func (p *Core) closeResources(newConf *conf.Conf, calledByAPI bool) {
 		p.credVault = nil
 	}
 
+	// The footage service still holds the last minute of what
+	// detection saw; wait until it has written it, before the store
+	// closes.
+	if newConf == nil && p.footageStop != nil {
+		p.footageStop()
+		p.footageStop = nil
+	}
+
+	// The download worker writes to the database; stop it before the
+	// store closes.
+	if newConf == nil && p.caseExportsStop != nil {
+		p.caseExportsStop()
+		p.caseExportsStop = nil
+	}
+
+	// The hold refresher reads the database; stop it before the store
+	// closes.
+	if newConf == nil && p.caseHoldsStop != nil {
+		p.caseHoldsStop()
+		p.caseHoldsStop = nil
+	}
+
 	// LocalAuth store (pre-pairing auth slice 2026-05-06) — close on
 	// full shutdown so the SQLite handle releases the WAL file.
 	if newConf == nil && p.localAuthStore != nil {
@@ -1704,6 +1937,11 @@ func (p *Core) closeResources(newConf *conf.Conf, calledByAPI bool) {
 		p.localAuthStore = nil
 		p.localAuth = nil
 		p.auditEmit = nil
+	}
+	if newConf == nil && p.auditStop != nil {
+		api.FlushViewAudit()
+		p.auditStop()
+		p.auditStop = nil
 	}
 
 	if closeSRTServer && p.srtServer != nil {

@@ -169,3 +169,41 @@ func TestSystemTLS_AcceptsValidPEM(t *testing.T) {
 	defer res.Body.Close()
 	require.Equal(t, http.StatusNoContent, res.StatusCode)
 }
+
+// external_url becomes the start of every link in a notification, so
+// only a plain http(s) address is stored, without a trailing slash.
+func TestSystemSettings_ExternalURL(t *testing.T) {
+	_, hc, st, _ := startSystemAPI(t)
+	patch := func(value string) int {
+		t.Helper()
+		body, _ := json.Marshal(map[string]string{"external_url": value})
+		req, _ := http.NewRequest(http.MethodPatch,
+			"http://localhost:9997/v1/system/settings", strings.NewReader(string(body)))
+		req.Header.Set("Content-Type", "application/json")
+		res, err := hc.Do(req)
+		require.NoError(t, err)
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+	stored := func() string {
+		t.Helper()
+		got, err := st.SystemSettings.Get(context.Background(), "external_url")
+		require.NoError(t, err)
+		return got.Value
+	}
+
+	require.Equal(t, http.StatusOK, patch(" https://nvr.example.net:9997/ "))
+	require.Equal(t, "https://nvr.example.net:9997", stored())
+
+	for _, bad := range []string{
+		"nvr.example.net", "ftp://nvr.example.net", "javascript:alert(1)",
+		"https://nvr.example.net/app", "https://nvr.example.net/?a=1", "https://user:pw@nvr.example.net",
+	} {
+		require.Equal(t, http.StatusBadRequest, patch(bad), bad)
+		require.Equal(t, "https://nvr.example.net:9997", stored(), "a refused value must not replace the stored one")
+	}
+
+	// Empty clears it: links fall back to the API address.
+	require.Equal(t, http.StatusOK, patch(""))
+	require.Equal(t, "", stored())
+}

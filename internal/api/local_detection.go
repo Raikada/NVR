@@ -1,0 +1,144 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"runtime"
+
+	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/detect"
+	"github.com/bluenviron/mediamtx/internal/extensions"
+	"github.com/bluenviron/mediamtx/internal/modellib"
+)
+
+// localDetectionExtensionID is the id of the Local detection card. It
+// is also the name models are "used by" (defs.ModelUserLocalDetection).
+const localDetectionExtensionID = defs.ModelUserLocalDetection
+
+const localDetectionSummary = "Finds people, vehicles and animals in the cameras' pictures on this recorder, with no " +
+	"cloud service. The first time it is switched on it downloads a detection model (about 34 MB). It " +
+	"watches every camera, on the camera's low-resolution stream where there is one, and raises " +
+	"person, vehicle and animal events like the ones cameras raise themselves, so notifications, " +
+	"smart notifications and auto investigations use them. It runs at low priority and skips pictures " +
+	"rather than slow recording down."
+
+// localDetector is the part of detect.Service the card uses.
+type localDetector interface {
+	Start()
+	Stop()
+	Status() detect.Status
+}
+
+// LocalDetectionExtension is the Local detection card on the
+// Extensions page: a switch and no settings.
+type LocalDetectionExtension struct {
+	api *API
+	// svc is nil when the recorder could not build the service (it
+	// has no model library).
+	svc localDetector
+	// supported says whether there are builds of the runtime for this
+	// machine. A seam for tests; modellib.Supported otherwise.
+	supported func() bool
+}
+
+// NewLocalDetectionExtension returns the extension for registering
+// with the extension registry. svc may be nil when the recorder has no
+// model library; the card then says so and cannot be switched on.
+func NewLocalDetectionExtension(a *API, svc *detect.Service) *LocalDetectionExtension {
+	e := &LocalDetectionExtension{api: a, supported: modellib.Supported}
+	if svc != nil {
+		e.svc = svc
+	}
+	return e
+}
+
+// Info implements extensions.Extension.
+func (e *LocalDetectionExtension) Info() extensions.Info {
+	return extensions.Info{
+		ID:      localDetectionExtensionID,
+		Section: defs.ExtensionSectionDetection,
+		Name:    "Local detection",
+		Summary: localDetectionSummary,
+		// On or off; there is nothing to set.
+		Schema: json.RawMessage(`{"type":"object","properties":{}}`),
+	}
+}
+
+func (e *LocalDetectionExtension) hasLibrary() bool {
+	return e.api.Models != nil && e.svc != nil
+}
+
+// Requirements implements extensions.Extension.
+func (e *LocalDetectionExtension) Requirements(context.Context) []defs.ExtensionRequirement {
+	reqs := []defs.ExtensionRequirement{{
+		Label: "A 64-bit Linux recorder (Intel/AMD or ARM)",
+		Met:   e.supported(),
+		Detail: fmt.Sprintf("This recorder: %s, %d processor threads",
+			modellib.Platform(), runtime.NumCPU()),
+	}}
+	library := defs.ExtensionRequirement{Label: "The model library", Met: e.hasLibrary()}
+	if !library.Met {
+		library.Detail = "The recorder has no data directory."
+	}
+	return append(reqs, library)
+}
+
+// Apply implements extensions.Extension: on starts the service, off
+// stops it. Starting returns at once; the download and the worker
+// follow in the background.
+func (e *LocalDetectionExtension) Apply(_ context.Context, enabled bool, _ map[string]any) error {
+	if e.svc == nil {
+		return nil
+	}
+	if enabled && e.hasLibrary() && e.supported() {
+		e.svc.Start()
+	} else {
+		e.svc.Stop()
+	}
+	return nil
+}
+
+// Status implements extensions.Extension.
+func (e *LocalDetectionExtension) Status(context.Context) defs.ExtensionStatus {
+	switch {
+	case !e.hasLibrary():
+		return defs.ExtensionStatus{State: defs.ExtensionStateError, Detail: "The recorder has no data directory."}
+	case !e.supported():
+		return defs.ExtensionStatus{
+			State:  defs.ExtensionStateError,
+			Detail: "There is no build of the detector for this recorder's processor (" + modellib.Platform() + ").",
+		}
+	}
+	st := e.svc.Status()
+	switch st.State {
+	case detect.StateRunning:
+		speed := "Not measured yet"
+		if st.PictureMS > 0 {
+			speed = fmt.Sprintf("%d ms a picture", int(math.Round(st.PictureMS)))
+		}
+		out := defs.ExtensionStatus{
+			State: defs.ExtensionStateRunning,
+			Metrics: []defs.ExtensionMetric{
+				{Label: "Cameras watched", Value: fmt.Sprint(st.Cameras)},
+				{Label: "In view now", Value: fmt.Sprint(st.Objects)},
+				{Label: "Speed", Value: speed},
+			},
+		}
+		if st.Behind {
+			out.Detail = "This recorder's processor cannot keep up with every camera, so some pictures are skipped."
+		}
+		return out
+	case detect.StateSettingUp:
+		detail := st.Detail
+		if st.Downloading && st.TotalBytes > 0 {
+			detail = fmt.Sprintf("Downloading what detection needs (%d of %d MB).",
+				megabytes(st.DoneBytes), megabytes(st.TotalBytes))
+		}
+		return defs.ExtensionStatus{State: defs.ExtensionStateNeedsSetup, Detail: detail}
+	case detect.StateError:
+		return defs.ExtensionStatus{State: defs.ExtensionStateError, Detail: st.Detail}
+	}
+	return defs.ExtensionStatus{State: defs.ExtensionStateError, Detail: "The detection service is not running."}
+}

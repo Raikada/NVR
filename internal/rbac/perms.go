@@ -51,6 +51,8 @@ const (
 	// PermCameraTalk allows speaking through a camera's loudspeaker.
 	PermCameraTalk   Permission = "camera.talk"
 	PermCameraReboot Permission = "camera.reboot"
+	// PermCameraOutput allows switching a camera's siren or light.
+	PermCameraOutput Permission = "camera.output"
 
 	// camera_group.* — new in foundation.
 	PermCameraGroupList   Permission = "camera_group.list"
@@ -143,6 +145,15 @@ const (
 	// audit.* — base + new.
 	PermAuditRead  Permission = "audit.read"
 	PermAuditPurge Permission = "audit.purge"
+
+	// case.* — investigations. Anyone who can watch footage can read
+	// a case; building and downloading one is an operator's work;
+	// deleting one (which releases the footage it holds) is for
+	// administrators.
+	PermCaseRead   Permission = "case.read"
+	PermCaseWrite  Permission = "case.write"
+	PermCaseExport Permission = "case.export"
+	PermCaseDelete Permission = "case.delete"
 )
 
 // allPermissions is the master list of every Permission constant,
@@ -164,12 +175,13 @@ var allPermissions = []Permission{
 	PermNotificationTargetDelete, PermNotificationTargetTest,
 	PermNotificationSubscriptionList, PermNotificationSubscriptionCreate, PermNotificationSubscriptionDelete,
 	PermNotificationOutboxList, PermNotificationOutboxRetry,
-	PermCameraPTZ, PermCameraReboot, PermCameraTalk,
+	PermCameraPTZ, PermCameraReboot, PermCameraTalk, PermCameraOutput,
 	PermClipCreate, PermClipList, PermClipRead, PermClipDelete, PermClipDownload,
 	PermStorageList, PermStorageRead,
 	PermUserList, PermUserRead, PermUserCreate, PermUserUpdate, PermUserDelete,
 	PermSystemSettingsRead, PermSystemSettingsWrite, PermSystemTLSWrite, PermSystemRetentionRun,
 	PermAuditRead, PermAuditPurge,
+	PermCaseRead, PermCaseWrite, PermCaseExport, PermCaseDelete,
 }
 
 // viewerPermissions is the read-only / live-view subset granted to viewers.
@@ -191,12 +203,15 @@ var viewerPermissions = []Permission{
 	PermUserList, PermUserRead,
 	PermSystemSettingsRead,
 	PermAuditRead,
+	PermCaseRead,
 }
 
 // operatorExtras are the day-to-day actions an operator has beyond a
-// viewer: acknowledge, export, PTZ. No configuration mutation.
+// viewer: acknowledge, export, PTZ, talk, siren and light. No
+// configuration mutation.
 var operatorExtras = []Permission{
-	PermEventAck, PermClipCreate, PermClipDownload, PermCameraPTZ, PermCameraTalk,
+	PermEventAck, PermClipCreate, PermClipDownload, PermCameraPTZ, PermCameraTalk, PermCameraOutput,
+	PermCaseWrite, PermCaseExport,
 }
 
 // auditPermissions is the compliance subset: logs and metadata reads,

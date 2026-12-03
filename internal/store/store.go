@@ -38,29 +38,38 @@ var migrationsFS embed.FS
 type Store struct {
 	DB *sql.DB
 
-	LocalUsers         *LocalUsersRepo
-	OnvifSubscriptions *OnvifSubscriptionsRepo
-	Roles              *RolesRepo
-	CameraGroups       *CameraGroupsRepo
-	Cameras            *CamerasRepo
-	CameraCredentials  *CameraCredentialsRepo
-	CameraCapabilities *CameraCapabilitiesRepo
-	CameraHealth       *CameraHealthRepo
-	UserPrefs          *UserPrefsRepo
-	RecordingPolicies  *RecordingPoliciesRepo
-	RecordingSchedules *RecordingSchedulesRepo
-	EventTypes         *EventTypesRepo
-	EventRetention     *EventRetentionRepo
-	Events             *EventsRepo
-	EventSnapshots     *EventSnapshotsRepo
-	Clips               *ClipsRepo
-	ClipSegments        *ClipSegmentsRepo
+	LocalUsers                *LocalUsersRepo
+	OnvifSubscriptions        *OnvifSubscriptionsRepo
+	Roles                     *RolesRepo
+	CameraGroups              *CameraGroupsRepo
+	Cameras                   *CamerasRepo
+	CameraCredentials         *CameraCredentialsRepo
+	CameraCapabilities        *CameraCapabilitiesRepo
+	CameraHealth              *CameraHealthRepo
+	UserPrefs                 *UserPrefsRepo
+	Extensions                *ExtensionsRepo
+	AIConnections             *AIConnectionsRepo
+	AIIncidents               *AIIncidentsRepo
+	RecordingPolicies         *RecordingPoliciesRepo
+	RecordingSchedules        *RecordingSchedulesRepo
+	EventTypes                *EventTypesRepo
+	EventRetention            *EventRetentionRepo
+	Events                    *EventsRepo
+	EventSnapshots            *EventSnapshotsRepo
+	Clips                     *ClipsRepo
+	ClipSegments              *ClipSegmentsRepo
 	NotificationTargets       *NotificationTargetsRepo
 	NotificationSubscriptions *NotificationSubscriptionsRepo
 	NotificationOutbox        *NotificationOutboxRepo
+	SmartNotifications        *SmartNotificationsRepo
 	AuditLog                  *AuditLogRepo
 	CloudOutbox               *CloudOutboxRepo
 	SystemSettings            *SystemSettingsRepo
+	Cases                     *CasesRepo
+	CaseItems                 *CaseItemsRepo
+	CaseMessages              *CaseMessagesRepo
+	CaseExports               *CaseExportsRepo
+	Footage                   *FootageRepo
 }
 
 // Open opens (or creates) the SQLite database at path, applies all
@@ -103,6 +112,9 @@ func Open(path string) (*Store, error) {
 	s.CameraCapabilities = &CameraCapabilitiesRepo{db: db}
 	s.CameraHealth = &CameraHealthRepo{db: db}
 	s.UserPrefs = &UserPrefsRepo{db: db}
+	s.Extensions = &ExtensionsRepo{db: db}
+	s.AIConnections = &AIConnectionsRepo{db: db}
+	s.AIIncidents = &AIIncidentsRepo{db: db}
 	s.RecordingPolicies = &RecordingPoliciesRepo{db: db}
 	s.RecordingSchedules = &RecordingSchedulesRepo{db: db}
 	s.EventTypes = &EventTypesRepo{db: db}
@@ -114,9 +126,15 @@ func Open(path string) (*Store, error) {
 	s.NotificationTargets = &NotificationTargetsRepo{db: db}
 	s.NotificationSubscriptions = &NotificationSubscriptionsRepo{db: db}
 	s.NotificationOutbox = &NotificationOutboxRepo{db: db}
+	s.SmartNotifications = &SmartNotificationsRepo{db: db}
 	s.AuditLog = &AuditLogRepo{db: db}
 	s.CloudOutbox = &CloudOutboxRepo{db: db}
 	s.SystemSettings = &SystemSettingsRepo{db: db}
+	s.Cases = &CasesRepo{db: db}
+	s.CaseItems = &CaseItemsRepo{db: db}
+	s.CaseMessages = &CaseMessagesRepo{db: db}
+	s.CaseExports = &CaseExportsRepo{db: db}
+	s.Footage = &FootageRepo{db: db}
 	return s, nil
 }
 

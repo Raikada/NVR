@@ -23,9 +23,14 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/detect"
 	"github.com/bluenviron/mediamtx/internal/playback"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 )
+
+// bestSnapshotKind is the event_snapshots kind of the best picture
+// local detection kept of the object an event is about.
+const bestSnapshotKind = detect.SnapshotKindBest
 
 const (
 	mediaURLTTL = 15 * time.Minute
@@ -37,7 +42,7 @@ const (
 
 func (a *API) registerV1Media(r gin.IRouter) {
 	// Anonymous-with-signature: verification happens in the handlers.
-	r.GET("/media/snapshots/:event_id/:kind", a.onV1MediaSnapshot)
+	r.GET("/media/snapshots/:event_id/:kind", a.auditFramesServed("event_snapshot"), a.onV1MediaSnapshot)
 	r.GET("/media/clips/:clip_id", a.onV1MediaClip)
 	r.POST("/events/:id/clip", rbac.RequirePerm(rbac.PermClipCreate, a.auditEmitter()), a.onV1EventClipPost)
 	r.GET("/cameras/:id/coverage", rbac.RequirePerm(rbac.PermRecordingList, a.auditEmitter()), a.onV1CameraCoverage)
@@ -78,8 +83,8 @@ func (a *API) verifySignedRequest(ctx *gin.Context, path string) bool {
 func (a *API) onV1MediaSnapshot(ctx *gin.Context) {
 	eventID := ctx.Param("event_id")
 	kind := ctx.Param("kind")
-	if kind != "full" && kind != "thumb" && kind != talkAudioKind {
-		a.writeError(ctx, http.StatusBadRequest, errors.New("kind must be full, thumb or audio"))
+	if kind != "full" && kind != "thumb" && kind != bestSnapshotKind && kind != talkAudioKind {
+		a.writeError(ctx, http.StatusBadRequest, errors.New("kind must be full, thumb, best or audio"))
 		return
 	}
 	path := "/v1/media/snapshots/" + eventID + "/" + kind

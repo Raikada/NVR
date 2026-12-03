@@ -1,0 +1,10 @@
+[Flower & Sons <HQ>] Person — Front door <1>
+<!DOCTYPE html>
+<html><body style="font-family: sans-serif">
+<h2>Flower &amp; Sons &lt;HQ&gt; — Person</h2>
+<p><strong>Camera:</strong> Front door &lt;1&gt;</p>
+<p><strong>Source:</strong> onvif</p>
+<p><strong>When:</strong> 2026-12-02 21:04:05.123 &#43;0000 UTC</p>
+<p><img src="https://nvr.example.net:9997/v1/media/snapshots/ev-0001/thumb?exp=1&amp;sig=abc" alt="thumbnail" style="max-width:480px"/></p>
+<p><a href="https://nvr.example.net:9997/v1/media/snapshots/ev-0001/full?exp=1&amp;sig=abc">View full snapshot</a></p>
+</body></html>

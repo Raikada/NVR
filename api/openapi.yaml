@@ -154,6 +154,9 @@ info:
     | `/v1/events`                                        | GET     | `event.list`              |
     | `/v1/events/{id}`                                   | GET     | `event.read`              |
     | `/v1/audit`                                         | GET     | `audit.read`              |
+    | `/v1/audit/summary`                                 | GET     | `audit.read`              |
+    | `/v1/audit/anomalies`                               | GET     | `audit.read`              |
+    | `/v1/audit/verify`                                  | GET     | `audit.read`              |
     | `/v1/clips`                                         | GET     | `clip.list`               |
     | `/v1/clips`                                         | POST    | `clip.create`             |
     | `/v1/clips/{id}`                                    | GET     | `clip.read`               |
@@ -220,6 +223,220 @@ servers:
     description: Default LAN-side listener.
 
 tags:
+  - name: Cases
+    description: Investigations. A case gathers evidence about one incident across cameras, holds the footage it uses, and downloads as one ZIP.
+  - name: Extensions
+    description: |
+      Optional parts of the recorder, each with a switch, settings and
+      status. They are `local_detection` (section `detection`) and the
+      three of section `ai_assistant`: `ai_assistant`,
+      `auto_investigations` and `smart_notifications`.
+  - name: Models
+    description: |
+      The model library: a fixed list, built into the recorder, of what
+      local detection and the assistant's voice run on. There are four
+      entries: `onnxruntime` and `yolo26n` (used by `local_detection`),
+      `sherpa-tts` and `voice-en-us-ryan` (used by the assistant's
+      `speak` tool). Each is downloaded from where its makers publish
+      it, checked against a SHA-256 that is part of the recorder, and
+      unpacked under the recorder's data directory. Nothing can be
+      uploaded and there is no list fetched from anywhere. The
+      recorder also installs what it needs by itself: the two
+      detection entries when Local detection is switched on, the two
+      speech entries the first time the assistant speaks.
+
+      A finished install or removal is logged as `model.installed`
+      (outcome `success` or `failure`) or `model.removed`, with
+      resource kind `model`, the model's id as resource id, and the
+      attributes `model`, `version`, `source`, `sha256`, `bytes`,
+      `for` (`local_detection` or `speak` when the recorder installed
+      it for that; absent when a person asked) and `error` on failure.
+      The actor is the person for these routes, `system` / `recorder`
+      when Local detection installed it, and the AI actor of the
+      conversation when `speak` did.
+  - name: AI
+    description: |
+      Provider connections, the assistant, the log of incidents auto
+      investigations looked at, and the log of what smart notifications
+      decided about each event.
+
+      A connection is one of the eight providers of
+      `GET /v1/ai/providers`: Claude, or a company or a server of your
+      own that speaks the OpenAI chat completions API. The recorder
+      talks only to the address of the connection and never follows a
+      redirect. It keeps no list of what each model can do. When a
+      server refuses pictures, a reply format or an effort level, the
+      recorder stops sending that and carries on. A model that cannot
+      call tools is refused with a sentence saying to choose another,
+      and so is a conversation that has grown too long for the model.
+      In a chat these arrive as an `error` event.
+
+      Besides its reading tools the assistant has five that act on a
+      camera, in chat, in a case, in an automatic investigation and
+      after an urgent smart notification. No setting switches them
+      off. Their names appear as `tool.name` in an `AIChatEvent`:
+
+      - `look_live {camera}`: one picture from the live stream, now.
+        In a person's conversation it needs that person's
+        `camera.live.view`. Logged as `frames.accessed` with `source`
+        `ai_live`.
+      - `move_camera {camera, preset?, pan?, tilt?, zoom?, seconds?}`:
+        with only `camera`, lists the presets; with `preset` (a name,
+        a token or `home`), goes there; with speeds from -1 to 1 and
+        `seconds` (0.2 to 5, default 1), turns for that long and
+        stops. A preset's name is looked for before a token, and
+        `home` is the camera's home position unless it has a preset
+        of that name. The camera is given the same time limit, so it
+        stops by itself if the recorder's stop does not reach it.
+        Needs `camera.ptz`. A camera the assistant turns with
+        no person asking is sent back to where it was after two
+        minutes: its position is first saved on the camera as a
+        preset named "Raikada return", and a camera that cannot save
+        one goes to its home position instead. A person who moves the camera
+        in the meantime (`/ptz/move` with a speed that is not 0,
+        `/ptz/home`, a preset) cancels that return once the camera
+        has accepted the move; a move that fails cancels nothing. A
+        move by the assistant that the camera did not answer may
+        have happened, so its return stays planned; only a move the
+        camera refused leaves none.
+      - `sound_siren {camera, seconds?}`: 0 to 30 seconds, default
+        10; 0 stops it now. Needs `camera.output`.
+      - `set_light {camera, on, seconds?}`: on for 1 to 300 seconds,
+        default 60, or off now. Needs `camera.output`.
+      - `speak {camera, text}`: says `text` (English, at most 300
+        characters, at most 30 seconds of sound) through the camera's
+        loudspeaker. Line breaks and control characters become
+        spaces, and longer text is cut at a word. The recorder turns
+        the text into speech itself with a voice from the model
+        library and sends it over the same path a person's talk
+        uses, with 200 ms of silence before and 300 ms after. Needs
+        `camera.talk`. A camera with no loudspeaker the recorder can
+        reach is left alone (`unsupported`). When a person or another
+        call is talking through the camera, nothing is said (`busy`).
+        The first time, the voice is downloaded; if that takes more
+        than a minute the tool answers that it is still downloading
+        and nothing is said (`setting_up`), and the download carries
+        on. A recorder with no data directory, no build of the speech
+        engine for its processor, or a download that failed says so
+        and nothing is said (`failed`). When it worked the tool
+        answers `{camera, said, seconds}`. What was said is kept as a
+        `talk` event with source `ai` and the payload
+        `{by: "assistant", actor, text, duration_ms, audio}`, with the
+        sound beside it (`audio_url`) when the `talk_record_audio`
+        setting is on; `duration_ms` counts the silence too. A
+        siren or light that is due to switch off does not wait for
+        the sentence to end.
+
+      A siren or light is always switched off again by the recorder
+      when its time is up, also after a restart. A switch-on the
+      camera did not answer may have worked, so the recorder then
+      switches it off at once; only one the camera refused leaves
+      nothing to switch off. On an Amcrest or Dahua device with
+      several channels the call names the channel in the camera's
+      stream URL (`channel=N`); a camera that shares its address
+      with another and whose URL names no channel has no siren or
+      light. Used on a camera
+      without the ability, a tool does nothing and says so; that is
+      not a failure. The `list_cameras` tool tells the assistant what
+      each camera can do (`can`: `look`, `move`, `siren`, `light`,
+      `speak`), from what the camera last told the recorder (asked at
+      most once a day; `speak` from the last time the recorder asked
+      the camera for its audio back channel). A siren or light is
+      reached through the camera's ONVIF relay outputs, or the maker's
+      own call on an Amcrest or Dahua camera.
+
+      `camera.output` is a new permission held by operators,
+      administrators and owners. It is in `permissions` of
+      `/v1/auth/me` and in token scopes.
+
+      Audit actions of these tools, all with actor kind `ai`,
+      resource kind `camera` and the attribute `on_behalf_of` (a user
+      id, or `auto`): `ai.camera.moved` (`to`, `returns_at`; with
+      outcome `failure` also `error` and `moved`: `no`, `yes` or
+      `unknown`),
+      `ai.camera.returned` (`to`: `preset` or `home`; `why`: `timer`
+      or `restart`), `ai.siren.sounded` (`seconds`, `via`),
+      `ai.siren.stopped` (`why`: `timer`, `asked`, `restart` or
+      `unconfirmed`; `via`), `ai.light.switched` (`on`, `seconds`,
+      `via`; `why`: `asked`, `timer`, `restart` or `unconfirmed`),
+      `ai.camera.spoke` (`text`, `chars`, `duration_ms`, `via`,
+      `voice`, `audio_kept`: `true` or `false`, and `event_id` when
+      the `talk` event was stored; outcome `failure` with `error`
+      when the camera closed the audio channel part-way or the
+      assistant's turn was stopped mid-sentence). It is written only
+      when sound was sent to the camera. The words are in the log on
+      purpose: what the assistant said aloud to people is what the
+      log is for.
+      `unconfirmed` is a switch-off after a switch-on the camera did
+      not answer; that switch-on is logged as `ai.siren.sounded` or
+      `ai.light.switched` with outcome `failure`, `error` and, when
+      a switch-off stays planned, `switch_off`: `planned`. An automatic switch-off or
+      return that the camera did not answer for two minutes is
+      logged with outcome `failure` and an `error` attribute. Each
+      call also writes `ai.tool.called` with `camera`, `result`
+      (`ok`, `unsupported` or `failed`; `speak` also `busy` and
+      `setting_up`) and what was asked for (for `speak`, `chars`;
+      the words themselves are in `ai.camera.spoke`).
+  - name: System
+    description: Settings of the recorder as a whole.
+  - name: Notifications
+    description: |
+      The queue of notifications waiting to be delivered or already
+      delivered to notification targets.
+
+      A notification about a case is sent to a webhook target as a
+      `POST` whose JSON body is a `CaseNotification`. It carries the
+      headers `X-Raikada-Event` (the body's `type`),
+      `X-Raikada-Delivery` (the body's `delivery_id`) and
+      `X-Raikada-Signature` (the HMAC-SHA256 of the body with the
+      target's secret, lowercase hex), the same as a notification
+      about a camera event. An email target gets the same title,
+      summary, score, category and link as a message.
+
+      With the `smart_notifications` extension on, an event that
+      matches a subscription is not sent at once. Its notifications
+      are stored with state `held` and the assistant's model is asked
+      about the event straight away, with its snapshot and what else
+      has just happened. The model answers `send_now`, `group` or
+      `suppress`:
+
+      - `send_now`: one notification goes out at once. It may cover
+        earlier events that were waiting.
+      - `group`: the event joins a notification that is waiting, and
+        they go out as one message when the model next says
+        `send_now`, when no event has joined for 20 seconds, or 60
+        seconds after the first one, whichever is first. Joined to a
+        notification already sent, nothing more goes out.
+      - `suppress`: nothing is sent.
+
+      What goes out is one `SmartNotification` per target (webhook
+      body schema `raikada.notification.v1`, `X-Raikada-Event:
+      notification.smart`, signed like the others), to every target
+      whose subscription matched any event it covers; the event rows
+      it replaces become `merged`, and those not sent `suppressed`.
+      An email target gets the title, summary, the list of events and
+      the link.
+
+      If the model has not answered within 15 seconds, fails, refuses,
+      answers with anything but what was asked, or the assistant is
+      off or has no connection, the held notifications go out
+      unchanged as ordinary event notifications. The recorder's
+      notification queue does this by itself from the database, so it
+      also holds after a restart: a notification can be late, never
+      lost. Notifications about cases, and about bookmarks and talk,
+      do not go through this.
+
+      After a `send_now` with urgency `high` the assistant gets one
+      turn of at most 60 seconds, one at a time, with the five camera
+      tools (see the AI tag) to look and, if it would help, act. What
+      it did is kept with the decision as `actions`.
+
+      Every decision is kept for 90 days and read with
+      `GET /v1/ai/notification-decisions`. Audit actions, with actor
+      kind `ai`, actor id `notifications:<model>` and `on_behalf_of`
+      `auto`: `ai.notification.suppressed`, `ai.notification.grouped`
+      and `ai.notification.passed` on resource kind `event`, and
+      `ai.notification.sent` on resource kind `smart_notification`.
   - name: Info
     description: Recorder identity and metadata.
   - name: Auth
@@ -357,6 +574,22 @@ components:
         `recorder/docs/canonical-divergences.md`.
 
   parameters:
+    AuditWindowFrom:
+      name: from
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+      description: Start of the window. Defaults to 24 hours before `to`.
+    AuditWindowTo:
+      name: to
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+      description: End of the window. Defaults to now.
     Page:
       name: page
       in: query
@@ -1991,13 +2224,1098 @@ components:
         tier emits its own observed actions; entries authored by the
         recorder always have `recording_server`.
 
+    AuditCount:
+      type: object
+      required: [key, count, baseline_per_day]
+      properties:
+        key: { type: string }
+        count: { type: integer }
+        baseline_per_day:
+          type: number
+          description: Average per day over the baseline window.
+
+    AuditSummary:
+      type: object
+      required: [from, to, baseline_from, baseline_days, total, by_action, by_actor, by_source_ip, by_hour, by_outcome]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        baseline_from: { type: string, format: date-time }
+        baseline_days:
+          type: number
+          description: Days of baseline the log actually covers (30 at most).
+        total: { type: integer }
+        by_action: { type: array, items: { $ref: '#/components/schemas/AuditCount' } }
+        by_actor:
+          type: array
+          description: Keys are `<actor_kind>:<actor_id>`.
+          items: { $ref: '#/components/schemas/AuditCount' }
+        by_source_ip: { type: array, items: { $ref: '#/components/schemas/AuditCount' } }
+        by_hour:
+          type: array
+          description: Keys are `00`..`23` in the recorder's time zone.
+          items: { $ref: '#/components/schemas/AuditCount' }
+        by_outcome: { type: array, items: { $ref: '#/components/schemas/AuditCount' } }
+
+    AuditAnomaly:
+      type: object
+      required: [kind, occurred_at, summary]
+      properties:
+        kind:
+          type: string
+          enum: [new_ip, new_device, odd_hour_login, failure_burst, camera_offline, retention_changed_before_removal]
+        occurred_at: { type: string, format: date-time }
+        summary: { type: string }
+        actor_kind: { type: string }
+        actor_id: { type: string }
+        source_ip: { type: string }
+        camera_id: { type: string }
+        entry_ids: { type: array, items: { type: string } }
+        count: { type: integer }
+
+    AuditAnomalies:
+      type: object
+      required: [from, to, baseline_from, baseline_days, items]
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        baseline_from: { type: string, format: date-time }
+        baseline_days: { type: number }
+        items: { type: array, items: { $ref: '#/components/schemas/AuditAnomaly' } }
+
+    FootageCount:
+      type: object
+      required: [label, count]
+      description: How many of one thing a stretch of footage has.
+      properties:
+        label: { type: string, description: 'An object label such as `person` or `truck`, or an event type id such as `doorbell`.' }
+        kind: { type: string, description: 'Objects only: `person`, `vehicle` or `animal`.' }
+        count: { type: integer }
+
+    FootageMoment:
+      type: object
+      required: [at, what]
+      description: A time inside a stretch of footage worth opening the player at.
+      properties:
+        at: { type: string, format: date-time }
+        what: { type: string, description: 'An event type id, an object kind, or `motion`.' }
+
+    FootageMatch:
+      type: object
+      required: [segment_id, camera_id, from, to, open_at, watched, motion_percent, objects, events, moments, description_state]
+      description: |
+        One result of a footage search: what the recorder noted about
+        one recorded segment. `segment_id` is the id of that
+        RecordingSegment. The segment's file path is never sent.
+      properties:
+        segment_id: { type: string }
+        camera_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        in_progress: { type: boolean, description: Still being recorded; the numbers will grow. Left out when false. }
+        open_at:
+          type: string
+          format: date-time
+          description: |
+            Where to open the player: the first moment that is one of
+            the kinds searched for, else the first moment, else `from`.
+        watched: { type: boolean, description: 'Local detection watched at least 90% of it, so `motion_percent` means something.' }
+        motion_percent: { type: integer, minimum: 0, maximum: 100, description: Share of the watched time with movement. }
+        objects: { type: array, items: { $ref: '#/components/schemas/FootageCount' }, description: 'What local detection saw moving, most first.' }
+        events: { type: array, items: { $ref: '#/components/schemas/FootageCount' }, description: 'Events that fell in it, by type, most first. `camera_online` and `camera_offline` are left out.' }
+        moments: { type: array, items: { $ref: '#/components/schemas/FootageMoment' }, description: 'At most eight, in time order.' }
+        description: { type: string, description: What the AI assistant's model wrote about it. Left out when there is none. }
+        description_state:
+          type: string
+          enum: [none, waiting, done, failed]
+          description: |
+            `none`: no description is coming. `waiting`: one will be
+            written while the AI assistant is on. `done`: written
+            (`description` is empty when the model saw nothing
+            happening). `failed`: tried and given up.
+
+    FootageSearchResult:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/FootageMatch' } }
+        next_cursor: { type: string, description: Pass as `cursor` for the next page. Left out on the last page. }
+
+    DecodedFrame:
+      type: object
+      required: [at, keyframe, width, height, jpeg]
+      properties:
+        at: { type: string, format: date-time, description: When the picture was recorded. }
+        keyframe: { type: boolean }
+        width: { type: integer }
+        height: { type: integer }
+        jpeg: { type: string, format: byte }
+
+    FrameSequence:
+      type: object
+      required: [camera_id, from, to, mode, items]
+      properties:
+        camera_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        mode: { type: string, enum: [exact, keyframes] }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/DecodedFrame' }
+
+    ContactSheetCell:
+      type: object
+      required: [index, at, x, y, width, height]
+      properties:
+        index: { type: integer, description: The number drawn on the frame's label, from 1. }
+        at: { type: string, format: date-time }
+        x: { type: integer }
+        y: { type: integer }
+        width: { type: integer }
+        height: { type: integer }
+
+    ContactSheet:
+      type: object
+      required: [camera_id, from, to, width, height, jpeg, cells]
+      properties:
+        camera_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        width: { type: integer }
+        height: { type: integer }
+        jpeg: { type: string, format: byte }
+        cells:
+          type: array
+          items: { $ref: '#/components/schemas/ContactSheetCell' }
+
+    CaseActor:
+      type: object
+      required: [kind, id, name]
+      properties:
+        kind: { type: string, enum: [user, ai] }
+        id: { type: string, description: 'A user id, or for the assistant the task and model, such as `copilot:claude-opus-5-5`.' }
+        name: { type: string }
+        on_behalf_of: { type: string, description: 'For the assistant, the user who asked.' }
+
+    CaseCrop:
+      type: object
+      required: [x, y, w, h]
+      description: A region of a frame, in pixels of the recording.
+      properties:
+        x: { type: integer }
+        y: { type: integer }
+        w: { type: integer }
+        h: { type: integer }
+
+    CaseAuditQuery:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        action: { type: string }
+        actor: { type: string }
+        ip: { type: string }
+        outcome: { type: string }
+
+    CaseItem:
+      type: object
+      required: [id, case_id, kind, position, caption, held_bytes, has_footage, added_by, created_at]
+      description: |
+        One piece of evidence. Which fields are set depends on `kind`:
+        clip (`camera_id`, `from`, `to`), snapshot (`camera_id`, `from`,
+        optional `crop`), frame_sequence (`camera_id`, `from`, `to`,
+        `every_seconds`; at most 120 frames over at most two hours), event (`event`), audit_excerpt (`audit_query`,
+        `audit_entries`), note (`text`).
+      properties:
+        id: { type: string }
+        case_id: { type: string }
+        kind: { type: string, enum: [clip, snapshot, frame_sequence, event, audit_excerpt, note] }
+        position: { type: integer }
+        caption: { type: string }
+        camera_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        every_seconds: { type: number }
+        crop: { $ref: '#/components/schemas/CaseCrop' }
+        event: { type: object, additionalProperties: true, description: 'A copy of the event as it was when added.' }
+        audit_query: { $ref: '#/components/schemas/CaseAuditQuery' }
+        audit_entries:
+          type: array
+          items: { type: object, additionalProperties: true }
+        text: { type: string }
+        held_bytes: { type: integer, description: 'Size of the recording this item keeps from being removed.' }
+        has_footage: { type: boolean, description: 'False once none of its recording is left.' }
+        added_by: { $ref: '#/components/schemas/CaseActor' }
+        created_at: { type: string, format: date-time }
+
+    CaseItemCreate:
+      type: object
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [clip, snapshot, frame_sequence, event, audit_excerpt, note] }
+        caption: { type: string, maxLength: 500 }
+        camera_id: { type: string }
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        every_seconds: { type: number }
+        crop: { $ref: '#/components/schemas/CaseCrop' }
+        event_id: { type: string }
+        audit_query: { $ref: '#/components/schemas/CaseAuditQuery' }
+        text: { type: string, maxLength: 10000 }
+
+    CaseItemUpdate:
+      type: object
+      properties:
+        caption: { type: string, maxLength: 500 }
+        text: { type: string, maxLength: 10000 }
+
+    CaseItemOrder:
+      type: object
+      required: [ids]
+      properties:
+        ids:
+          type: array
+          items: { type: string }
+
+    Case:
+      type: object
+      required: [id, title, state, summary, camera_ids, item_count, held_bytes, opened_by, created_at, updated_at, origin]
+      properties:
+        id: { type: string }
+        title: { type: string }
+        state: { type: string, enum: [open, closed] }
+        summary: { type: string }
+        summary_by: { $ref: '#/components/schemas/CaseActor' }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        camera_ids:
+          type: array
+          items: { type: string }
+        item_count: { type: integer }
+        held_bytes: { type: integer, description: 'How much recording the case keeps from being removed. Zero when closed.' }
+        opened_by: { $ref: '#/components/schemas/CaseActor' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time }
+        origin:
+          type: string
+          enum: [user, auto]
+          description: '`auto` for a case auto investigations opened, `user` for one a person opened.'
+        review:
+          type: string
+          enum: [needs_review, confirmed, dismissed, expired]
+          description: |
+            Where a person's review of an automatic case stands; absent
+            for a case a person opened. A case that needs review is
+            open and holds its footage. Confirming keeps it as an
+            ordinary open case. Dismissing closes it and releases its
+            footage. `expired` means nobody reviewed it within 14 days,
+            so the recorder closed it.
+        reviewed_by: { $ref: '#/components/schemas/CaseActor' }
+        reviewed_at: { type: string, format: date-time }
+        score: { type: integer, minimum: 0, maximum: 100, description: 'The triage score that opened an automatic case; the highest when several incidents went into it.' }
+        category: { type: string, description: 'The triage category that opened an automatic case.' }
+
+    CaseReviewDecision:
+      type: object
+      required: [decision]
+      properties:
+        decision: { type: string, enum: [confirm, dismiss] }
+
+    CaseList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Case' }
+
+    CaseDetail:
+      allOf:
+        - $ref: '#/components/schemas/Case'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/CaseItem' }
+            export: { $ref: '#/components/schemas/CaseExport' }
+
+    CaseCreate:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120 }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        event_id: { type: string }
+
+    CaseUpdate:
+      type: object
+      properties:
+        title: { type: string, minLength: 1, maxLength: 120 }
+        summary: { type: string }
+        window_start: { type: string, format: date-time }
+        window_end: { type: string, format: date-time }
+        state: { type: string, enum: [open, closed] }
+
+    CaseExport:
+      type: object
+      required: [id, case_id, state, progress, requested_by, created_at]
+      properties:
+        id: { type: string }
+        case_id: { type: string }
+        state: { type: string, enum: [building, ready, failed] }
+        progress: { type: number, minimum: 0, maximum: 1 }
+        stage: { type: string }
+        size_bytes: { type: integer }
+        sha256: { type: string, description: 'Of the whole ZIP, lowercase hex.' }
+        error: { type: string }
+        skipped:
+          type: array
+          items: { type: string }
+        requested_by: { type: string }
+        created_at: { type: string, format: date-time }
+        ready_at: { type: string, format: date-time }
+
+    CaseMessage:
+      type: object
+      required: [id, role, parts, created_at]
+      properties:
+        id: { type: string }
+        role: { type: string, enum: [user, assistant] }
+        author: { type: string }
+        parts:
+          type: array
+          items:
+            type: object
+            properties:
+              text: { type: string }
+              tool: { type: object, additionalProperties: true, description: 'As `AIChatEvent.tool`, without thumbnails.' }
+        ended: { type: string }
+        error: { type: string }
+        created_at: { type: string, format: date-time }
+
+    CaseMessageList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CaseMessage' }
+
+    Model:
+      type: object
+      description: One entry of the model library.
+      required: [id, kind, name, summary, version, size_bytes, source, license, sha256, supported, state, used_by]
+      properties:
+        id: { type: string, description: '`onnxruntime`, `yolo26n`, `sherpa-tts` or `voice-en-us-ryan`.' }
+        kind: { type: string, enum: [runtime, detector, voice] }
+        name: { type: string }
+        summary: { type: string, description: 'One plain sentence saying what it is for.' }
+        version: { type: string }
+        size_bytes: { type: integer, format: int64, description: 'The size of the download for this recorder''s processor. When there is no build for it, the size of the Intel/AMD build, so the row is not blank.' }
+        source: { type: string, description: 'The page of whoever publishes it.' }
+        license: { type: string }
+        sha256: { type: string, description: 'Of the download. Empty when there is no build for this recorder''s processor.' }
+        supported: { type: boolean, description: 'False when there is no build for this recorder''s processor.' }
+        state:
+          type: string
+          enum: [available, installing, installed, failed]
+          description: '`installed` means the files are on disk and match the version and checksum this recorder expects. `failed` is the last attempt; it is forgotten at the next attempt or when the recorder restarts.'
+        done_bytes: { type: integer, format: int64, description: 'While installing: how much of the download has arrived.' }
+        total_bytes: { type: integer, format: int64, description: 'While installing.' }
+        error: { type: string, description: 'When failed: why, in a sentence. A network failure names only the host of the catalog address, never the address a host redirected to.' }
+        installed_at: { type: string, format: date-time }
+        used_by:
+          type: array
+          description: What uses it. Never null.
+          items: { type: string, enum: [local_detection, speak] }
+
+    ModelList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Model' }
+
+    DetectedObject:
+      type: object
+      description: One thing local detection is following at a camera.
+      required: [track_id, label, kind, score, box, stationary, seen_seconds]
+      properties:
+        track_id: { type: string }
+        label: { type: string, description: 'The model''s word: `person`, `truck`, `dog`.' }
+        kind: { type: string, enum: [person, vehicle, animal], description: 'The event type it counts as.' }
+        score: { type: number, minimum: 0, maximum: 1 }
+        box:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items: { type: number }
+          description: x, y, width and height as fractions of the picture, from the top left.
+        stationary: { type: boolean }
+        seen_seconds: { type: integer }
+
+    LocalDetectionPayload:
+      type: object
+      description: The `payload` of an event whose `source` is `local_detection`.
+      required: [detection, model]
+      properties:
+        detection: { $ref: '#/components/schemas/DetectedObject' }
+        others:
+          type: array
+          description: What else was in view at that moment.
+          items: { $ref: '#/components/schemas/DetectedObject' }
+        model: { type: string, description: 'The id of the detector in the model library.' }
+
+    StoredEvent:
+      type: object
+      description: |
+        An event as a recorder with its event store serves it from
+        `GET /v1/events` and `GET /v1/events/{id}`. The addresses of
+        its pictures are signed and last 15 minutes; list again for
+        new ones.
+      required: [id, camera_id, type_id, source, occurred_at, received_at, severity, expires_at]
+      properties:
+        id: { type: string }
+        camera_id: { type: string }
+        type_id: { type: string, description: 'For example `motion`, `person`, `vehicle`, `animal`, `talk`.' }
+        source:
+          type: string
+          description: |
+            Who raised it: the camera's own channel, or
+            `local_detection` when the recorder's detector saw it, or
+            `ai` on a `talk` event for words the assistant said
+            through the camera.
+        occurred_at: { type: string, format: date-time }
+        received_at: { type: string, format: date-time }
+        severity: { type: string }
+        payload:
+          description: |
+            Depends on the source. With source `local_detection` it is
+            a `LocalDetectionPayload`. On a `talk` event with source
+            `ai` it is `{by: "assistant", actor, text, duration_ms,
+            audio}`.
+          oneOf:
+            - $ref: '#/components/schemas/LocalDetectionPayload'
+            - { type: object, additionalProperties: true }
+        acknowledged_at: { type: string, format: date-time }
+        acknowledged_by: { type: string }
+        expires_at: { type: string, format: date-time }
+        snapshot_url: { type: string, description: 'The event''s picture (`/v1/media/snapshots/{event_id}/full`, signed). Absent when there is none.' }
+        thumbnail_url: { type: string, description: 'The small picture (`.../thumb`, signed). Absent when there is none.' }
+        best_snapshot_url:
+          type: string
+          description: |
+            The best picture local detection got of the object the
+            event is about (`.../best`, signed): the one where it was
+            largest and clearest. It may be replaced once by a better
+            one within 30 seconds of the event. Absent when there is
+            none, which is every event not raised by local detection.
+        audio_url: { type: string, description: 'On a `talk` event recorded while `talk_record_audio` was on: what was said (`.../audio`, signed).' }
+        clip_id: { type: string }
+
+    ExtensionRequirement:
+      type: object
+      required: [label, met]
+      properties:
+        label: { type: string }
+        met: { type: boolean }
+        detail: { type: string }
+
+    ExtensionStatus:
+      type: object
+      required: [state]
+      properties:
+        state: { type: string, enum: [off, running, needs_setup, error] }
+        detail: { type: string }
+        metrics:
+          type: array
+          items:
+            type: object
+            required: [label, value]
+            properties:
+              label: { type: string }
+              value: { type: string }
+
+    Extension:
+      type: object
+      required: [id, section, name, summary, enabled, settings, settings_schema, requirements, status]
+      properties:
+        id: { type: string }
+        section: { type: string, description: 'Which group of the Extensions page it belongs to.' }
+        name: { type: string }
+        summary: { type: string }
+        enabled: { type: boolean }
+        settings:
+          type: object
+          additionalProperties: true
+          description: Every setting with its current value. Secrets are never settings.
+        settings_schema:
+          type: object
+          additionalProperties: true
+          description: |
+            A JSON Schema object describing `settings`, limited to
+            string, integer, number and boolean properties with
+            `title`, `description`, `default`, `enum`, `minimum`,
+            `maximum`, `minLength`, `maxLength` and `format`, plus
+            `x-order` (the order to show them in), `x-enum-labels` and
+            `x-unit`. A client draws the settings form from it.
+
+            The `ai_assistant` extension has three settings:
+            `connection_id` (format `ai-connection`; empty uses the
+            first connection), `model` (format `ai-model`, no default)
+            and `effort` (`low`, `medium`, `high` or `xhigh`, default
+            `high`). While `model` is empty the assistant uses the
+            `default_model` of its connection. If that is empty too,
+            the status is `needs_setup` with the detail "Choose a model
+            below. This server did not say which models it has." and a
+            chat is refused with 409 until a model is set. The
+            `auto_investigations`
+            extension has one: `notify` (boolean, default true), whether
+            a notification goes to every enabled notification target
+            when a case is opened. The `smart_notifications` extension
+            has none: its schema has no properties, and it is only on
+            or off. Like `auto_investigations` it cannot be switched on
+            until the assistant is on with a connection. Its status
+            carries the metrics "Sent today" and "Not sent today".
+
+            The `local_detection` extension (section `detection`) has
+            no settings either and does not need the assistant. Its
+            two requirements are "A 64-bit Linux recorder (Intel/AMD
+            or ARM)" and "The model library" (not met when the
+            recorder has no data directory). Switched on, it installs
+            the models `onnxruntime` and `yolo26n`; until they are
+            there its status is `needs_setup` with a detail such as
+            "Downloading what detection needs (12 of 34 MB).". A
+            failed download makes the status `error`, saying why, and
+            is tried again by itself after 1, 2, 5 and then every 10
+            minutes. Running, its status carries the
+            metrics "Cameras watched", "In view now" and "Speed"
+            ("42 ms a picture", or "Not measured yet" before the
+            first picture), and a detail when the recorder's processor
+            cannot keep up and pictures are skipped. When the
+            detection worker stops it is started again and the status
+            is `needs_setup` meanwhile, with the reason; after five
+            failures in ten minutes the status is `error` and it is
+            tried every five minutes. It watches every enabled camera
+            and raises `person`, `vehicle` and `animal` events with
+            source `local_detection` (see `StoredEvent`).
+        requirements:
+          type: array
+          items: { $ref: '#/components/schemas/ExtensionRequirement' }
+        status: { $ref: '#/components/schemas/ExtensionStatus' }
+
+    ExtensionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Extension' }
+
+    ExtensionUpdate:
+      type: object
+      properties:
+        enabled: { type: boolean }
+        settings:
+          type: object
+          additionalProperties: true
+
+    AIConnection:
+      type: object
+      required: [id, name, provider, key_last4, local, created_at, updated_at]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        provider:
+          type: string
+          enum: [anthropic, openai, gemini, deepseek, openrouter, ollama, lmstudio, other]
+          description: One of the ids of `GET /v1/ai/providers`.
+        base_url:
+          type: string
+          description: |
+            The address the recorder talks to, as it was stored: with
+            its scheme and, for a server of your own, with `/v1` added
+            when none was given. Left out for a Claude connection that
+            uses Anthropic's own service.
+        key_last4:
+          type: string
+          description: The last four characters of the key. Empty for a connection with no key, and for a key shorter than 16 characters, of which four would be too much to show.
+        local:
+          type: boolean
+          description: |
+            True when the address is on a private network, so what the
+            assistant sends stays on it: a private, loopback or
+            link-local IP address, a host name with no dot, or a name
+            ending `.local`, `.lan`, `.home.arpa` or `.internal`.
+        default_model:
+          type: string
+          description: |
+            The model the assistant uses on this connection until one
+            is chosen in its settings. It is picked when the connection
+            is added, from the models the provider lists. Left out when
+            the server did not say which models it has; a model must
+            then be chosen before the assistant can answer.
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AIConnectionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AIConnection' }
+
+    AIConnectionCreate:
+      type: object
+      required: [provider]
+      properties:
+        name:
+          type: string
+          maxLength: 60
+          description: 'May be left out; the connection is then named after its provider ("Claude" for `anthropic`), or after the host of its address for `other`.'
+        provider:
+          type: string
+          enum: [anthropic, openai, gemini, deepseek, openrouter, ollama, lmstudio, other]
+          description: One of the ids of `GET /v1/ai/providers`.
+        api_key:
+          type: string
+          writeOnly: true
+          maxLength: 512
+          description: |
+            The provider's API key. Required unless the provider says
+            `key_optional`; a server on your own network often needs
+            none. At least 8 characters where it is required; any
+            length up to 512 where it is optional. It is stored
+            encrypted and never returned.
+        base_url:
+          type: string
+          maxLength: 300
+          description: |
+            The address of the server. Required where the provider
+            says `needs_address` (`ollama`, `lmstudio`, `other`):
+            `192.168.1.50:11434` is enough, the recorder puts `http://`
+            (on this network) or `https://` in front and adds `/v1`
+            when there is no path. Optional for `anthropic`, where
+            empty means Anthropic's own service. Refused for the other
+            providers, whose address is fixed. It may not hold a user
+            name, a password, a `?` or a `#`, and with a key it must
+            start with `https` unless it is on this network.
+
+    AIProviderPreset:
+      type: object
+      description: One choice in the Provider list of the AI assistant card.
+      required: [id, name, needs_address, key_optional, hint]
+      properties:
+        id:
+          type: string
+          enum: [anthropic, openai, gemini, deepseek, openrouter, ollama, lmstudio, other]
+          description: What to send as `provider` when adding a connection.
+        name: { type: string, description: The label to show. }
+        needs_address:
+          type: boolean
+          description: True when the person must enter the server's address (`base_url`).
+        address_example:
+          type: string
+          description: What such an address looks like. Present when `needs_address` is true.
+        key_optional:
+          type: boolean
+          description: True when a connection may be added with no key.
+        hint:
+          type: string
+          description: A sentence to show under the form, saying what to enter and where what the assistant looks at is sent.
+
+    AIProviderPresetList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AIProviderPreset' }
+
+    AIConnectionUpdate:
+      type: object
+      description: A new name, a replacement key, or both.
+      properties:
+        name: { type: string, minLength: 1, maxLength: 60 }
+        api_key:
+          type: string
+          writeOnly: true
+          minLength: 1
+          maxLength: 512
+          description: |
+            The replacement key. It may not be empty: a connection
+            cannot be changed to have no key. At least 8 characters,
+            or 1 for a provider that says `key_optional`. Refused when
+            the connection's address starts with `http` and is not on
+            this network.
+
+    AIModel:
+      type: object
+      required: [id, display_name]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+
+    AIModelList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AIModel' }
+
+    AIChatRequest:
+      type: object
+      required: [message]
+      properties:
+        session_id: { type: string }
+        message: { type: string }
+
+    AIChatEvent:
+      type: object
+      required: [type]
+      properties:
+        type: { type: string, enum: [session, text, tool, done, error] }
+        session_id: { type: string }
+        text: { type: string, description: 'The next piece of the answer.' }
+        tool:
+          type: object
+          required: [id, name, state]
+          properties:
+            id: { type: string }
+            name: { type: string, description: 'The tool, such as `search_events`, or one of the five that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`.' }
+            state: { type: string, enum: [started, finished] }
+            summary: { type: string, description: 'What it did, in a few words, such as "Switched the light on at Loading dock for 60 s" or "Loading dock has no siren".' }
+            failed: { type: boolean, description: 'Not set when a camera simply lacks the ability asked for.' }
+            thumbnails:
+              type: array
+              items: { type: string, format: byte }
+        ended:
+          type: string
+          enum: [answered, steps, refused, truncated]
+          description: Why the answer stopped, on a `done` event. `steps` means the assistant ran more tools in one answer than it is allowed.
+        message: { type: string, description: 'What went wrong, on an `error` event; a note to show, on a `done` event.' }
+
+    AIIncident:
+      type: object
+      required: [id, kind, state, started_at, ended_at, camera_ids, event_ids, event_kinds, created_at, updated_at]
+      description: |
+        One incident auto investigations looked at, with what triage
+        made of it. Every incident is kept, whether or not a case
+        followed.
+      properties:
+        id: { type: string }
+        kind:
+          type: string
+          enum: [events, audit]
+          description: '`events` is camera events close together in time; `audit` is one anomaly found in the audit log.'
+        state:
+          type: string
+          enum: [pending, triaged, investigating, case_opened, failed]
+          description: |
+            `pending` waits for triage or, once it has a score, for an
+            investigator. `triaged` was scored below the score that
+            starts an investigation, and nothing followed.
+            `investigating` has an investigation running, or waits for
+            the one running on the case it belongs with. `case_opened`
+            opened a case or added to one. `failed` could not be
+            triaged or investigated; one that a stop or restart cut
+            short is taken up again (back to `pending`) if the worker
+            starts within 20 minutes of it.
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time }
+        camera_ids:
+          type: array
+          items: { type: string }
+        event_ids:
+          type: array
+          items: { type: string }
+        event_kinds:
+          type: array
+          items: { type: string }
+        anomaly: { $ref: '#/components/schemas/AuditAnomaly' }
+        score: { type: integer, minimum: 0, maximum: 100, description: 'Absent until triage has run.' }
+        category: { type: string, enum: [person, vehicle, delivery, animal, tamper, access, system, other] }
+        reason: { type: string, description: 'One sentence from triage saying what it saw and why it gave this score.' }
+        triage_model: { type: string }
+        outcome: { type: string, description: 'One plain sentence saying what happened after triage and why.' }
+        case_id: { type: string, description: 'The case this incident opened or was added to.' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    AIIncidentList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AIIncident' }
+        next_before:
+          type: string
+          format: date-time
+          description: Set when older incidents remain. Send it as `before` to read the next page.
+
+    SmartDecision:
+      type: object
+      required: [event_id, camera_id, event_kind, occurred_at, action, decided_at]
+      description: |
+        What smart notifications decided about one event that would
+        have sent a notification, and why. Every decision is kept,
+        whether or not a notification followed.
+      properties:
+        event_id: { type: string }
+        camera_id: { type: string }
+        event_kind: { type: string }
+        occurred_at: { type: string, format: date-time }
+        action:
+          type: string
+          enum: [send_now, group, suppress, passed]
+          description: |
+            `send_now`: a notification went out at once. `group`: the
+            event was put with a notification that was waiting or had
+            already gone out. `suppress`: nothing was sent. `passed`:
+            the assistant did not decide (it was off, too slow, or its
+            answer could not be used), so the ordinary notification
+            was sent; `reason` says which.
+        urgency: { type: string, enum: [low, normal, high] }
+        title: { type: string, maxLength: 80, description: 'The title of the notification, as the model wrote it.' }
+        summary: { type: string, maxLength: 300 }
+        reason: { type: string, maxLength: 200, description: 'One sentence on why this action.' }
+        model: { type: string, description: 'The model that decided. Absent when none was asked.' }
+        notification_id: { type: string, description: 'The combined notification the event ended in. Several decisions can share one.' }
+        notification_state: { type: string, enum: [pending, sent], description: 'Where that notification stands now. `pending` is still waiting for related events.' }
+        after_sent: { type: boolean, description: 'True when the event was put with a notification that had already gone out, so nothing was sent for this event and its title and summary reached nobody. Absent otherwise.' }
+        actions:
+          type: array
+          items: { type: string }
+          description: What the assistant did about it afterwards with its camera tools, one short sentence each, such as "Looked at Front door live".
+        decided_at: { type: string, format: date-time }
+
+    SmartDecisionList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SmartDecision' }
+        next_before:
+          type: string
+          format: date-time
+          description: Set when older decisions remain. Send it as `before` to read the next page.
+
+    SystemSettings:
+      type: object
+      required: [settings]
+      properties:
+        settings:
+          type: object
+          additionalProperties: { type: string }
+          description: |
+            Every stored setting, by name; every value is a string.
+            The mail password is never returned: `smtp_password_set`
+            is `"true"` when one is stored. `external_url` is the
+            address people use to reach this recorder, as scheme, host
+            and port with no path (`https://nvr.example.net:9997`).
+            Links in case notifications are built from it; while it is
+            empty they are built from the address the API listens on.
+            `retention_keep_interesting` is `"true"` while footage with
+            nothing in it is removed sooner. After a removal of that
+            kind `retention_tiers_last_run_at` (RFC 3339),
+            `retention_tiers_last_removed_segments` and
+            `retention_tiers_last_freed_bytes` say when it was and how
+            much it removed.
+
+    SystemSettingsUpdate:
+      type: object
+      description: |
+        The settings to change, by name; every value is a string. The
+        names accepted are `site_name`, `timezone`, `language`,
+        `lockout_threshold`, `lockout_duration_minutes`,
+        `capability_probe_interval_hours`, `health_debounce_seconds`,
+        `outbox_workers`, `outbox_max_attempts`,
+        `cloud_outbox_horizon_hours`, `smtp_host`, `smtp_port`,
+        `smtp_username`, `smtp_from_address`, `smtp_use_tls`,
+        `smtp_password`, `cloud_endpoint`, `snapshot_root`,
+        `clip_root`, `talk_record_audio`, `storage_pressure_enabled`,
+        `storage_pressure_min_free_gb`,
+        `storage_pressure_min_keep_hours`, `external_url` and
+        `retention_keep_interesting`.
+        `smtp_password` is stored encrypted, and an empty value removes
+        it. `external_url` must be an `http://` or `https://` address
+        with a host and nothing after the host and port (no path,
+        query, user name or password); it is stored without a trailing
+        slash, and an empty value clears it.
+        `retention_keep_interesting` is `true` or `false` and nothing
+        else. While it is `true`, footage where nothing happened or
+        something only moved is removed sooner than its recording
+        policy's retention, and goes first when a volume is nearly
+        full; it is `false` until someone sets it.
+      additionalProperties: { type: string }
+
+    NotificationOutboxEntry:
+      type: object
+      required: [id, target_id, kind, event_id, state, attempts, created_at]
+      description: One notification for one target.
+      properties:
+        id: { type: string, description: 'Also the `delivery_id` of the notification.' }
+        target_id: { type: string }
+        kind:
+          type: string
+          enum: [event, case, smart]
+          description: '`event` is about a camera event; `case` is about a case; `smart` is one notification from smart notifications, covering one or more events.'
+        event_id: { type: string, description: 'The camera event. Empty unless `kind` is `event`.' }
+        case_id: { type: string, description: 'The case, when `kind` is `case` and the notification is about one case.' }
+        state:
+          type: string
+          enum: [pending, in_flight, delivered, dead, held, merged, suppressed]
+          description: |
+            `dead` has used up its attempts and is not tried again
+            unless retried by hand. The last three are only on `event`
+            rows while smart notifications is on: `held` waits for the
+            assistant's decision and goes out by itself after 15
+            seconds without one; `merged` was sent inside a `smart`
+            notification instead; `suppressed` was not sent.
+        attempts: { type: integer }
+        next_attempt_at: { type: string, format: date-time }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        delivered_at: { type: string, format: date-time }
+
+    NotificationOutboxList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/NotificationOutboxEntry' }
+
+    CaseNotification:
+      type: object
+      required: [schema, delivery_id, kind, type, site, case]
+      description: |
+        The body the recorder posts to a webhook target about a case.
+        See the Notifications tag for the headers sent with it.
+      properties:
+        schema: { type: string, enum: [raikada.case.v1] }
+        delivery_id: { type: string, description: 'Unique to this delivery to this target; the same value on every retry.' }
+        kind: { type: string, enum: [case] }
+        type:
+          type: string
+          enum: [case.needs_review]
+          description: |
+            Auto investigations opened a case, or added something to
+            one that made it more urgent, and a person should look at
+            it.
+        site:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        case:
+          type: object
+          required: [id, title, summary, score, category, severity, origin, review, path, url]
+          properties:
+            id: { type: string }
+            title: { type: string }
+            summary: { type: string, maxLength: 500, description: 'The case summary, or the triage reason while there is none, cut to 500 characters.' }
+            score: { type: integer, minimum: 0, maximum: 100 }
+            category: { type: string }
+            severity: { type: string, description: '`high` for a score of 85 or more, otherwise `medium`.' }
+            origin: { type: string, description: '`auto` for a case the recorder opened.' }
+            review: { type: string, description: '`needs_review` for a case waiting for a person.' }
+            path: { type: string, description: 'The place in the web client, relative to wherever the client is served, such as `#/investigations/<id>`.' }
+            url: { type: string, description: 'The same place as an absolute address. Empty when the recorder does not know its own address.' }
+
+    SmartNotification:
+      type: object
+      required: [schema, delivery_id, kind, type, site, notification]
+      description: |
+        The body the recorder posts to a webhook target for a
+        notification from smart notifications: one message for one or
+        more camera events, with a title and summary the assistant's
+        model wrote. See the Notifications tag for when it is sent and
+        the headers sent with it.
+      properties:
+        schema: { type: string, enum: [raikada.notification.v1] }
+        delivery_id: { type: string, description: 'Unique to this delivery to this target; the same value on every retry.' }
+        kind: { type: string, enum: [smart] }
+        type: { type: string, enum: [notification.smart] }
+        site:
+          type: object
+          required: [id, name]
+          properties:
+            id: { type: string }
+            name: { type: string }
+        notification:
+          type: object
+          required: [id, urgency, title, summary, event_count, events, path, url]
+          properties:
+            id: { type: string, description: 'The `notification_id` of the decisions it came from.' }
+            urgency: { type: string, enum: [low, normal, high] }
+            title: { type: string, maxLength: 80 }
+            summary: { type: string, maxLength: 300, description: 'One line.' }
+            follows: { type: string, description: 'The id of an earlier notification this one adds to, when a later event made things more serious.' }
+            event_count: { type: integer, description: 'How many events the notification covers.' }
+            events:
+              type: array
+              maxItems: 20
+              description: The events, oldest first; the newest 20 when there are more.
+              items:
+                type: object
+                required: [id, type, type_display_name, camera, source, occurred_at, received_at, snapshot_url, thumbnail_url]
+                description: The same fields as `event` in the body of an ordinary event notification (`raikada.event.v1`), and the event's pictures.
+                properties:
+                  id: { type: string }
+                  type: { type: string }
+                  type_display_name: { type: string }
+                  camera:
+                    type: object
+                    required: [id, name]
+                    properties:
+                      id: { type: string }
+                      name: { type: string }
+                      display_name: { type: string }
+                  source: { type: string }
+                  severity: { type: string }
+                  occurred_at: { type: string, format: date-time, description: 'In the recorder''s time zone.' }
+                  received_at: { type: string, format: date-time, description: 'In the recorder''s time zone.' }
+                  region: { type: object, additionalProperties: true }
+                  payload: { type: object, additionalProperties: true }
+                  snapshot_url: { type: string, description: 'A signed address of the event''s picture. Empty when there is none.' }
+                  thumbnail_url: { type: string }
+            path: { type: string, description: 'The place in the web client, relative to wherever the client is served: `#/alerts`.' }
+            url: { type: string, description: 'The same place as an absolute address. Empty when the recorder does not know its own address.' }
+
+    AuditChainVerification:
+      type: object
+      required: [intact, entries_checked, durable]
+      properties:
+        intact: { type: boolean }
+        entries_checked: { type: integer }
+        durable:
+          type: boolean
+          description: False when the log is held in memory only.
+        first: { type: string, format: date-time }
+        last: { type: string, format: date-time }
+        break_at_id: { type: string }
+        break_reason: { type: string }
+
     AuditActorKind:
       type: string
-      enum: [cloud_user, local_user, service_account, system, unauthenticated]
+      enum: [cloud_user, local_user, service_account, system, unauthenticated, ai]
       description: |
         Kind of principal whose action is being audited.
         `unauthenticated` covers failed-auth attempts before a
-        principal is resolved.
+        principal is resolved. `ai` is an AI operator (the copilot or
+        auto investigations): `actor_id` is `<task>:<model>` and the
+        `on_behalf_of` attribute names the user it acted for, or
+        `auto` (docs/adr/0001-extensions-ai-cases.md).
 
     AuditOutcome:
       type: string
@@ -4277,6 +5595,13 @@ paths:
         tracking) and storage.volume_full (sits deeper in the cleaner
         subsystem). An empty list response surfaces a top-level
         `notice` field describing the producer state.
+
+        A recorder with its event store (every recorder in normal
+        use) answers with `items` of `StoredEvent`, `item_count` and
+        `next_cursor`, and takes `camera_id`, `type_id`, `source`,
+        `from`, `to`, `min_severity`, `unacknowledged`, `cursor` and
+        `items_per_page`. `source=local_detection` lists what the
+        recorder's own detector raised.
       parameters:
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/ItemsPerPage'
@@ -4333,7 +5658,16 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/EventList'
+                oneOf:
+                  - $ref: '#/components/schemas/EventList'
+                  - type: object
+                    required: [items, item_count, next_cursor]
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/StoredEvent' }
+                      item_count: { type: integer }
+                      next_cursor: { type: string }
         '400':
           description: Bad request.
           content:
@@ -4354,11 +5688,13 @@ paths:
       summary: Get an event by id.
       responses:
         '200':
-          description: Event.
+          description: Event. A recorder with its event store answers with a `StoredEvent`.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Event'
+                oneOf:
+                  - $ref: '#/components/schemas/Event'
+                  - $ref: '#/components/schemas/StoredEvent'
         '400':
           description: Invalid id.
           content:
@@ -4374,13 +5710,1425 @@ paths:
 
   # ===== Audit ====================================================
 
+  /v1/cameras/{id}/frames:
+    get:
+      tags: [Recordings]
+      summary: Decode still frames from a camera's recordings.
+      description: |
+        Returns JPEG frames in time order, decoded from recorded
+        footage. Give `at` times or an `every` spacing for frames at
+        those times (`mode=exact`), or `mode=keyframes` for keyframes
+        only, which is faster and coarser. A time with no footage has
+        no frame, so the list can be shorter than asked for, or empty.
+        Needs `recording.playback`. Logged as `frames.accessed`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - name: to
+          in: query
+          required: true
+          description: End of the range, exclusive.
+          schema: { type: string, format: date-time }
+        - name: at
+          in: query
+          required: false
+          description: A wanted time; repeat for several. The first frame at or after each is returned.
+          schema: { type: array, items: { type: string, format: date-time } }
+        - name: every
+          in: query
+          required: false
+          description: Seconds between frames, decimals allowed. With `mode=keyframes`, the least spacing between keyframes.
+          schema: { type: number, exclusiveMinimum: 0 }
+        - name: mode
+          in: query
+          required: false
+          schema: { type: string, enum: [exact, keyframes], default: exact }
+        - name: max
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 120, default: 16 }
+        - name: width
+          in: query
+          required: false
+          description: Width of each frame in pixels; never more than the recording has.
+          schema: { type: integer, minimum: 16, maximum: 3840, default: 640 }
+        - name: crop
+          in: query
+          required: false
+          description: Region to return, `x,y,w,h` in fractions of the picture from its top left. `width` then applies to the region.
+          schema: { type: string, example: '0.5,0.25,0.25,0.25' }
+      responses:
+        '200':
+          description: The frames.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FrameSequence'
+        '400':
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such camera.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '504':
+          description: Decoding took too long; ask for fewer frames or a shorter range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/footage/search:
+    get:
+      tags: [Recordings]
+      summary: Search the notes the recorder keeps about recorded footage.
+      description: |
+        The recorder keeps a small record for every recorded segment:
+        how much movement local detection saw, which objects, which
+        events fell in it, a few moments worth opening, and a short
+        written description when the AI assistant has made one. This
+        searches those records, newest first. Only segments that had
+        activity are returned; a segment where nothing happened is
+        never a result. No video is read. Needs `recording.playback`.
+        Not written to the audit log.
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: |
+            Words to find in the descriptions and in what was seen
+            (object labels, kinds and event type ids). All must match;
+            the last word also matches as the start of a word. Words
+            are matched by their stem, so `walking` finds `walks`. At
+            most eight words are used. A segment is found by its
+            description only once it has one, which needs the AI
+            assistant on.
+          schema: { type: string }
+        - name: camera_id
+          in: query
+          required: false
+          description: |
+            Repeat for several cameras. None means all cameras. At most
+            200 different cameras; more is a 400.
+          schema: { type: array, maxItems: 200, items: { type: string } }
+        - name: from
+          in: query
+          required: false
+          description: Only segments that end after this time.
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          description: Only segments that start before this time. Must be after `from` when both are given.
+          schema: { type: string, format: date-time }
+        - name: kind
+          in: query
+          required: false
+          description: |
+            Only segments with this in them: `person`, `vehicle`,
+            `animal`, `motion` or an event type id such as `doorbell`.
+            Repeat for several; a segment with any of them matches. At
+            most 20 different kinds; more is a 400.
+          schema: { type: array, maxItems: 20, items: { type: string, pattern: '^[a-z0-9_.-]{1,40}$' } }
+        - name: min_motion
+          in: query
+          required: false
+          description: Only segments with movement in at least this percent of the watched time.
+          schema: { type: integer, minimum: 0, maximum: 100, default: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+        - name: cursor
+          in: query
+          required: false
+          description: The `next_cursor` of the page before.
+          schema: { type: string }
+      responses:
+        '200':
+          description: 'The matching segments, newest first. Sent with `Cache-Control: no-store`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FootageSearchResult'
+        '400':
+          description: |
+            `from` or `to` is not an RFC 3339 time, `to` is not after
+            `from`, a `kind` does not fit the pattern, `min_motion` or
+            `limit` is out of range, or `cursor` is not one a footage
+            search returned. The message names it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          description: Not signed in.
+        '403':
+          description: The role may not play recordings.
+        '503':
+          description: The recorder's database is not open.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cameras/{id}/contact-sheet:
+    get:
+      tags: [Recordings]
+      summary: Tile frames from a range into one picture.
+      description: |
+        Decodes `count` frames spread evenly over the range and tiles
+        them into one JPEG, each labelled with its number and time of
+        day in the recorder's time zone. Needs `recording.playback`.
+        Logged as `frames.accessed`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: from, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: to, in: query, required: true, schema: { type: string, format: date-time } }
+        - name: count
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 36, default: 16 }
+        - name: width
+          in: query
+          required: false
+          description: Width of each frame on the sheet, in pixels.
+          schema: { type: integer, minimum: 64, maximum: 640, default: 320 }
+        - name: format
+          in: query
+          required: false
+          description: '`jpeg` returns the picture alone.'
+          schema: { type: string, enum: [json, jpeg], default: json }
+      responses:
+        '200':
+          description: The sheet.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactSheet'
+            image/jpeg:
+              schema: { type: string, format: binary }
+        '400':
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such camera, or no footage in the range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases:
+    get:
+      tags: [Cases]
+      summary: List the cases.
+      description: |
+        Newest first. Needs `case.read`.
+      parameters:
+        - { name: state, in: query, required: false, schema: { type: string, enum: [open, closed] } }
+        - name: review
+          in: query
+          required: false
+          description: Only cases auto investigations opened whose review stands here.
+          schema: { type: string, enum: [needs_review, confirmed, dismissed, expired] }
+      responses:
+        '200':
+          description: The cases.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseList'
+        '400':
+          description: '`state` or `review` is not one of its values.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags: [Cases]
+      summary: Open a case.
+      description: |
+        With `event_id` the event becomes the first item and the window is set from two minutes before it to five minutes after, unless a window is given. Logged as `case.created`. Needs `case.write`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseCreate'
+      responses:
+        '201':
+          description: The case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDetail'
+        '400':
+          description: The title is missing or too long, or the window is not valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such event.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}:
+    get:
+      tags: [Cases]
+      summary: Read a case and its folder.
+      description: |
+        Items come in folder order, with the latest export if there is one. Needs `case.read`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDetail'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [Cases]
+      summary: Rename a case, write its summary, set its window, or close or reopen it.
+      description: |
+        Closing releases the footage the case holds and keeps the folder; reopening holds whatever of it is still there. Logged as `case.closed` or `case.reopened`. Needs `case.write`.
+
+        Closing or reopening is also a verdict on a case auto investigations opened. Closing one that still needs review dismisses it (`review` becomes `dismissed`, logged as `case.dismissed`). Reopening one that was dismissed or that expired confirms it (`review` becomes `confirmed`, logged as `case.reopened`).
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseUpdate'
+      responses:
+        '200':
+          description: The case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDetail'
+        '400':
+          description: A value is not valid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Cases]
+      summary: Delete a case.
+      description: |
+        Removes its items, conversation and downloads, and releases the footage it holds. Logged as `case.deleted`. Needs `case.delete`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204':
+          description: Deleted.
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/review:
+    post:
+      tags: [Cases]
+      summary: Confirm or dismiss a case auto investigations opened.
+      description: |
+        `confirm` keeps the case open as an ordinary case. `dismiss` closes it and releases the footage it holds. Only a case with `origin` `auto` whose `review` is `needs_review` can be reviewed. Logged as `case.confirmed` or `case.dismissed`. Needs `case.write`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseReviewDecision'
+      responses:
+        '200':
+          description: The case as it now stands.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDetail'
+        '400':
+          description: '`decision` is not `confirm` or `dismiss`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: A person opened the case, it has already been reviewed, or it was closed because nobody reviewed it in time.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/items:
+    post:
+      tags: [Cases]
+      summary: Add an item to a case folder.
+      description: |
+        A clip, snapshot or frame-sequence item keeps the recording it uses from being removed, by age or for space, while the case is open. An event is copied in, so it outlives event retention. An audit excerpt runs its search now and keeps up to 200 entries; it also needs `audit.read` and an administrator or owner. Logged as `case.item_added`, or `ai.case.updated` when the assistant adds it. Needs `case.write`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseItemCreate'
+      responses:
+        '201':
+          description: The item.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseItem'
+        '400':
+          description: The item is not valid for its kind.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: Audit excerpts are for administrators.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The case is closed, or it is full.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/items/order:
+    put:
+      tags: [Cases]
+      summary: Reorder a case folder.
+      description: |
+        The body lists every item of the case in the order wanted. Needs `case.write`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseItemOrder'
+      responses:
+        '200':
+          description: The case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseDetail'
+        '400':
+          description: The list is not exactly the case's items.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/items/{item}:
+    patch:
+      tags: [Cases]
+      summary: Change an item's caption, or a note's text.
+      description: |
+        Refused on a closed case. Logged as `case.item_edited` with the item and which field changed, never the text. Needs `case.write`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: item, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CaseItemUpdate'
+      responses:
+        '200':
+          description: The item.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseItem'
+        '400':
+          description: Too long.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such case or item.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [Cases]
+      summary: Remove an item.
+      description: |
+        Releases the footage only it was holding. Logged as `case.item_removed`. Needs `case.write`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: item, in: path, required: true, schema: { type: string } }
+      responses:
+        '204':
+          description: Removed.
+        '404':
+          description: No such case or item.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/messages:
+    get:
+      tags: [Cases]
+      summary: Read the assistant conversation kept with a case.
+      description: |
+        Oldest first, as the client shows it: text and tool chips, without thumbnails. Needs `case.read`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The conversation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseMessageList'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/chat:
+    post:
+      tags: [Cases]
+      summary: Send a message to the assistant inside a case.
+      description: |
+        Like `POST /v1/ai/chat`, with tools that add clips, snapshots, frame sequences, events, audit excerpts and notes to this case and write its summary. It also has the plain chat's five tools that act on a camera. It cannot remove items, export, change a setting or touch another case. `session_id` is ignored: the conversation belongs to the case and the asking user, and the turn is saved with the case. Needs `case.write`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIChatRequest'
+      responses:
+        '200':
+          description: The answer, as it is written.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/AIChatEvent'
+        '400':
+          description: The message is empty or too long.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The case is closed, the assistant is off, has no usable connection or no model, or it is still answering.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/exports:
+    post:
+      tags: [Cases]
+      summary: Start building the case's ZIP.
+      description: |
+        Built in the background, one at a time across the recorder. Only the newest export of a case is kept. The ZIP holds `clips/`, `snapshots/`, `frames/`, `report.html`, `manifest.json` (with a SHA-256 per file) and `custody.txt`. An item whose footage is gone is left out and listed in `skipped`. Logged as `case.exported` with the file's SHA-256 when it is ready. Needs `case.export`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '202':
+          description: The export, building.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseExport'
+        '404':
+          description: No such case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: One is already being built for this case.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The recorder is starting or stopping.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/exports/{export}:
+    get:
+      tags: [Cases]
+      summary: Read how far an export has got.
+      description: |
+         Needs `case.read`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: export, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The export.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseExport'
+        '404':
+          description: No such case or export.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/cases/{id}/exports/{export}/download:
+    get:
+      tags: [Cases]
+      summary: Download the ZIP.
+      description: |
+        Byte ranges work. This one route also accepts the sign-in session cookie, so a plain link can save the file. Needs `case.export`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: export, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The ZIP.
+          content:
+            application/zip:
+              schema: { type: string, format: binary }
+        '404':
+          description: No such case or export.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: It is not ready.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/extensions:
+    get:
+      tags: [Extensions]
+      summary: List the extensions.
+      description: |
+        Every optional part of the recorder, with whether it is on, its
+        settings, the schema of those settings, what it needs and how
+        it is doing. Needs `system.settings.read`.
+      responses:
+        '200':
+          description: The extensions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionList'
+
+  /v1/extensions/{id}:
+    get:
+      tags: [Extensions]
+      summary: Read one extension.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The extension.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Extension'
+        '404':
+          description: No such extension.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [Extensions]
+      summary: Switch an extension on or off, or change its settings.
+      description: |
+        `settings` holds only the settings to change; a null value puts
+        that setting back to its default, and a name the schema does
+        not have is refused. Needs `system.settings.write`. Logged as
+        `extension.enabled`, `extension.disabled` or
+        `extension.configured` with the names of the settings changed,
+        never their values.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionUpdate'
+      responses:
+        '200':
+          description: The extension as it now stands.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Extension'
+        '400':
+          description: A setting is unknown or its value is not allowed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such extension.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: It cannot be switched on until what it needs is in place.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/models:
+    get:
+      tags: [Models]
+      summary: List the model library.
+      description: |
+        The four entries, always in the same order, each with how it
+        stands on this recorder. Needs `system.settings.read`.
+      responses:
+        '200':
+          description: The models.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ModelList'
+        '503':
+          description: 'The model library is not available: the recorder has no data directory.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/models/{id}/install:
+    post:
+      tags: [Models]
+      summary: Download and install a model.
+      description: |
+        Starts the install in the background and answers at once; read
+        `GET /v1/models` for `done_bytes` and the final state. A second
+        call while one is running joins it. The download is refused
+        when its size or SHA-256 is not what the recorder expects, and
+        then nothing is installed. A failed install is not retried by
+        itself here. Needs `system.settings.write`. Logged as
+        `model.installed` when it ends.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: It was already installed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Model'
+        '202':
+          description: The install is running. The model as it now stands (`installing`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Model'
+        '404':
+          description: No such model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '"There is no build of this for this recorder''s processor."'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The model library is not available, or the recorder is shutting down.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/models/{id}:
+    delete:
+      tags: [Models]
+      summary: Remove an installed model.
+      description: |
+        Deletes its files. Removing one that is not installed is not an
+        error. A model Local detection uses cannot be removed while
+        that extension is on. The assistant's voice can always be
+        removed: it is downloaded again the next time the assistant
+        speaks. Needs `system.settings.write`. Logged as
+        `model.removed`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204':
+          description: Removed, or it was not installed.
+        '404':
+          description: No such model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '"It is still downloading." or "Local detection is using this. Switch it off first."'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The model library is not available.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/media/snapshots/{event_id}/{kind}:
+    get:
+      tags: [Events]
+      summary: Fetch a picture or the sound kept with an event.
+      description: |
+        Reached only through the signed addresses an event carries
+        (`snapshot_url`, `thumbnail_url`, `best_snapshot_url`,
+        `audio_url`): `exp` and `sig` stand in for a session, so an
+        `<img>` tag or a webhook receiver can fetch it. `full` and
+        `thumb` are the event's picture and its small copy, `best` is
+        the best picture local detection got of the object, and
+        `audio` is what was said on a `talk` event (WAV).
+      security: []
+      parameters:
+        - { name: event_id, in: path, required: true, schema: { type: string } }
+        - { name: kind, in: path, required: true, schema: { type: string, enum: [full, thumb, best, audio] } }
+        - { name: exp, in: query, required: true, schema: { type: integer, format: int64 }, description: 'Unix seconds after which the address no longer works.' }
+        - { name: sig, in: query, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The file.
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+            audio/wav:
+              schema: { type: string, format: binary }
+        '400':
+          description: '"kind must be full, thumb, best or audio".'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The signature is wrong or the address has expired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: The event has no such file.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/providers:
+    get:
+      tags: [AI]
+      summary: List the AI providers a connection can be added for.
+      description: |
+        A fixed list, in the order to show it: Claude, OpenAI, Google
+        Gemini, DeepSeek, OpenRouter, Ollama, LM Studio and Other (any
+        server that speaks the OpenAI chat completions API). Needs
+        `system.settings.read`.
+      responses:
+        '200':
+          description: The providers.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProviderPresetList'
+              example:
+                items:
+                  - id: ollama
+                    name: Ollama on this network
+                    needs_address: true
+                    address_example: 'http://192.168.1.50:11434'
+                    key_optional: true
+                    hint: 'The address of the computer running Ollama, such as http://192.168.1.50:11434. It must accept connections from other computers. A key is only needed if you set one there. If the address is on your network, what the assistant looks at stays on it.'
+
+  /v1/ai/connections:
+    get:
+      tags: [AI]
+      summary: List the AI provider connections.
+      description: Needs `system.settings.read`. A key is never returned, only its last four characters.
+      responses:
+        '200':
+          description: The connections.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIConnectionList'
+    post:
+      tags: [AI]
+      summary: Add a connection.
+      description: |
+        The key and address are checked with the provider (by listing
+        its models) before anything is stored; the key is stored
+        encrypted. `provider` and `api_key` are enough for a named
+        service; a server of your own takes `provider` and `base_url`.
+        A redirect is never followed. The connection's `default_model`
+        is picked from the models the provider lists. Needs
+        `system.settings.write`. Logged as `ai.connection.added` with
+        the attributes `provider` and `key_last4`.
+
+        The models are listed with `GET {address}/models`. A server
+        that has no such list is still accepted when it answers at
+        `{address}/chat/completions`; the connection then has no
+        `default_model`. For a named service, `default_model` is the
+        first of a few models the recorder knows by name that the
+        service lists for this key, and is left out when it lists none
+        of them. For a server of your own it is the first model the
+        server lists.
+
+        The error says what was wrong. It starts "the key was not
+        saved:" or, with no key, "not connected:" when the server was
+        asked and did not accept the connection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIConnectionCreate'
+      responses:
+        '201':
+          description: The connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIConnection'
+        '400':
+          description: |
+            The provider is not one of the eight, a field is missing or
+            not allowed for this provider, the address would send the
+            key over plain `http` outside this network, the server
+            could not be reached, it redirects elsewhere, it is not an
+            OpenAI-compatible server, or it refused the key. Nothing is
+            stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/connections/{id}:
+    patch:
+      tags: [AI]
+      summary: Rename a connection or replace its key.
+      description: |
+        Needs `system.settings.write`. A new key is checked with the
+        provider first, and may not be empty. The connection's address
+        and models stay as they are; to change the address, remove the
+        connection and add it again. Replacing the key is logged as
+        `ai.connection.replaced` and ends the conversations open on
+        this connection; a rename alone is not logged.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIConnectionUpdate'
+      responses:
+        '200':
+          description: The connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIConnection'
+        '400':
+          description: |
+            The name is empty or over 60 characters, the key is too
+            short or too long, the connection's address would send the
+            key over plain `http` outside this network, or the provider
+            could not be reached or refused the key ("the key was not
+            replaced: ...").
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: No such connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Remove a connection and its key.
+      description: |
+        Needs `system.settings.write`. Logged as
+        `ai.connection.removed`. If this is the connection the
+        assistant uses, its `model` and `connection_id` settings are
+        cleared first (logged as `extension.configured`), so a model
+        chosen for this provider is not sent to the next one. The
+        conversations open on this connection end.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204':
+          description: Removed.
+        '404':
+          description: No such connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: The assistant's settings could not be cleared. Nothing was removed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/connections/{id}/models:
+    get:
+      tags: [AI]
+      summary: List the models a connection offers.
+      description: |
+        Asks the provider, each time. Needs `system.settings.read`.
+        For an OpenAI-compatible server the list is sorted by id, holds
+        at most 1000 models, and leaves out those that are plainly not
+        chat models (embedding, speech, image and the like). It is
+        empty for a server that has no list of models; the model's id
+        is then typed in.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The models.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIModelList'
+        '404':
+          description: No such connection.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: The provider could not be reached or refused the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/chat:
+    post:
+      tags: [AI]
+      summary: Send a message to the assistant and stream its answer.
+      description: |
+        Open to every signed-in user. Most of the assistant's tools
+        read; five act on a camera (look at it live, turn it, switch
+        its light, sound its siren, speak through its loudspeaker; see
+        the AI tag). Each tool checks
+        what the asking user may see and do, and the audit-log tools
+        are for administrators. Nothing the assistant has deletes
+        footage, changes a setting or exports. Leave `session_id` out
+        to start a conversation and send it back to continue one.
+        Conversations are held in memory: one that has sat idle for two
+        hours, or that the recorder restarted under, is gone.
+
+        The answer is `text/event-stream`: each event is one `data:`
+        line holding an `AIChatEvent`. Every tool the assistant runs is
+        logged as `ai.tool.called` with actor kind `ai` and the asking
+        user; frames it looks at are also logged as viewing. A
+        conversation that ends with `steps` or `refused`, or with an
+        `error` event, is over: its `session_id` answers 404 from then
+        on, and the next message starts a new one.
+
+        One answer may take at most 15 minutes and 24 rounds of tool
+        calls; neither can be changed. Past the rounds the stream
+        closes with `done`, `ended` `steps` and the message "The
+        assistant stopped because it took too many steps." Past the
+        time it closes with an `error` event whose message is "The
+        assistant stopped because it took too long."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIChatRequest'
+      responses:
+        '200':
+          description: The answer, as it is written.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/AIChatEvent'
+        '400':
+          description: The message is empty or too long.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: That conversation has ended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            The assistant is switched off, has no usable connection, has
+            no model ("No model is chosen for the assistant. Choose one
+            on the Extensions page."), or is still answering the last
+            message.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/incidents:
+    get:
+      tags: [AI]
+      summary: List the incidents auto investigations looked at.
+      description: |
+        The triage log, newest first: every incident with its score,
+        what followed and why, whether or not a case was opened. An
+        incident is kept for 90 days. Needs `case.read`.
+      parameters:
+        - name: state
+          in: query
+          required: false
+          schema: { type: string, enum: [pending, triaged, investigating, case_opened, failed] }
+        - name: before
+          in: query
+          required: false
+          description: Only incidents created before this time. Send the `next_before` of one page to read the next.
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          required: false
+          description: A page can be longer than this when several incidents were stored in the same instant.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: One page of incidents.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIIncidentList'
+        '400':
+          description: '`state`, `before` or `limit` is not valid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/notification-decisions:
+    get:
+      tags: [AI]
+      summary: List what smart notifications decided about each event.
+      description: |
+        The notification triage log, newest first: every event smart
+        notifications was asked about, with what was decided and why,
+        whether or not a notification followed. A decision is kept for
+        90 days; the log stays readable while the extension is off.
+        Needs `case.read`.
+      parameters:
+        - name: action
+          in: query
+          required: false
+          schema: { type: string, enum: [send_now, group, suppress, passed] }
+        - name: before
+          in: query
+          required: false
+          description: Only decisions made before this time. Send the `next_before` of one page to read the next.
+          schema: { type: string, format: date-time }
+        - name: limit
+          in: query
+          required: false
+          description: A page can be longer than this when several decisions were stored in the same instant.
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: One page of decisions.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SmartDecisionList'
+        '400':
+          description: '`action`, `before` or `limit` is not valid.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: The recorder database is not open.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/system/settings:
+    get:
+      tags: [System]
+      summary: Read the system settings.
+      description: Needs `system.settings.read`.
+      responses:
+        '200':
+          description: The settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemSettings'
+    patch:
+      tags: [System]
+      summary: Change system settings.
+      description: |
+        The body holds only the settings to change. Needs
+        `system.settings.write`. Logged as `system.settings_updated`
+        with the names of the settings changed, never their values.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SystemSettingsUpdate'
+      responses:
+        '200':
+          description: The settings as they now stand.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SystemSettings'
+        '400':
+          description: |
+            A name is not a setting, `external_url` is not a plain
+            `http://` or `https://` address, or
+            `retention_keep_interesting` is not `true` or `false`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/notification-outbox:
+    get:
+      tags: [Notifications]
+      summary: List the most recent notifications and how their delivery stands.
+      description: |
+        Newest first. Notifications about camera events, about cases
+        and from smart notifications are in the same list; `kind`
+        tells them apart. Needs `notification_outbox.list`.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: A value outside the range is ignored and the default used.
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        '200':
+          description: The notifications.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotificationOutboxList'
+
+  /v1/notification-outbox/{id}/retry:
+    post:
+      tags: [Notifications]
+      summary: Try a notification again.
+      description: |
+        Puts a notification that failed (`dead`) back in the queue to
+        be sent now. One that is `pending` and waiting for its next
+        attempt is tried now instead. Any other state is refused with
+        409 and nothing changes: `in_flight` and `delivered`, and the
+        smart notification states `held` (still being decided on),
+        `merged` (already sent inside a combined notification) and
+        `suppressed` (decided against). Needs
+        `notification_outbox.retry`. Logged as
+        `notification_outbox.retried`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204':
+          description: Queued again.
+        '404':
+          description: No such notification.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The notification is not in a state that can be tried again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/audit/summary:
+    get:
+      tags: [Audit]
+      summary: Count audit entries in a window against the 30 days before it.
+      parameters:
+        - $ref: '#/components/parameters/AuditWindowFrom'
+        - $ref: '#/components/parameters/AuditWindowTo'
+      responses:
+        '200':
+          description: Counts by action, actor, address, hour and outcome.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditSummary'
+        '400':
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/audit/anomalies:
+    get:
+      tags: [Audit]
+      summary: List what the recorder flags in a window of the audit log.
+      description: |
+        Simple, explainable rules: a sign-in from an address or device
+        not seen in the 30 days before, a sign-in at an hour that user
+        has not used, five or more failed sign-ins from one address in
+        ten minutes, a recording camera going offline, and footage
+        removed within a day of a retention change. A pointer for a
+        reviewer, not a verdict.
+      parameters:
+        - $ref: '#/components/parameters/AuditWindowFrom'
+        - $ref: '#/components/parameters/AuditWindowTo'
+      responses:
+        '200':
+          description: Flagged items, oldest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditAnomalies'
+        '400':
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/audit/verify:
+    get:
+      tags: [Audit]
+      summary: Check that the audit hash chain is intact.
+      description: |
+        Recomputes each entry's hash and checks it links to the entry
+        before it. `from` and `to` limit which entries are reported
+        on; both are optional.
+      parameters:
+        - name: from
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          required: false
+          schema: { type: string, format: date-time }
+      responses:
+        '200':
+          description: The result; `intact` is false if anything was changed, removed or inserted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditChainVerification'
+        '400':
+          description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /v1/audit:
     get:
       tags: [Audit]
       summary: List audit log entries.
       description: |
-        Returns AuditLogEntry rows from the recorder's in-memory
-        audit chain per ADR 0006. The chain is append-only — there
+        Returns AuditLogEntry rows from the recorder's audit chain
+        per ADR 0006. Without `occurred_after` the most recent
+        entries (up to 4,096, held in memory) are searched; with it
+        the whole log on disk is read, back to the retention limit.
+        Viewing footage is logged as `live.viewed`,
+        `recording.viewed` and `frames.accessed`, one entry per
+        viewing session rather than per request.
+        The chain is append-only — there
         is no POST/PATCH/DELETE on this surface. Each entry's
         `prev_hash` links to the previous entry's `entry_hash`,
         forming a per-emitter SHA-256 hash chain (the recorder is
@@ -4432,6 +7180,25 @@ paths:
           required: false
           schema:
             $ref: '#/components/schemas/AuditOutcome'
+        - name: resource_id
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: source_ip
+          in: query
+          required: false
+          description: Matches the address without its port.
+          schema:
+            type: string
+        - name: correlation_id
+          in: query
+          required: false
+          description: |
+            Entries from one AI conversation or investigation share a
+            correlation id.
+          schema:
+            type: string
         - name: resource_kind
           in: query
           required: false

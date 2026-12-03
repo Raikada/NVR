@@ -104,8 +104,8 @@ const auditDiskMaxRecordSize = 1 << 20 // 1 MiB
 type AuditDiskBuffer struct {
 	mu sync.RWMutex
 
-	path           string
-	maxDiskBytes   int64
+	path            string
+	maxDiskBytes    int64
 	retentionWindow time.Duration
 
 	file     *os.File
@@ -201,13 +201,13 @@ func OpenAuditDiskBuffer(opts AuditDiskBufferOptions) (*AuditDiskBuffer, error) 
 	}
 
 	b := &AuditDiskBuffer{
-		path:           logPath,
-		maxDiskBytes:   opts.MaxDiskBytes,
+		path:            logPath,
+		maxDiskBytes:    opts.MaxDiskBytes,
 		retentionWindow: time.Duration(opts.RetentionDays) * 24 * time.Hour,
-		file:           f,
-		capacity:       opts.Capacity,
-		items:          make([]defs.AuditLogEntry, 0, opts.Capacity),
-		headHash:       defs.ZeroPrevHash,
+		file:            f,
+		capacity:        opts.Capacity,
+		items:           make([]defs.AuditLogEntry, 0, opts.Capacity),
+		headHash:        defs.ZeroPrevHash,
 	}
 
 	if err := b.recover(); err != nil {
@@ -229,6 +229,7 @@ func (b *AuditDiskBuffer) recover() error {
 	}
 
 	r := bufio.NewReader(b.file)
+	anchor := readAuditAnchor(b.path)
 	var (
 		prevEntryHash = defs.ZeroPrevHash
 		offset        int64
@@ -294,6 +295,11 @@ func (b *AuditDiskBuffer) recover() error {
 			return fmt.Errorf("%w: entry_hash mismatch at offset %d (entry id=%s)",
 				ErrAuditChainCorrupt, offset, entry.ID)
 		}
+		if count == 0 && entry.PrevHash != prevEntryHash && anchor.allowsFirst(entry.PrevHash) {
+			// Compaction dropped this record's predecessors; the anchor
+			// written with that compaction names the hash it links to.
+			prevEntryHash = entry.PrevHash
+		}
 		if entry.PrevHash != prevEntryHash {
 			return fmt.Errorf("%w: prev_hash break at offset %d (entry id=%s, expected prev=%s, got=%s)",
 				ErrAuditChainCorrupt, offset, entry.ID, prevEntryHash, entry.PrevHash)
@@ -313,6 +319,11 @@ func (b *AuditDiskBuffer) recover() error {
 
 	b.diskSize = offset
 	b.headHash = prevEntryHash
+	if count == 0 && anchor.HeadHash != "" {
+		// Everything was compacted away before the restart: the chain
+		// continues from the last entry it ever held, not from zero.
+		b.headHash = anchor.HeadHash
+	}
 
 	// Position the file for subsequent appends.
 	if _, err := b.file.Seek(offset, io.SeekStart); err != nil {
@@ -510,6 +521,10 @@ func (b *AuditDiskBuffer) Compact(now time.Time) error {
 		newSize  int64
 		newItems = make([]defs.AuditLogEntry, 0, b.capacity)
 		newHead  = defs.ZeroPrevHash
+		// firstPrev is the PrevHash of the first surviving record: the
+		// hash of the newest record this compaction drops.
+		firstPrev string
+		dropped   int
 	)
 
 	for {
@@ -538,7 +553,11 @@ func (b *AuditDiskBuffer) Compact(now time.Time) error {
 			// Drop. Chain link is preserved through the next surviving
 			// entry's PrevHash field, which still references the
 			// dropped predecessor's EntryHash.
+			dropped++
 			continue
+		}
+		if firstPrev == "" {
+			firstPrev = entry.PrevHash
 		}
 
 		// Survivor — write to tmp.
@@ -567,6 +586,32 @@ func (b *AuditDiskBuffer) Compact(now time.Time) error {
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("AuditDiskBuffer.Compact: close tmp: %w", err)
+	}
+
+	if dropped == 0 {
+		// Nothing to drop: leave the live log as it is.
+		_ = os.Remove(tmpPath)
+		if _, err := b.file.Seek(0, io.SeekEnd); err != nil {
+			return fmt.Errorf("AuditDiskBuffer.Compact: seek-end: %w", err)
+		}
+		return nil
+	}
+
+	// The anchor goes first. It lists both what the first record links
+	// to after this compaction and what it linked to before, so a
+	// crash between the two renames leaves a log the anchor still
+	// accepts. Without it, a restart would see a first record whose
+	// PrevHash is not zero and take the log for a broken chain.
+	prior := readAuditAnchor(b.path)
+	next := auditAnchor{FirstPrevHash: firstPrev, PriorFirstPrevHash: prior.FirstPrevHash, HeadHash: b.headHash}
+	if firstPrev == "" {
+		// Everything was dropped; keep accepting the old first link in
+		// case the rename below does not happen.
+		next.FirstPrevHash = prior.FirstPrevHash
+	}
+	if err := writeAuditAnchor(b.path, next); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("AuditDiskBuffer.Compact: write anchor: %w", err)
 	}
 
 	// Atomic rename over the live log. Close the live FD first so
@@ -610,6 +655,101 @@ func (b *AuditDiskBuffer) Compact(now time.Time) error {
 	// continues across compaction; an empty disk log is not the same
 	// as a virgin chain.
 	return nil
+}
+
+// auditAnchor is the sidecar a compaction leaves next to the log
+// (<log>.anchor). The log's first record no longer links to the zero
+// hash once older records are dropped; the anchor says what it links
+// to instead, and what the chain head was, so a restart can tell a
+// compacted log from a broken one.
+type auditAnchor struct {
+	FirstPrevHash      string `json:"first_prev_hash"`
+	PriorFirstPrevHash string `json:"prior_first_prev_hash,omitempty"`
+	HeadHash           string `json:"head_hash"`
+}
+
+func (a auditAnchor) allowsFirst(prevHash string) bool {
+	return prevHash != "" && (prevHash == a.FirstPrevHash || prevHash == a.PriorFirstPrevHash)
+}
+
+func readAuditAnchor(logPath string) auditAnchor {
+	var a auditAnchor
+	raw, err := os.ReadFile(logPath + ".anchor")
+	if err != nil {
+		return a
+	}
+	_ = json.Unmarshal(raw, &a)
+	return a
+}
+
+func writeAuditAnchor(logPath string, a auditAnchor) error {
+	raw, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	tmp := logPath + ".anchor.tmp"
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, logPath+".anchor")
+}
+
+// Scan reads every record on disk, oldest first, and calls fn for
+// each until fn returns false. Unlike Snapshot it is not limited to
+// the in-memory ring, so it reaches back the whole retention window.
+// It reads through its own file handle up to the size the log had
+// when Scan was called; entries appended meanwhile are not visited.
+func (b *AuditDiskBuffer) Scan(fn func(e defs.AuditLogEntry) bool) error {
+	b.mu.RLock()
+	path, size := b.path, b.diskSize
+	b.mu.RUnlock()
+
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(io.LimitReader(f, size), 1<<16)
+	for {
+		var lenBuf [auditDiskRecordHeaderSize]byte
+		if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil
+			}
+			return err
+		}
+		recLen := binary.BigEndian.Uint32(lenBuf[:])
+		if recLen == 0 || recLen > auditDiskMaxRecordSize {
+			return fmt.Errorf("%w: implausible record length %d", ErrAuditChainCorrupt, recLen)
+		}
+		payload := make([]byte, recLen)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil
+			}
+			return err
+		}
+		entry, err := decodeAuditDiskRecord(payload)
+		if err != nil {
+			return fmt.Errorf("%w: %v", ErrAuditChainCorrupt, err)
+		}
+		if !fn(entry) {
+			return nil
+		}
+	}
 }
 
 // Close releases the underlying file handle. Open buffers should be

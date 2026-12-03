@@ -35,30 +35,35 @@ func (a *API) registerV1Notifications(r gin.IRouter) {
 
 	r.GET("/notification-outbox", rbac.RequirePerm(rbac.PermNotificationOutboxList, a.auditEmitter()), a.onV1NotificationOutboxList)
 	r.POST("/notification-outbox/:id/retry", rbac.RequirePerm(rbac.PermNotificationOutboxRetry, a.auditEmitter()), a.onV1NotificationOutboxRetry)
+
+	// What smart notifications decided about each event. It says what
+	// the cameras saw, so it is read by whoever may read the triage
+	// log of auto investigations.
+	r.GET("/ai/notification-decisions", rbac.RequirePerm(rbac.PermCaseRead, a.auditEmitter()), a.onV1SmartDecisionsList)
 }
 
 // ----- targets ------------------------------------------------------
 
 type notificationTargetWire struct {
-	ID            string `json:"id"`
-	Kind          string `json:"kind"`
-	Name          string `json:"name"`
-	WebhookURL    string `json:"webhook_url,omitempty"`
-	WebhookSecret string `json:"webhook_secret,omitempty"` // never set on responses
-	WebhookSecretSet bool `json:"webhook_secret_set,omitempty"`
-	EmailAddress  string `json:"email_address,omitempty"`
-	Enabled       bool   `json:"enabled"`
-	CreatedAt     string `json:"created_at"`
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	Name             string `json:"name"`
+	WebhookURL       string `json:"webhook_url,omitempty"`
+	WebhookSecret    string `json:"webhook_secret,omitempty"` // never set on responses
+	WebhookSecretSet bool   `json:"webhook_secret_set,omitempty"`
+	EmailAddress     string `json:"email_address,omitempty"`
+	Enabled          bool   `json:"enabled"`
+	CreatedAt        string `json:"created_at"`
 }
 
 func notificationTargetToWire(t *store.NotificationTarget) notificationTargetWire {
 	return notificationTargetWire{
 		ID: t.ID, Kind: t.Kind, Name: t.Name,
-		WebhookURL: t.WebhookURL,
+		WebhookURL:       t.WebhookURL,
 		WebhookSecretSet: len(t.WebhookSecretCiphertext) > 0,
-		EmailAddress: t.EmailAddress,
-		Enabled: t.Enabled,
-		CreatedAt: t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		EmailAddress:     t.EmailAddress,
+		Enabled:          t.Enabled,
+		CreatedAt:        t.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
 	}
 }
 
@@ -319,7 +324,7 @@ func (a *API) onV1NotificationSubscriptionsCreate(ctx *gin.Context) {
 	row := &store.NotificationSubscription{
 		ID: uuid.NewString(), TargetID: req.TargetID,
 		EventTypeID: req.EventTypeID, CameraID: req.CameraID,
-		MinSeverity: req.MinSeverity,
+		MinSeverity:           req.MinSeverity,
 		QuietHoursStartMinute: -1, QuietHoursEndMinute: -1,
 	}
 	if req.QuietHoursStartMinute != nil {
@@ -360,9 +365,14 @@ func (a *API) onV1NotificationSubscriptionsDelete(ctx *gin.Context) {
 // ----- outbox -------------------------------------------------------
 
 type notificationOutboxWire struct {
-	ID            string `json:"id"`
-	TargetID      string `json:"target_id"`
-	EventID       string `json:"event_id"`
+	ID       string `json:"id"`
+	TargetID string `json:"target_id"`
+	Kind     string `json:"kind"`              // event|case|smart
+	EventID  string `json:"event_id"`          // set for an event row only
+	CaseID   string `json:"case_id,omitempty"` // set for a case row only
+	// State is pending, in_flight, delivered or dead; an event row can
+	// also be held (waiting for smart notifications), merged (sent
+	// inside a combined notification) or suppressed (not sent).
 	State         string `json:"state"`
 	Attempts      int    `json:"attempts"`
 	NextAttemptAt string `json:"next_attempt_at,omitempty"`
@@ -373,7 +383,7 @@ type notificationOutboxWire struct {
 
 func outboxToWire(r *store.NotificationOutboxRow) notificationOutboxWire {
 	w := notificationOutboxWire{
-		ID: r.ID, TargetID: r.TargetID, EventID: r.EventID,
+		ID: r.ID, TargetID: r.TargetID, Kind: r.Kind, EventID: r.EventID, CaseID: r.CaseID,
 		State: r.State, Attempts: r.Attempts, LastError: r.LastError,
 	}
 	if !r.NextAttemptAt.IsZero() {
@@ -420,6 +430,10 @@ func (a *API) onV1NotificationOutboxRetry(ctx *gin.Context) {
 	if err := a.Store.NotificationOutbox.Reset(ctx.Request.Context(), id); err != nil {
 		if errors.Is(err, store.ErrNotificationOutboxNotFound) {
 			a.writeError(ctx, http.StatusNotFound, err)
+			return
+		}
+		if errors.Is(err, store.ErrNotificationOutboxNotRetryable) {
+			a.writeError(ctx, http.StatusConflict, err)
 			return
 		}
 		a.writeError(ctx, http.StatusInternalServerError, err)

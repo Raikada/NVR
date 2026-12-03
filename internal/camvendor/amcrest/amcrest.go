@@ -1,9 +1,10 @@
 // Package amcrest is the driver for Amcrest cameras and the Dahua
 // cameras they are built from, which share one HTTP API ("CGI").
 //
-// Capabilities: recognising its own cameras (magicBox.cgi) and two-way
-// audio. Audio goes over the camera's RTSP back channel when it has
-// one, which plays as it arrives; the HTTP audio request
+// Capabilities: recognising its own cameras (magicBox.cgi), two-way
+// audio, and switching the siren and the white light (outputs.go).
+// Audio goes over the camera's RTSP back channel when it has one,
+// which plays as it arrives; the HTTP audio request
 // (audio.cgi?action=postAudio) is for models without. An AD410 was
 // found to play an HTTP request only once all of it had arrived, so
 // the open-ended one a live talk needs stays silent on it.

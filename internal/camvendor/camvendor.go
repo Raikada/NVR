@@ -2,7 +2,7 @@
 //
 // A Driver knows one family of cameras (or, for the generic driver,
 // the standards every camera is supposed to speak). What a driver can
-// do is expressed as small capability interfaces (Talker, …) that it
+// do is expressed as small capability interfaces (Talker, Switcher, …) that it
 // may or may not implement. Callers ask the Registry for the drivers
 // that apply to a camera, most specific first, and use the first one
 // that has the capability and says the camera supports it. So a camera
@@ -29,6 +29,28 @@ import (
 // offer it through this driver. The caller moves on to the next driver.
 var ErrUnsupported = errors.New("not offered by this camera")
 
+// RefusedError is a camera's own answer that it will not do what was
+// asked. Unlike a request that got no answer, it means nothing was
+// switched. Msg must be safe to log and to show. Cause, when set, is
+// the driver's own error this one stands for.
+type RefusedError struct {
+	Msg   string
+	Cause error
+}
+
+func (e *RefusedError) Error() string { return e.Msg }
+
+func (e *RefusedError) Unwrap() error { return e.Cause }
+
+// NotDone reports whether err says for certain that the camera did not
+// act: it does not offer the thing, or it answered with a refusal. Any
+// other error (no answer, a late answer, a cancelled request) leaves
+// open that the camera acted.
+func NotDone(err error) bool {
+	var refused *RefusedError
+	return errors.Is(err, ErrUnsupported) || errors.As(err, &refused)
+}
+
 // Camera is what a driver is told about a camera. Secrets are reached
 // through closures so they are never held in a struct field.
 type Camera struct {
@@ -42,6 +64,16 @@ type Camera struct {
 	StreamURL func(ctx context.Context) (string, error)
 	// Credentials are the camera's own username and password.
 	Credentials func(ctx context.Context) (username, password string, err error)
+	// OnvifXAddr is the camera's ONVIF device service address; empty
+	// when the camera was not added through ONVIF.
+	OnvifXAddr string
+	// Channel is which channel of a device with several this camera is,
+	// from its stream URL (channel=N); 0 when the URL does not say.
+	Channel int
+	// HostShared says another camera of the recorder is at the same
+	// Host, so the device has several channels. With Channel 0 a driver
+	// cannot tell which one this camera is.
+	HostShared bool
 }
 
 // Driver is one family of cameras.
@@ -72,6 +104,35 @@ type Talker interface {
 	// making a sound.
 	ProbeTalk(ctx context.Context, cam Camera) (talk.Info, error)
 	OpenTalk(ctx context.Context, cam Camera) (TalkSession, error)
+}
+
+// OutputKind is what an output on a camera does.
+type OutputKind string
+
+// The outputs the recorder can switch.
+const (
+	OutputSiren OutputKind = "siren"
+	OutputLight OutputKind = "light"
+)
+
+// Output is something on a camera the recorder can switch on and off.
+type Output struct {
+	Kind OutputKind `json:"kind"`
+	// Via is the ID of the driver that switches it: "amcrest", "onvif".
+	Via string `json:"via"`
+	// Token names the relay output, for ONVIF.
+	Token string `json:"token,omitempty"`
+}
+
+// Switcher is the capability of switching a camera's siren or light.
+//
+// Errors other than ErrUnsupported mean the camera could not be asked.
+// They must be safe to log and to show: no URLs, no credentials.
+type Switcher interface {
+	// ProbeOutputs asks the camera what it has, switching nothing.
+	// ErrUnsupported when it has none.
+	ProbeOutputs(ctx context.Context, cam Camera) ([]Output, error)
+	SetOutput(ctx context.Context, cam Camera, out Output, on bool) error
 }
 
 // Identifier is implemented by a vendor driver that can recognise its

@@ -137,3 +137,33 @@ func TestNotificationTargets_Delete(t *testing.T) {
 		t.Errorf("expected ErrNotificationTargetNotFound; got %v", err)
 	}
 }
+
+func TestNotificationTargets_ListEnabled(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	on1 := mustInsertTarget(t, s, "webhook", "on-1", true)
+	off := mustInsertTarget(t, s, "email", "off", false)
+	on2 := mustInsertTarget(t, s, "email", "on-2", true)
+
+	got, err := s.NotificationTargets.ListEnabled(ctx)
+	if err != nil {
+		t.Fatalf("list enabled: %v", err)
+	}
+	ids := map[string]bool{}
+	for _, tgt := range got {
+		ids[tgt.ID] = true
+		if !tgt.Enabled {
+			t.Errorf("a disabled target was listed: %+v", tgt)
+		}
+	}
+	if len(got) != 2 || !ids[on1.ID] || !ids[on2.ID] || ids[off.ID] {
+		t.Errorf("listed %v", ids)
+	}
+
+	if err := s.NotificationTargets.SetEnabled(ctx, on1.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.NotificationTargets.ListEnabled(ctx); len(got) != 1 || got[0].ID != on2.ID {
+		t.Errorf("after switching one off: %d listed", len(got))
+	}
+}

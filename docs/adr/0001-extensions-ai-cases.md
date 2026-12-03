@@ -1,0 +1,1411 @@
+# 0001. Extensions, the AI operator, viewing audit and case files
+
+- Status: accepted (recorder-local; see "Why this is here")
+- Date: 2026-12-02
+- Source: design spec "Raikada NVR: Extensions, AI copilot and investigations" (2026-12-02)
+
+## Why this is here
+
+AGENTS.md §1–§3 put changes to canonical entities, the audit model and
+public API shapes in the platform workspace (`../platform/docs`) first.
+That workspace is not on the machine this work is done on, and the
+recorder is, for now, run by one person for personal use. So the
+decisions are recorded here, next to the code, and each one that
+belongs in the platform docs is listed in
+[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D33)
+so it can be moved when the platform docs are available. Nothing in
+this ADR renames or removes an existing shape.
+
+## Decisions
+
+### 1. Disk-full cleanup (done)
+
+When a recording volume has less free space than a reserve, the
+recorder removes the oldest footage on that volume, across cameras,
+until there is room again. The reserve is the larger of
+`storage_pressure_min_free_gb` (default 10) and two hours of writing
+at the measured rate. It never removes a segment being written, a
+segment a clip or case holds, or footage newer than
+`storage_pressure_min_keep_hours` (default 1). It is on by default
+(`storage_pressure_enabled`) because its purpose is that recording
+does not stop; it is core behaviour, not an extension.
+
+- Code: `internal/retention/pressure.go`, wired in
+  `internal/core/foundation_wiring.go` (`newPressureSweeper`).
+- Each cleanup writes a `storage.pressure_cleanup` audit entry and the
+  `storage_pressure_last_*` system settings the client shows.
+- Every path that deletes segments now asks the same hold predicate
+  (`recordcleaner.SegmentPinPredicate`). Before this, policy retention
+  (`segmentListerAdapter.SweepCamera`) ignored it and could delete
+  footage a clip was using.
+
+### 2. The audit log is durable (done)
+
+The hash-chained log existed, but in a running recorder its sink was a
+4,096-entry in-memory ring: it was empty after every restart and
+could not answer "what happened last week". The disk-backed sink
+(`internal/api/audit_disk_buffer.go`) was written and tested but never
+installed. It is now opened at startup (`api.OpenDurableAudit`, under
+`<identity dir>/audit`) and compacted daily to `auditRetentionDays`.
+
+- Compaction leaves an anchor file (`audit-chain.log.anchor`) naming
+  what the first surviving record links to and the chain head. Without
+  it a compacted log failed verification on the next start.
+- A log that fails verification is set aside
+  (`audit-chain.log.corrupt-<time>`), a new chain starts, and its first
+  entry is `audit.chain_reset`. The recorder still starts: recording
+  does not wait on auditing.
+- If the log cannot be opened at all the recorder runs with the
+  in-memory ring and logs an error.
+- ADR 0006 D6's rule stands: over 80% of `auditMaxDiskBytes` the
+  recorder refuses administrative actions. Viewing audit adds volume;
+  the defaults (100 MiB, 30 days) leave room for it.
+
+### 3. Actor kind `ai`; viewing is audited (done)
+
+- `AuditLogEntry.actor_kind` gains `ai`. `actor_id` is
+  `<task>:<model>` (`copilot:claude-opus-5-5`,
+  `triage:claude-haiku-5-5`, `investigation:claude-opus-5-5`,
+  `notifications:claude-opus-5-5`). The `on_behalf_of` attribute is
+  the user id for chat, or `auto` for auto investigations and smart
+  notifications. Entries from one conversation or investigation share
+  `correlation_id`; those about one event's notification use the
+  event id.
+- New actions for anyone, person or AI: `live.viewed`,
+  `recording.viewed`, `frames.accessed`. Viewing is many requests, so
+  they are folded into sessions (`internal/api/audit_view.go`): one
+  entry when a session starts, at most one every 10 minutes while it
+  continues, one when it ends if anything is unsaid. Each carries the
+  footage range and request count.
+- The AI and case actions in the spec (`ai.session.*`,
+  `ai.tool.called`, `ai.triage.scored`, `ai.case.*`,
+  `ai.connection.*`, `case.*`, `extension.*`, `model.*`), and the
+  later `ai.camera.*`, `ai.siren.*`, `ai.light.*` (decision 10) and
+  `ai.notification.*` (decision 11), use the same
+  entry shape; each is emitted by the feature that performs it. Keys,
+  prompts and model output are never attributes.
+- `GET /v1/audit` gains filters `source_ip`, `resource_id`,
+  `correlation_id`, and `kind=prefix.*`; with `occurred_after` it
+  reads the whole log, not only the ring.
+- New, all `audit.read`: `GET /v1/audit/summary` (counts against the
+  previous 30 days), `GET /v1/audit/anomalies` (flagged firsts and
+  bursts), `GET /v1/audit/verify` (chain check).
+
+### 4. Frames from recordings (done)
+
+`GET /v1/cameras/{id}/frames` and `GET /v1/cameras/{id}/contact-sheet`
+decode stills from recorded segments with the libav libraries already
+in the binary (`internal/frames`). Shapes: `FrameSequence`,
+`DecodedFrame`, `ContactSheet`, `ContactSheetCell` in `internal/defs`.
+
+- Two modes. `exact` returns the first frame at or after each wanted
+  time; `keyframes` returns keyframes only and decodes nothing else.
+- Decoding is bounded to the group of pictures around each wanted
+  time. Packets are read in order and buffered from the last keyframe;
+  the decoder runs only when a packet at or past the wanted time
+  arrives. A seek ahead is tried first and abandoned for the rest of
+  the file when the container cannot do it (fragmented MP4 without an
+  index), so the result never depends on seeking.
+- Caps: 120 frames a call, 36 on a contact sheet, 45 seconds of work.
+- A crop is given in fractions of the picture, and the width asked for
+  applies to the cropped region, up to the source resolution.
+- Contact sheet labels are drawn with a small built-in dot font: the
+  FFmpeg build has no text filter, and a time label does not justify
+  a font dependency.
+- Both need `recording.playback` and are logged as `frames.accessed`.
+- These read segment files only; the recording pipeline is untouched.
+
+### 5. Extensions (recorder and page done; four extensions so far)
+
+An extension is an optional part of the recorder behind one switch.
+`internal/extensions` holds the registry: each extension gives its
+name, section, a one-paragraph summary, a JSON Schema for its
+settings, what it needs before it can run, and its status. State is
+one row per extension in the `extensions` table (migration 0032).
+
+- The settings schema is a small subset of JSON Schema (string,
+  integer, number, boolean; `enum`, bounds, `default`, `format`) plus
+  `x-order`, `x-enum-labels` and `x-unit`. The recorder validates
+  against it and the client draws the form from it, so a new extension
+  needs no client change unless it wants a custom control.
+- Secrets are never settings. They go to the vault and a setting holds
+  only a reference (the assistant's `connection_id`).
+- An extension that lacks something it needs cannot be switched on
+  (409). One that loses it later stays on and reports `needs_setup`.
+- `GET /v1/extensions` and `PATCH /v1/extensions/{id}` need the system
+  settings permissions. Changes are logged as `extension.enabled`,
+  `extension.disabled` and `extension.configured` with setting names
+  only.
+- The four are `local_detection` (section Detection, decision 14) and
+  `ai_assistant`, `auto_investigations` and `smart_notifications`
+  (section AI). Local detection has a switch and no settings.
+- The Extensions page lists only extensions that exist. The spec's
+  other cards (search, camera drivers, bridges) appear when they are
+  built, not before (AGENTS.md rule 5).
+
+### 6. The AI assistant (first version done)
+
+The recorder hosts the model loop itself against the provider's API
+(Claude's Messages API, or chat completions for the others, decision
+13), as the spec chose, rather than a hosted agent service:
+tools must run next to the footage, and nothing but the frames and
+text the model asks for should leave the network.
+
+- `internal/ai` is provider-neutral (`Provider`, `Conversation`,
+  `Run`). There are two adapters: Claude, and one for every server
+  that speaks the OpenAI chat completions protocol (decision 13).
+- A connection is a provider plus a key (`ai_connections`, migrations
+  0033 and 0037). The key is checked with the provider, encrypted with
+  the vault, and never returned; the API shows its last four
+  characters. A server on the owner's own network may have no key.
+- Chat is `POST /v1/ai/chat`, answered as server-sent events. It is
+  open to every signed-in user; each tool checks that user's
+  permissions, and the audit-log tools are for administrators and
+  owners even though viewers hold `audit.read`.
+- Most tools of the plain chat read: list cameras, search events,
+  search footage (decision 15), one event with its snapshot, list
+  recordings, contact sheet, frames, player link, and four audit-log
+  tools. Five act on a camera
+  (decision 10). Pictures go to the model 768 pixels wide.
+- Each tool call is logged as `ai.tool.called` with actor kind `ai`
+  (`copilot:<model>`) and the user it acted for; frames the model
+  looks at also go through the viewing tracker. Sessions log
+  `ai.session.started` and `ai.session.ended`.
+- The card has three settings and no others: `connection_id` (which
+  connection; empty uses the first), `model` and `effort` (low,
+  medium, high or xhigh; default high). See decision 9 for why.
+- `model` has no default of its own. Until the owner chooses one, the
+  assistant uses the model its connection was given when it was added
+  (`default_model`; `claude-opus-5-5` for Claude). So a new connection
+  works at once, and a model is never sent to a provider that does not
+  have it. Decision 13 says how that model is picked.
+- Setting it up takes a provider and a key. `POST /v1/ai/connections`
+  needs only `provider` and, for most providers, `api_key`; the
+  connection is named for its provider ("Claude", "OpenAI") unless a
+  name is sent. If `connection_id` names a connection that has been
+  removed, the first remaining one is used, so removing a key and
+  entering another needs no other change. Removing the connection the
+  assistant uses also clears the `model` and `connection_id` settings
+  (logged as `extension.configured`): a model chosen for one provider
+  must not be sent to the next.
+- Two fixed limits stop an answer that has got stuck: 15 minutes, and
+  24 rounds of tool calls. After the 24th round the model is told to
+  answer with what it has; if it asks for tools again the answer ends
+  there (`ended` is `steps`). The user is told "The assistant stopped
+  because it took too many steps." or "The assistant stopped because
+  it took too long." These are constants in the code, not settings.
+- Text in footage, camera names and audit attributes is data: the
+  system prompt says so. Until decision 10 no tool could change
+  anything, so an injected instruction had nothing to act with. That
+  is no longer true: see decision 10 for what an instruction that got
+  through could now do, and what bounds it.
+- Conversations are held in memory (two hours idle, 32 at most) until
+  cases exist to keep them in. A restart ends them.
+
+### 7. Case (done)
+
+A Case groups evidence about one incident across cameras: clips,
+snapshots, frame sequences, events, audit excerpts and notes, with a
+summary and the assistant conversation that built it. It is a new
+entity; the canonical model has Clip, which covers one camera. The
+wire shapes are in `internal/defs/case.go`; the tables (`cases`,
+`case_items`, `case_messages`, `case_exports`) are migration 0034.
+
+- **States** are `open` and `closed`. Whether a case the recorder
+  opened has been reviewed is a separate field, `review` (decision 8).
+- **Items copy what can disappear.** An event item holds a copy of
+  the event, and an audit excerpt holds the entries its search found
+  when it was taken (200 at most), so both outlive retention.
+  `camera_id` and `event_id` are deliberately not foreign keys.
+- **Holds.** A clip, snapshot or frame-sequence item of an open case
+  holds every recording segment of its camera that overlaps its time
+  range. Holds are derived from the items, not stored: an in-memory
+  set of segment paths is rebuilt from the database at startup, after
+  every case change, after a path reload and every ten minutes. The
+  one global `recordcleaner.SegmentPinPredicate` is now "pinned by a
+  clip, or held by a case", and every deleter asks it: policy
+  retention, disk-full cleanup, mediamtx's cleaner, and now also
+  `DELETE /v1/recordings/{id}` and `DELETE /v1/recording-segments/{id}`
+  (409 when held). Until the first rebuild finishes the case half
+  answers "held" for everything, so a restart cannot open a gap;
+  a failed rebuild keeps the previous set, and a camera whose
+  folder cannot be listed has its whole folder held rather than
+  sinking the rebuild for the others. A factory wipe ignores
+  holds, as intended.
+- **Closing a case releases its holds** and keeps the folder;
+  reopening holds whatever is still there. Deleting releases them and
+  removes the downloads.
+- **Permissions**: `case.read` (viewer and up), `case.write` and
+  `case.export` (operator and up), `case.delete` (administrator and
+  owner). Audit excerpts additionally need an administrator or owner.
+- **The download** is one ZIP built in the background, one build at a
+  time, on the recordings volume under `case-exports/`. Clips are
+  remuxed at original quality by the clip pipeline's `stitchSegments`;
+  snapshots and frames are decoded by `internal/frames`. It carries
+  `report.html` (self-contained, no scripts, AI-written text marked),
+  `manifest.json` with a SHA-256 per file, and `custody.txt`. Only
+  the newest export of a case is kept. `composite.mp4` (cameras side
+  by side, re-encoded) is not built.
+- **The assistant in a case** is the same loop as the plain chat with
+  tools that add to this one case and write its summary. It cannot
+  remove items, export or touch another case. Its items are marked
+  `added_by.kind = ai` and logged as `ai.case.updated`. The turn is
+  saved with the case as the client shows it; the model-side
+  conversation stays in memory per case and user, and a new one
+  starts from a description of the case as it stands.
+- **Audit**: `case.created`, `case.item_added`, `case.item_edited`,
+  `case.item_removed`, `case.exported` (with the ZIP's SHA-256), `case.closed`,
+  `case.reopened`, `case.deleted`. Captions, notes and summaries never
+  go to the audit log.
+- The download route accepts the sign-in session cookie as well as a
+  bearer token, so a plain link can save a file of any size. It is a
+  read; no other case route does this.
+
+### 8. Auto investigations (done)
+
+A second extension, `auto_investigations`. With it on, the recorder
+groups its own camera events into incidents, has a small model score
+each one (triage), and lets the assistant's model open and build a
+case only for those that score high enough. A person then confirms or
+dismisses the case. It needs the assistant switched on with a
+connection. The code is `internal/api/auto_*.go`; the tables and
+columns are migration 0035.
+
+- **One setting**: `notify` (default on), whether a notification is
+  sent when a case is opened. Everything else is fixed in the code:
+  - the event kinds that count are person, vehicle, doorbell,
+    line_cross and tamper, on every camera, at every hour;
+  - events within 120 seconds of the first one are one incident, so a
+    person crossing three cameras is triaged once;
+  - anomalies found in the audit log (checked every 15 minutes) are
+    incidents too;
+  - a score of 70 or more out of 100 starts an investigation;
+  - a case nobody reviews is closed after 14 days. This, and the
+    pruning of the incident log, go on while the card is switched
+    off (`RunAutoUpkeep`): a case it opened must not keep footage for
+    ever because it was switched off afterwards.
+- **Models.** The investigation uses the assistant's connection, model
+  and effort. Triage uses the small model picked for the
+  connection when it was added (decision 13), `claude-haiku-5-5` on a
+  Claude connection added before that, and otherwise the assistant's
+  model (`autoTriageModel`).
+- **Triage** is one model call per incident: the events as text, up
+  to six of the cameras' own snapshots, and as examples up to ten
+  automatic cases a person has already confirmed or dismissed. The reply
+  must be exactly a score, one of eight categories and one sentence of
+  reason; anything else fails the incident rather than being repaired
+  into a score. Logged as `ai.triage.scored`.
+- **Every incident is kept** for 90 days in `ai_incidents`, with its
+  score, reason and one sentence saying what followed, whether or not
+  a case was opened. `GET /v1/ai/incidents` reads it (`case.read`).
+  States: `pending`, `triaged`, `investigating`, `case_opened`,
+  `failed`.
+- **The investigation** is the case assistant (decision 7) run with
+  no person there: the recorder puts the incident's events in the
+  case, hands the model a brief, and the model adds evidence and
+  writes the summary. At most two run at once, each for at most ten
+  minutes. An incident that overlaps an automatic case still waiting
+  for review, on a shared camera, is added to that case instead of
+  opening another. If the investigation stops early (time or steps),
+  the case is kept with a note saying so.
+- **Nothing in it waits on a slow step.** One case is worked on by one
+  investigator at a time. An incident that belongs with a case under
+  investigation is left with that case, and the investigator already
+  there covers everything left for it in one more turn, so the other
+  investigator stays free for other cases. If the owner confirmed or
+  dismissed the case meanwhile, the waiting incident opens its own
+  case: a reviewed case is the owner's and is not written to. Triage
+  never waits for the investigators: when 16 scored incidents are
+  already waiting, the one with the lowest score is not investigated
+  and its log line says so.
+- **A stop does not lose an incident.** When the worker starts, the
+  incidents of the last 20 minutes that a stop or a restart cut short
+  (being collected, waiting for triage, or scored and waiting for an
+  investigation) are taken up again where they were. Older ones stay
+  `failed`, as do finished ones: nothing is run twice.
+- **Case fields.** `origin` is `user` or `auto`. An automatic case
+  also has `review` (`needs_review`, `confirmed`, `dismissed`,
+  `expired`), `reviewed_by`, `reviewed_at`, and the triage `score` and
+  `category`. `POST /v1/cases/{id}/review` confirms (the case stays
+  open as an ordinary case) or dismisses (it is closed and its footage
+  released). Closing a case that needs review dismisses it; reopening
+  a dismissed or expired one confirms it. New audit actions:
+  `ai.case.opened`, `case.confirmed`, `case.dismissed`.
+- **Notifications.** A case notification goes to every enabled
+  notification target, through the same retrying outbox as event
+  notifications, and never without a case (the unused `case.alert`
+  notice, which had none, was removed). It does not go through
+  subscriptions, which select camera events, or through smart
+  notifications (decision 11). One is sent when a case
+  is opened, and again only if a later incident makes the case more
+  urgent (a score of 85 or more is "high", below that "medium"). The
+  webhook body is `raikada.case.v1`; outbox rows gain `kind` (`event`
+  or `case`) and `case_id`.
+- **Links.** The notification links to the case in the web client.
+  The address comes from the new system setting `external_url`
+  (scheme, host and port only); while it is empty the address the API
+  listens on is used.
+- **What it can and cannot do.** It runs with the case tools and the
+  five camera tools of decision 10, so it can look live, turn a
+  camera, sound a siren, switch a light and speak through a camera.
+  It cannot delete, export, change a setting, or message anyone but
+  the notification targets. The brief, the triage reason and
+  everything in footage are data to it, as in decision 6.
+
+### 9. Setup is a key; the recorder does not track cost (owner, 2026-12-02)
+
+The first version of the assistant and of auto investigations counted
+what each model call cost and offered many settings. The owner
+decided to remove both:
+
+> "I'd rather no cost tracking at all. it's not our problem. And I
+> think the AI set up should be as simple as possible. ... too many
+> options. I just want to plugin an api-key and get sensible defaults
+> I can change later for model and effort. Nothing to do with limiting
+> camera access, working times, number of investigations etc. I don't
+> think we need those limits yet."
+
+The reasons, in his terms:
+
+- People bring their own models and their own keys. What a call costs
+  is between them and their provider, where they can already see it
+  and limit it.
+- Counting cost needs a price for every model. That list cannot be
+  kept up to date for models the recorder has never heard of, and a
+  wrong or missing price is worse than none.
+- So it is not the recorder's problem, and the recorder should not
+  pretend to solve it.
+- Setup should be entering a key. The defaults should be sensible, and
+  the two things worth changing later are the model and the effort.
+
+What was removed, completely:
+
+- Every price, cost figure and spending limit, and the record of
+  spending they were counted from.
+- The auto investigations settings that limited or narrowed it: which
+  cameras, which hours, how many cases an hour or a day, which event
+  kinds, the score needed, the grouping window, the days before an
+  unreviewed case is closed, and which notification targets. The
+  values in decision 8 replace them as constants.
+- The assistant's picture-width setting (now always 768).
+- With the limits went everything that existed only because of them:
+  the notification sent without opening a case when a limit was
+  reached, and the incident state for it.
+
+What stays: the time and step limits in decision 6 and the ten
+minutes an investigation may take. They stop a loop that has got
+stuck; they are not about money. Token counts stay as two attributes
+on the `ai.session.ended` audit entry and nowhere else: no table, no
+screen, no limit.
+
+If limits are wanted later they are added as settings then, on top of
+the constants.
+
+### 10. The assistant acts like a guard (owner, 2026-12-02)
+
+The owner's principle:
+
+> "essentially anything a real security guard watching his screen can
+> do is what our ai assistant should be able to do"
+
+Asked whether the assistant should speak through a camera's speaker,
+move a PTZ camera and sound a siren, on its own as well as when a
+person asks in chat, he said:
+
+> "yes add those, I don't think see a problem with them"
+
+So the assistant has tools that do physical things, with and without
+a person asking, and no setting gates them. This reverses what
+decisions 6 and 8 first said (every tool reads; an investigation
+cannot move a camera).
+
+- **Five tools**, the same in the plain chat, the case chat, an
+  automatic investigation and the turn after an urgent smart
+  notification (`internal/api/ai_guard_tools.go`):
+  - `look_live`: one picture from the live stream, now.
+  - `move_camera`: list the presets, go to one, or pan, tilt or zoom
+    for at most 5 seconds, over the PTZ code the client already uses.
+  - `sound_siren`: at most 30 seconds from one call, 10 by default.
+  - `set_light`: at most 300 seconds, 60 by default, or off now.
+  - `speak`: one short sentence through the camera's loudspeaker
+    (`internal/api/ai_speak_tool.go`).
+- **`speak` is built** (decision 14 has the speech engine and why).
+  Its rules, all fixed in code:
+  - English, at most 300 characters and 30 seconds of sound. The text
+    is cleaned first (`tts.Clean`): control characters and line
+    breaks become spaces, longer text is cut at a word, and it
+    cannot begin with anything the speech program could read as an
+    option (the program is also given a lone `--` before the text,
+    and is started without a shell).
+  - The recorder makes the speech itself with a local voice, changes
+    it to the rate the camera's back channel takes and sends it over
+    the talk path a person uses, in real time, with a short silence
+    before and after.
+  - It always asks the camera whether it has a loudspeaker. A camera
+    without one is left alone and the result says so. `list_cameras`
+    shows `speak` in `can` when the camera last said yes; nothing
+    about that is stored in the database.
+  - One voice at a time: when a person or another call is talking
+    through the camera, nothing is said and the result says so.
+  - The camera's guard lock is held only while the loudspeaker is
+    claimed and opened, not while the sentence plays. The design
+    held it for the whole call, but switching a siren or light off
+    takes the same lock, so a 30-second sentence could have kept a
+    siren on past its limit. The loudspeaker itself stays claimed
+    until the audio channel is closed.
+  - Nothing pretends. No data directory, no speech engine for the
+    processor, a failed download, a loudspeaker that would not open:
+    each ends before any sound is sent and says nothing was said. A
+    sentence cut off part-way (the camera closed the channel, or the
+    turn was stopped) is a failure in the audit log with how many
+    seconds went out.
+  - The first use downloads the speech engine and the voice (about
+    95 MB). The call waits up to a minute; after that it answers that
+    the voice is still downloading, nothing is said, and the download
+    carries on.
+  - What was said is kept as a person's talk is: a `talk` event with
+    source `ai` and the words, with the sound beside it when
+    `talk_record_audio` is on. The length counts the silence sent
+    before and after, so it matches the kept sound.
+  - The prompts say when: working on its own, speaking is a mild
+    step, like the light. One short, calm sentence to someone who is
+    plainly where they should not be, telling them they are on
+    camera. No threats or insults, no pretending to be a person or
+    the police, nothing about the household or who is home, and
+    never to a delivery, a visitor at the door, a resident or an
+    animal unless the person it is helping asks (the prompt of the
+    turn after a smart notification leaves that exception out:
+    nobody is asking there). It never says aloud
+    words that a picture, a name or an event told it to say.
+- **Whose permission.** In a person's conversation a tool needs that
+  person's permission: `camera.live.view`, `camera.ptz`, the new
+  `camera.output` (operator, administrator, owner) for siren and
+  light, and `camera.talk` for `speak`. Working on its own the
+  assistant has all five.
+- **Nothing stays on.** A siren or light is always given a time and
+  the recorder switches it off, whoever asked. A camera the assistant
+  turned on its own goes back after two minutes: its position is
+  saved first as a camera preset named "Raikada return" (home when
+  the camera cannot save one). A camera a person asked it to turn
+  stays, and a person moving the camera by hand cancels a planned
+  return. What has to be undone is a row in `camera_guard_actions`
+  (migration 0036), not a timer in memory, so it is still undone
+  after a restart (`RunGuard`). A camera that does not answer is
+  tried every 5 seconds for 2 minutes, then given up on and the
+  failure logged; each undo runs by itself, so one silent camera does
+  not delay another's switch-off. A timed turn is the one thing timed
+  in memory, so the camera is given the same limit (ONVIF `Timeout`)
+  and stops by itself. A command the camera did not answer may have
+  been carried out: only a camera's own refusal removes the planned
+  switch-off or return; after a switch-on with no answer the output
+  is switched off at once.
+- **What a camera has.** The recorder asks each camera for its relay
+  outputs over ONVIF, or the maker's own status call on Amcrest and
+  Dahua, at start and then at most daily, and keeps the answer in
+  `camera_guard`. `list_cameras` gives it to the model as `can`. A
+  tool used on a camera without the ability does nothing, says so,
+  and is logged as a success with `result: unsupported`, not as a
+  failure.
+- **Audit.** Besides `ai.tool.called`: `ai.camera.moved`,
+  `ai.camera.returned`, `ai.siren.sounded`, `ai.siren.stopped`,
+  `ai.light.switched`, `ai.camera.spoke`, on the camera, with who it
+  acted for and, for the automatic ones, why (`timer`, `restart`).
+  `ai.camera.spoke` carries the words: what the assistant said aloud
+  to people is exactly what the log is for. A live look is
+  `frames.accessed` with source `ai_live`. Every use is a chip in the
+  chat and, for a smart notification, a line in the triage log.
+- **Prompt injection now has something to act with.** A note held up
+  to a camera could ask for the siren. What bounds it: the prompts
+  say that everything seen is data and that the siren is only for
+  someone plainly doing harm; the model that acts on its own has only
+  these five tools plus reading (and, in an investigation, adding to
+  one case); the time limits above; one guard turn at a time, of at
+  most 60 seconds; and every act is in the audit log. The worst case
+  is a siren for 30 seconds, a light for 5 minutes, a camera turned
+  away for 2 minutes, or a sentence of the model's choosing said to
+  whoever stands at a camera, repeated while events keep coming. The
+  owner accepted this.
+- **Not tried on a camera.** The Amcrest siren and light call is
+  written from the maker's API document and tested against a local
+  stand-in only. The ONVIF relay call is tested the same way, and so
+  is `speak`: a stand-in loudspeaker and a stand-in speech program.
+
+### 11. Smart notifications (owner, 2026-12-02)
+
+The owner asked for it:
+
+> "We should also use the frontier model as an additional filter
+> layer that decides if a notification should be sent out for an
+> event and can assemble multiple events into one notifications. That
+> should be a toggle as well called smart notifications or something
+> similar"
+
+The first design waited for a group of events to close (the 120
+second incident window) before asking the model. He rejected the
+wait:
+
+> "why two minutes later? the path shouldn't be time limited it
+> should be camera event -> local inference models -> frontier
+> assistant -> decides to group or send notification immediately
+> based on urgency."
+
+So there is no window. A third extension, `smart_notifications`, with
+a switch and no settings, needing the assistant on with a connection.
+The code is `internal/api/smart_notifications*.go`,
+`internal/notifications/smart.go` and
+`internal/store/notification_smart.go`; the tables are migration
+0036.
+
+- **Off**, event notifications work exactly as before, byte for byte.
+- **On**, an event that matches a subscription has its ordinary
+  notifications stored `held`, and the assistant's model (same
+  connection, model and effort as the assistant) is asked at once,
+  one event at a time: the event, its snapshot (waited for up to 2
+  seconds), the events of the last five minutes on all cameras, the
+  notifications sent or waiting in the last ten, and what it recently
+  chose not to send. Results of the recorder's own detection models
+  are passed too once they exist; nothing fills them yet.
+- **The answer** is structured: `action` (`send_now`, `group`,
+  `suppress`), `urgency` (`low`, `normal`, `high`), `title`,
+  `summary`, `reason` and the id of the notification the event
+  belongs with. An answer that is anything else is not repaired into
+  a decision.
+  - `send_now`: one notification goes out at once, covering any
+    earlier events that were waiting with it.
+  - `group` with a waiting notification: they go out as one message
+    when the model next says `send_now`, after 20 seconds with no new
+    event, or 60 seconds after the first, whichever comes first. The
+    20 and 60 seconds only bound what the model itself chose to hold;
+    an event it calls `high` is never held, whatever action it gave.
+  - `group` with one already sent: nothing more goes out, unless the
+    model says the new event is more serious, and then a second
+    message follows the first.
+  - `suppress`: nothing is sent and the reason is kept.
+- **Fail open.** The held rows carry the time they go out by
+  themselves, 15 seconds after the event, and the dispatcher's own
+  one-second tick releases them from the database. The model being
+  slow, failing, refusing, answering badly or late, the assistant
+  being off, the queue (64 events) being full, or a restart all end
+  the same way: the ordinary notifications go out unchanged. An alert
+  can be late; it is never lost because of the assistant. The model
+  is also told to send when in doubt.
+- **A doorbell has no special case.** The model is told a press is
+  always urgent and sent now, and fail-open covers the rest.
+- **What is sent** is one message per target, to every target whose
+  subscription matched any event in it: webhook schema
+  `raikada.notification.v1`, event name `notification.smart`, with
+  the model's title and summary, up to 20 events and a link. Outbox
+  rows gain `kind` `smart` and states `held`, `merged`, `suppressed`.
+- **After an urgent one** (`send_now`, `high`) the assistant gets one
+  turn with the guard tools of decision 10, at most 60 seconds, one
+  at a time: it is told to look first and to act only if that helps
+  now. What it did is kept with the decision.
+- **Every decision is kept** for 90 days, including the ones that
+  fell through to an ordinary notification (`passed`), and read with
+  `GET /v1/ai/notification-decisions` (`case.read`); the client shows
+  it beside the incident log. Audit: `ai.notification.suppressed`,
+  `.grouped`, `.sent`, `.passed`, actor `notifications:<model>`.
+- **Separate from auto investigations.** That keeps its own 120
+  second grouping for building cases; when a notification goes out
+  does not depend on it, and a case notification is not filtered.
+- **Not done:** the existing "retry" of an outbox row does not look
+  at its state, so retrying a `merged` or `suppressed` row sends that
+  event as an ordinary notification.
+
+### 12. New dependencies
+
+Decisions 10, 11 and 13 added no module. Decision 14 added one, and
+two programs that are downloaded, not built in.
+
+- **`github.com/anthropics/anthropic-sdk-go/v2`** (added, v2.17.0):
+  the Claude adapter. The alternative was hand-written HTTP and
+  streaming-event parsing for the Messages API; the official SDK
+  tracks that API's changes (streaming, tool use, prompt caching,
+  context editing, fallbacks) and is the supported way to call it.
+  It brings these indirect modules: `tidwall/gjson`, `sjson`, `match`
+  and `pretty`, `invopop/jsonschema`, `bahlo/generic-list-go`,
+  `buger/jsonparser`, `pb33f/ordered-map`, `go.yaml.in/yaml/v4`,
+  `standard-webhooks`, `go-logr`, and OpenTelemetry's API packages
+  (`otel`, `otel/metric`, `otel/trace`, `auto/sdk` at v1.33.0). No
+  telemetry is configured or exported; they are compiled in because
+  the SDK imports them. Only `internal/ai/claude.go` imports the SDK.
+- **`github.com/yalue/onnxruntime_go`** (added, v1.38.0): runs the
+  detection model in the worker process. The Go module (MIT, one
+  maintainer, released monthly, v1.38.0 of 2026-10-23) is a thin cgo
+  wrapper that carries the C API headers itself and opens the shared
+  library with `dlopen` at run time. Nothing links at build time, so
+  the recorder builds unchanged in the development image and in
+  `docker/consumer.Dockerfile` (cgo is already on for libav), and the
+  image does not grow. It must be paired with ONNX Runtime 1.31.x,
+  the version of its headers. It is a dependency and not copied code
+  (AGENTS.md §8) because it is 420 KB of generated C headers plus a C
+  shim; copying it would mean maintaining ONNX Runtime's ABI table by
+  hand. `google.golang.org/protobuf` became a direct requirement with
+  it (it was already in `go.sum`; a test helper writes a small ONNX
+  model with `protowire`).
+- **Downloaded, not built in** (decision 14, through the model
+  library, each checked against a pinned SHA-256):
+  - ONNX Runtime 1.31.0, the shared library, taken from the official
+    `onnxruntime` wheel on PyPI.
+  - sherpa-onnx v1.13.8, the command-line speech program
+    `sherpa-onnx-offline-tts` with its libraries, from the project's
+    GitHub release. It is run as a child process and never linked.
+- Not in the tree yet, each to be added with the feature that needs
+  it: `minio-go` (archive),
+  `brutella/hap` (HomeKit), go2rtc packages, `ftpserverlib`, `go-smtp`
+  (camera bridges).
+
+### 13. Other providers through one OpenAI-compatible adapter (2026-12-02)
+
+The owner wants to bring his own model: another company's, or one
+running on a computer at home. Nearly all of them speak the same
+protocol, OpenAI's chat completions, so one adapter covers them.
+
+- **A second adapter, kind `openai_compatible`**
+  (`internal/ai/openai*.go`), behind the same `Provider` and
+  `Conversation` interfaces as Claude. The chat, the case chat, auto
+  investigations, smart notifications and the guard tools use it with
+  no change of their own.
+- **Written by hand over `net/http`, with no SDK and no new module.**
+  The protocol is small: one request shape and a stream of lines. The
+  servers that speak it each differ a little (how a tool call is cut
+  into pieces, which fields they refuse, whether they list their
+  models), and the adapter has to bend to each. A typed SDK is built
+  around one company's version and hides those differences badly. The
+  Claude adapter keeps its SDK (decision 12): that API is one
+  company's and the SDK tracks it.
+- **One "Provider" choice instead of a connections screen.** The owner
+  asked for setup to stay "plug in an API key" (decision 9). The
+  recorder has a fixed list of eight choices (`aiPresets` in
+  `internal/api/ai_presets.go`, served by `GET /v1/ai/providers`):
+  Claude, OpenAI, Google Gemini, DeepSeek, OpenRouter, Ollama on this
+  network, LM Studio, and Other. The first five have a fixed address
+  and need a key. The last three ask for the server's address, and the
+  key may be left empty. Everything else about a provider is a
+  constant in that table. The API still allows several connections;
+  the card shows one.
+- **The model is picked when the connection is added**, from the list
+  the provider itself returns for that key. The table holds a few
+  model names per provider, best first, and the first one the provider
+  really lists is stored as the connection's `default_model`. The
+  names in the table were read from the providers' public pages on
+  2026-12-02 and are not trusted: a name the provider does not list is
+  never used. A server the owner runs gets the first model it lists.
+  If nothing fits, or the server lists nothing, the connection has no
+  model, the card says "Choose a model below", and a chat is refused
+  until one is chosen. A second, small model for scoring incidents
+  (`triage_model`) is picked the same way where the provider clearly
+  has one; otherwise triage uses the assistant's model. Neither is a
+  setting, and the models are not picked again when the key is
+  replaced.
+- **No prices, no model catalog, no per-task model settings, no
+  capability flags**, although the spec had them. That is decision 9:
+  cost is between the owner and his provider, and a list of what every
+  model can do cannot be kept right for models the recorder has never
+  heard of. Instead the adapter finds out by asking: when a server
+  refuses pictures, structured output or an effort level, it stops
+  sending that and carries on; when a model cannot call tools the
+  owner is told to choose another, because an assistant that cannot
+  look at anything must not answer as if it had.
+- **A key is not sent where it should not go.** A redirect is never
+  followed, so a key (and the pictures) only go to the address that
+  was entered. An address outside the home network must start with
+  `https` when there is a key, on adding the connection and on
+  replacing its key. Addresses with a user name, password, `?` or `#`
+  are refused. Keys are stored and shown as for Claude: encrypted,
+  never returned, never logged.
+- **Private addresses are allowed on purpose.** A model server on the
+  home network is the point of this step, and only an administrator
+  can enter an address. For the same reason nothing guards against a
+  host name that changes what it points to. An address with no scheme
+  gets `http` on the home network and `https` elsewhere, and an
+  address with no path gets `/v1`, so typing `192.168.1.50:11434` is
+  enough. A host counts as on the home network when it is a private
+  or loopback address, a bare name with no dot, or a name ending
+  `.local`, `.lan`, `.home.arpa` or `.internal`; the card then says
+  what the assistant looks at stays on the network.
+- **How the adapter copes with servers that differ.** There is no
+  table of what each server supports. The adapter sends the full
+  request and, when a server refuses it (400, 413 or 422), reads the
+  refusal and changes one thing, remembers that for the rest of the
+  conversation, and tries again, at most 8 requests for one turn:
+  - too long: first old pictures and long old tool results are
+    dropped, then everything before the current question, then the
+    person is told the conversation is too long (`ErrContextTooLong`).
+    A step that would change nothing is skipped, so a conversation
+    with nothing to trim is refused after one request;
+  - pictures refused: each run of pictures becomes one line of text
+    saying the model cannot look at pictures, and none is sent again;
+  - the reply format refused: from a JSON schema, to "any JSON
+    object", to no format at all. The schema is also written into the
+    system message every time, so all three forms ask for the same
+    thing;
+  - `stream_options` refused: left out, and token counts are then
+    whatever the server sends, or zero;
+  - the effort refused: `xhigh` becomes `high` when the server names
+    the values it takes, otherwise the effort is left out;
+  - tools refused: no retry. The error is `ErrNoTools`;
+  - anything else: one retry without the three optional fields.
+- **Pictures are kept in the newest three messages that have any.**
+  Older ones become a line saying how many were removed and that the
+  model can ask for them again. Many servers never say that a request
+  is too long, they just slow down or cut it, so a long investigation
+  must not carry every frame it ever looked at. Three is a constant.
+- **Pictures from a tool go in a message of their own.** This protocol
+  lets a tool result hold only text, so the result says "The N
+  pictures this returned are in the next message" and one user message
+  follows with the pictures of every call, each labelled with the
+  tool's name and call id.
+- **A tool is never run on arguments the model did not send.**
+  Arguments that are not one JSON object are passed on as
+  `{"invalid_arguments": "..."}`; the recorder's tools refuse unknown
+  fields, so the model is told its input was wrong and tries again.
+  Arguments sent as a JSON object instead of a string are accepted. A
+  reply that was cut off or declined loses its tool calls, in the turn
+  and in the history, since a call with no result would make the next
+  request invalid.
+- **A structured reply is cleaned but never repaired.** White space,
+  one code fence and any prose around the first complete JSON object
+  are removed; no value is changed. A reply that still does not fit
+  the schema is asked for once more in the same turn, and if that
+  fails too the caller gets the error (triage then fails the incident,
+  as with Claude).
+- **Limits, all constants:** no redirect is followed; one retry after
+  a 429, a 5xx or a connection that failed before any answer, waiting
+  what `Retry-After` says (5 s at most) or 1 s; a model list of 4 MiB,
+  an error body of 64 KiB, one line of the stream of 4 MiB and one
+  reply of 8 MiB at most. No `max_tokens` is sent: servers disagree on
+  its name, and the server's own default is fine. There is no overall
+  timeout in the adapter; the caller's limits (decision 6) bound every
+  call.
+- **Errors are plain sentences and never hold the key.** A server's
+  own message is cut to 300 characters and every occurrence of the key
+  in it is replaced by `[key]`, because some servers repeat the
+  `Authorization` header back. 401 is "the server did not accept the
+  API key", a 4xx with no better sentence is "the server refused the
+  request (code): message".
+- **A server with no list of models is still accepted.** When
+  `/models` answers 404, 405 or 501 the adapter posts an empty body to
+  `/chat/completions`; a 400, 422 or 200 shows the server is there.
+  The connection then has no model and the person types one. Models
+  that are plainly not chat models (embedding, speech, image) are left
+  out of the list by name.
+- **Removing the connection clears the chosen model.** The reset is
+  done before the connection is removed, and if it fails nothing is
+  removed (500). Replacing a key or removing a connection ends the
+  conversations open on it.
+- **Tested end to end against a fake server**
+  (`internal/api/api_v1_ai_openai_test.go`): connect, a chat with
+  tools and pictures, a structured call, a server with no model list,
+  a redirect, and the key appearing nowhere. In that file connections
+  of the OpenAI-compatible kind use the real adapter against a server
+  on the test machine, and kind `anthropic` still gets the fake
+  provider, so no test can reach a real service.
+- **Left out:**
+  - A server that ignores `stream: true` and answers with one JSON
+    body. It gets "the reply stopped before it was finished". None of
+    the eight choices is known to do this.
+  - OpenAI's newer Responses API and Gemini's own API. Both companies
+    also offer chat completions, and the presets use that.
+  - Checking an OpenRouter key when it is added. OpenRouter lists its
+    models to anyone, so a wrong key is found on the first question,
+    which says the key was not accepted.
+  - Passing back provider-only extras beyond the two the adapter
+    echoes (Gemini's thought signature and DeepSeek's reasoning text).
+  - Changing a connection's address: remove it and connect again.
+  - Azure OpenAI (its address needs a `?` and its key a different
+    header) and AWS Bedrock.
+  - A batch API for a nightly digest: there is no digest.
+- **Not run against a real service.** Every test uses a fake server on
+  the test machine. None of the eight choices has been tried against
+  the company's or program's real endpoint yet.
+
+### 14. Model library, local detection and the assistant's voice (2026-12-02)
+
+**What is built.** A model library (`internal/modellib`): a fixed,
+compiled-in list of four downloads, each fetched from where its
+makers publish it, checked against a pinned SHA-256, unpacked under
+`<identityDir>/models`, and listed, installed and removed through
+three authenticated routes (`/v1/models`) and a "Models" block at the
+bottom of the Extensions page. A Local detection card (extension
+`local_detection`, section Detection, a switch and no settings):
+switched on, it downloads ONNX Runtime and the default detector,
+starts a worker process (`raikada worker detect`, the same binary)
+and feeds it every camera's video. The worker decodes, gates on
+motion, runs the detector on the processor and returns detections;
+the recorder tracks them (association, stationary objects, best
+picture per track) and raises ordinary `person`, `vehicle` and
+`animal` events through `events.Service.Insert`, so snapshots,
+notifications, smart notifications, auto investigations and anything
+else that follows events picks them up. Smart notifications are given
+what local detection sees at the camera. A fifth guard tool, `speak`
+(decision 10): text becomes speech with a local voice run as a child
+process, is resampled to what the camera's back channel takes, and is
+sent over the existing talk path. No SQL was added.
+
+**Where the spec and the owner disagree, the owner wins.**
+
+| Spec | Owner | So |
+|---|---|---|
+| Browse-first library, tabs, speed ratings, "Use on cameras…", upload your own, signed remote index | bare minimum settings, simple setup | four built-in entries, no browsing, no upload, no remote index; the list is in the binary, so its checksums are as trustworthy as the binary |
+| Per-camera assignment, zones, thresholds, capacity estimates | "no per-camera tuning, zones, thresholds or limits as settings" | all cameras, fixed constants in code, the card shows measured speed only |
+| "No AI tool … talks through speakers" | the assistant does what a guard can (decision 10) | `speak` exists, for chat and for the assistant on its own, audited |
+| Spend/usage on cards | no cost or usage tracking (decision 9) | status shows cameras watched, objects in view, speed; nothing else |
+| "Throttled when segment writes fall behind" | (not changed by the owner) | cannot be built without a hook in the recording code, which this step may not touch. Instead: the worker runs at low priority, uses at most half the processor threads (4 at most), and skips pictures when it cannot keep up |
+
+**The four entries.**
+
+| id | What | Version | Licence | From |
+|---|---|---|---|---|
+| `onnxruntime` | ONNX Runtime, the library that runs the detector | 1.31.0 | MIT | PyPI (the official wheel) |
+| `yolo26n` | YOLO26n object detector | `a8dc7e1` | AGPL-3.0 | Hugging Face, `onnx-community/yolo26n-ONNX` |
+| `sherpa-tts` | Speech engine (sherpa-onnx) | 1.13.8 | Apache-2.0 | GitHub, `k2-fsa/sherpa-onnx` |
+| `voice-en-us-ryan` | Voice: Ryan (US English) | 2025-12-02 | MIT (Piper voice) | GitHub, `k2-fsa/sherpa-onnx`, `tts-models` |
+
+The recorder is for personal use, so a licence does not exclude a
+model or a library; it is shown beside each entry.
+
+An install downloads to a temporary folder while hashing, refuses a
+wrong size or checksum, unpacks with checks against archive tricks
+(names that leave the folder, hard links, devices, links that point
+outside, too many members, too many bytes), writes a manifest and
+moves the folder into place. Installed means the manifest matches the
+catalog. Each finished install or removal is logged
+(`model.installed`, `model.removed`) with who asked: a person, Local
+detection, or the assistant's `speak`.
+
+#### Detection: ONNX Runtime 1.31.0 through `github.com/yalue/onnxruntime_go` v1.38.0
+
+- It is what the spec names. The Go module (MIT, one maintainer,
+  released monthly, v1.38.0 of 2026-10-23) is a thin cgo wrapper that
+  carries the C API headers itself and opens the shared library with
+  `dlopen` at run time. Nothing links at build time, so the recorder
+  builds unchanged in `raikada-godev` and in
+  `docker/consumer.Dockerfile` (cgo is already on for libav), and the
+  image does not grow. It must be paired with ONNX Runtime 1.31.x,
+  the version of its headers.
+- The library itself is downloaded when Local detection is first
+  switched on (spec: "download on enable"). Source: the official
+  `onnxruntime` 1.31.0 wheel on PyPI, which contains a plain
+  `libonnxruntime.so.1.31.0` for x86_64 and for aarch64
+  (manylinux_2_28; Debian bookworm has glibc 2.36). PyPI publishes
+  each wheel's SHA-256. (The project's GitHub release page answered
+  404 on 2026-12-02; PyPI is the maker's own channel.)
+- CPU only, AVX2 on the NAS, arm64 too. It is loaded only inside the
+  worker process, so a fault in native code ends the worker, not
+  recording.
+- Not chosen: OpenCV DNN / gocv (a very large build dependency in the
+  image); ncnn or TFLite (no kept-up Go binding, and models would
+  need converting); OpenVINO (x86 only; a later variant); a Python
+  sidecar (not one binary); Debian's own `libonnxruntime` 1.13 (too
+  old for the binding, and it would grow the image).
+- Why the module is a dependency and not copied code (AGENTS.md §8):
+  it is 420 KB of generated C headers plus a C shim; copying it would
+  mean maintaining ONNX Runtime's ABI table by hand.
+
+Default detector: **YOLO26n** (Ultralytics, COCO 80 classes, 2.4 M
+parameters), the ONNX export published by Hugging Face's
+`onnx-community` (9.9 MB, LFS SHA-256 published by the host). It is
+the newest small Ultralytics model and needs no separate box
+filtering. Expected cost at 640x640 on the NAS (4 cores, AVX2): some
+tens of milliseconds a picture; not measured here.
+
+#### Speech: a Piper voice run by sherpa-onnx's command-line program, v1.13.8, as a child process
+
+- Piper voices are small VITS models that run in real time on a CPU,
+  but they take phonemes, not text, and turning text into phonemes
+  needs espeak-ng, a C library with its own data. sherpa-onnx
+  (Apache-2.0, k2-fsa, very active) publishes prebuilt programs for
+  Linux x86_64 and aarch64 that contain ONNX Runtime and espeak-ng,
+  and publishes every Piper voice packed with the espeak-ng data it
+  needs. GitHub publishes the SHA-256 of each file.
+- Run as a child process (`sherpa-onnx-offline-tts … "text"` writes a
+  WAV file): no cgo, nothing linked, a crash cannot hurt the
+  recorder, and nothing is added to the image.
+- **v1.13.8 on purpose.** From v2.0.0 (2026-10-23) sherpa-onnx
+  removed espeak-ng and `--vits-data-dir` is ignored; Piper voices
+  then need a phonemizer from outside. v1.13.8 (2026-09-10) is the
+  last release that does the whole job.
+- Not chosen: Piper's own program (the 2023 build of an archived
+  repository, no published checksums); running the voice in the
+  worker through ONNX Runtime (would need a second C binding, to
+  espeak-ng); a model that takes plain characters (Supertonic: four
+  models and about 260 MB, a pipeline we could not test here;
+  MMS-TTS: poor English).
+- Default voice: `en_US-ryan-medium` (22.05 kHz, male, clear).
+  English only.
+
+#### Worker process
+
+`raikada worker detect` is the recorder's own binary started by the
+recorder with pipes on stdin and stdout. The recorder attaches to
+each camera's stream as one more reader (as the HLS muxer does),
+sends the compressed video down the pipe, and the worker does
+everything costly: decoding with the libav already in the binary,
+motion gating, inference. Tracking and events stay in the recorder,
+in plain Go, so they survive a worker restart and are tested without
+cgo.
+
+- It watches every camera: the low-resolution stream where the camera
+  has one, otherwise the keyframes of the main stream.
+- It never stands in the way of recording. The reader only copies a
+  unit into a short queue and returns; a full queue drops video until
+  the next picture that can be decoded on its own. The worker runs at
+  low priority on at most half the processor threads (4 at most) and
+  skips pictures when it cannot keep up. It is not throttled by how
+  far recording has fallen behind (see the table above).
+- A worker that stops is started again, with a growing wait; after
+  five failures in ten minutes the card says so and it is tried every
+  five minutes.
+- An event carries what was seen (`LocalDetectionPayload`) and the
+  best picture of the object, kept beside the event's other pictures
+  as kind `best` and given on the event as `best_snapshot_url`.
+- Every number is a constant in code: how often a picture is
+  examined, what counts as motion, the scores, when an object counts
+  as standing still, when an event is due. A parked car that was
+  there when detection started raises nothing until it drives off.
+
+#### Where the build departs from the design, and why
+
+- **Archive checks are stricter.** Besides the listed ones, an
+  install refuses a member written through a link, follows every
+  link after unpacking and refuses one that ends outside the folder
+  (two links can each look fine and escape together), and refuses a
+  member named `manifest.json`. A hard link, device or pipe is
+  refused only in the part of an archive that is kept: one in a part
+  that is dropped is never written, and a real archive may carry one
+  there. Names that leave the folder and the two size limits (20,000
+  members, 1 GB unpacked) apply to every member.
+- **Download errors name only the catalog address's host.** GitHub
+  and Hugging Face redirect to signed addresses; those never reach a
+  message, the log or the `failed` text. A download with no byte for
+  60 seconds is given up.
+- **`[1,N,6]` is always read as rows of box, score, class.** A
+  transposed YOLO output of a model with exactly two labels has the
+  same shape and would be misread. No entry of the catalog has two
+  labels.
+- **A track unmatched for 35 seconds is dropped whatever happens.**
+  The design dropped it only when an examined picture lacked it; when
+  motion stopped first it would have stayed "in view" for hours.
+- **A camera's own time is trusted only within 2 seconds of the
+  recorder's clock.** A camera clock hours off would otherwise make
+  the once-a-second sweep drop every track.
+- **One event per camera and kind in 10 seconds, and the rest are
+  not raised later.** A second person arriving with the first is in
+  the first event's `others`. Five people together are one event,
+  not five over 50 seconds.
+- **After 10 seconds of silence from a camera, what is seen when it
+  returns counts as already there,** so a reconnect raises nothing
+  for a parked car.
+- **A picture that is replaced before the detector reaches it gives
+  no result;** it is only counted as skipped. The card's "cannot
+  keep up" note is: over the last minute more than half the pictures
+  with motion were skipped.
+- **Events and pictures are stored off the loop that reads the
+  worker,** through a queue of 64; a full queue drops the event and
+  logs it. A slow database cannot hold detection up, and detection
+  cannot pile up memory.
+- **The models folder** is `<identityDir>/models`; with no identity
+  directory set it is `identity/models` beside the configuration
+  file, the same fallback the identity itself uses.
+- **The card exists even when the service cannot be built** (no data
+  directory): it then cannot be switched on and says why.
+- **Inside the worker:** ONNX Runtime's idle threads sleep instead
+  of spinning and its telemetry is off; libav logs only fatal errors,
+  so standard error carries the worker's own sentences; on Linux the
+  worker is killed when the recorder dies (`Pdeathsig`).
+- **Keyframes are recognised by the recorder's own loop,** not
+  mediacommon's `IsRandomAccess`, which panics on an empty NAL unit.
+
+#### What is verified, and what only against stand-ins
+
+Nothing was downloaded while this was built: that needs the owner's
+go-ahead. Three tests (`TestRealCatalog`, `TestRealDetector`,
+`TestRealVoice`) use real files from a shared cache and skip, saying
+why, while it is empty. Filling it takes about 130 MB, once, by
+running all three with `RAIKADA_TEST_DOWNLOAD=1` in the development
+image:
+
+```
+RAIKADA_TEST_DOWNLOAD=1 go test -count=1 -run TestRealCatalog ./internal/modellib/
+RAIKADA_TEST_DOWNLOAD=1 go test -count=1 -run TestRealDetector ./internal/detect/worker/
+RAIKADA_TEST_DOWNLOAD=1 go test -count=1 -run TestRealVoice ./internal/tts/
+```
+
+`TestRealCatalog` fetches the four catalog entries. `TestRealDetector`
+also needs one street picture (139 KB) that is not in the catalog, so
+it must run once with the variable set too; without it that test
+skips even when the catalog entries are cached. After that the three
+run without the variable.
+
+| Part | Verified by tests | Only against stand-ins, or not at all |
+|---|---|---|
+| ONNX Runtime in the worker | real runtime 1.31 (the Go module's own linux/arm64 copy) running a real, small graph in `raikada-godev`, also end to end: the worker as a real child process fed through a real stream, giving one stored `person` event with its `best` picture | the PyPI x86_64 build on the NAS's processor |
+| YOLO26n | decoding of its expected layout with made-up tensors | the real weights, their real output layout and accuracy, until `TestRealDetector` runs; speed on the NAS |
+| Catalog addresses, checksums, archive layouts | the install code on generated archives | all four real downloads, until `TestRealCatalog` runs. The checksums were read from the hosts' own metadata on 2026-12-02 and not yet confirmed against the files |
+| Video decoding | real H.264 and H.265 (the repository's two placeholder clips), MPEG-4 with motion | a live camera's stream; cameras without a low-resolution stream at real keyframe spacing |
+| Reading camera streams | a stand-in path with real stream types | a running recorder with cameras |
+| Tracking | scripted sequences | real scenes (the constants are first guesses) |
+| Speech engine | exact arguments and WAV handling against a stand-in program | the real program and voice, until `TestRealVoice` runs |
+| Camera loudspeaker | a stand-in talker; the G.711 path itself is existing, tested code | any real camera |
+
+#### Deliberately left out
+
+- **Upload your own model, browsing, tabs, speed ratings, benchmarks,
+  a signed remote index, other detectors and voices.** Owner: bare
+  minimum. Adding an entry later is data in `Builtin()`.
+- **Settings of any kind** for detection or speech (cameras, zones,
+  thresholds, voice, speed).
+- **Region-based detection** (crops around motion). The whole picture
+  of the low-resolution stream is examined; simpler, and adequate at
+  640 px.
+- **Local motion as a recording trigger.**
+  `internal/motion/local_detector.go` is the scaffold for that and
+  stays as it is: feeding the motion controller means changing how
+  recording modes are driven, which is not this step. The worker's
+  motion gate only decides when to run the detector.
+- **Throttling on recording lag, hardware detection,
+  GPU/OpenVINO/Coral/Hailo variants.**
+- **Merging with a camera's own person events.** A camera that
+  detects people itself and local detection will both raise `person`;
+  they differ in `source`. Smart notifications group them.
+- **Showing the best picture or boxes in the client, and giving it to
+  `get_event`.** It is stored, served and on the event; using it is
+  later work.
+- **`package` events** (COCO has no parcel class), faces, plates,
+  audio, search: later steps.
+- **Resuming a broken download, disk-space checks.** Files are at
+  most 67 MB; a failure is reported and retried whole.
+- **Languages other than English for speech; choosing a voice.**
+- **A live detections API or overlay.**
+
+### 15. Notes per segment, tiered retention, footage search (2026-12-02)
+
+**What is built.** The recorder keeps a small record for every
+recorded segment file, removes footage with nothing in it sooner when
+one switch is on, and lets people and the assistant search the
+records. Nothing in the recording code changed.
+
+**What a record holds, and where it comes from.** One row of
+`footage_segments` per segment file (migration 0038,
+`internal/store/footage.go`): how much of the segment local detection
+watched, the share of that time with movement, the objects seen moving
+with counts, the events that fell in it with counts, up to eight
+"moments" worth opening the player at, a class, and a short written
+description. It is put together from three things that already
+existed:
+
+- Local detection (decision 14) now reports every picture it examines
+  through one callback: the camera, the time, whether there was
+  motion, and the objects in view.
+- The `events` table gives the events.
+- Segments are found the way retention already finds them, by listing
+  the recordings directory once a minute. This also finds files closed
+  by a crash, and it leaves the media pipeline alone.
+
+A segment is one hour by default, so a record carries moments inside
+it and search opens the player at a moment, not at the start of the
+hour.
+
+**Why minutes are stored.** What detection saw is summed up per camera
+per minute in `footage_minutes` and written every minute. If it were
+only held in memory, a restart in the middle of a segment would lose
+the movement seen so far, and the segment would look quiet when it was
+not. With the minutes on disk, the closed file is summed up from them
+at the next pass. Minutes are kept two days.
+
+**The classes.** First rule that fits:
+
+1. `interesting`: an event other than `motion`, `camera_online` and
+   `camera_offline` fell in it (person, vehicle, animal, package,
+   doorbell, line crossing, tamper, a bookmark, a talk, any custom
+   type), or local detection followed a moving object. A parked car
+   does not count; the car arriving does.
+2. `unknown`: local detection watched less than 90% of its minutes.
+   Nothing can be said about it.
+3. `motion`: a `motion` event, or a minute with movement.
+4. `quiet`: otherwise.
+
+**The fail-safe rule.** Only a record that is final and says exactly
+`quiet` or `motion` can ever shorten a segment's life. `unknown`,
+`interesting`, no record, a record that is not final, a record that
+cannot be read, and any error all mean the segment is kept exactly as
+before. So with local detection off, or its worker down, or a camera
+it does not watch, nothing is removed early. Before removing a
+segment the pass counts its events again, so an event or a bookmark
+added after the record was made keeps it (and marks it interesting).
+Footage a clip or an investigation holds is never removed, and until
+the list of holds has loaded everything counts as held.
+
+**The tiers and floors.** One switch on the Storage screen, "Keep
+interesting footage longer" (`retention_keep_interesting`, off by
+default). While it is on, under a policy that keeps footage for R:
+
+| Class | Kept for | Never less than |
+|---|---|---|
+| `interesting`, `unknown`, no record | R | R |
+| `motion` | R / 2 | 2 days |
+| `quiet` | R / 4 | 1 day |
+
+With R of 14 days that is 7 days and 3.5 days; with R of 2 days only
+footage where nothing happened goes early (after 1 day); with R of
+1 day or less nothing is removed early. Nothing younger than one day is ever
+removed by this pass. When a volume is nearly full (decision 1) and
+the switch is on, footage with nothing in it is taken first, then
+footage with only movement, then the oldest of the rest; the rules of
+decision 1 (the file being written, holds, the newest hour) hold as
+before. With the switch off neither code path is entered. The
+fractions and floors are constants: the owner asked for as few
+settings as possible, so there is one switch and no numbers to set.
+Each pass that removes something writes a `storage.tier_cleanup` audit
+entry and the `retention_tiers_last_*` settings the Storage screen
+shows. The audit rule "retention changed shortly before footage was
+removed" counts switching this on as a retention change and
+`storage.tier_cleanup` as a removal.
+
+**Descriptions.** A segment that had activity (movement, a moving
+object, or any event other than online/offline) and ended within the
+last day waits for a description. While the AI assistant is on, the
+recorder has the assistant's model look at up to six frames of it,
+taken at its moments, and write two to four sentences about what they
+show (`internal/api/footage_describe.go`). The owner asked for as few
+settings as possible, so this has no switch and no card of its own:
+it runs whenever the assistant is on, and it stops when the assistant
+is switched off. The frames are sent to the provider the owner
+connected, under the owner's key; the assistant's card says so. Each
+call is in the audit log as an `ai.session.started` /
+`ai.session.ended` pair with task `footage` (actor
+`footage:<model>`), and the frames are in the viewing log as
+`frames.accessed` by that actor.
+
+The recorder does not track or limit what this costs (decision 9).
+What bounds it is fixed in code: one description at a time, six
+frames each at 768 pixels, low effort, two seconds between two
+descriptions, at most 200 segments waiting (the oldest beyond that
+are dropped, with one log line), three tries a minute apart and then
+the segment is left without a description. A refusal is not tried
+again. Descriptions never change a segment's class: retention follows
+only what detection and events reported, so it can be tested without
+a model and a model's mistake cannot delete footage.
+
+**Search.** `GET /v1/footage/search` (permission
+`recording.playback`, because a description says what footage shows),
+a "Footage" tab on the client's Search screen, and an assistant tool
+`search_footage` all read the same query: time range, cameras, kinds
+(person, vehicle, animal, motion or an event type), least movement,
+and words. Only segments that had activity are results. The
+assistant's instructions now tell it to use this to find the time
+before it decodes frames.
+
+**Words are searched with SQLite FTS5, not embeddings.** The spec
+asked for CLIP embeddings from the model library and a vector search.
+Built instead: the written descriptions, together with the labels and
+kinds of what was seen, in an FTS5 table with the `porter` stemmer
+("walking parcels" finds "walks to the door carrying a parcel"). The
+reasons: the assistant's model already describes pictures better than
+a small embedding model would match them; FTS5 is in the SQLite build
+the recorder already ships, so there is no model to download, no
+vector index and no new dependency; and a result can show the
+sentence that matched, which a person can check. What a person types
+reaches the search only as quoted words, so search syntax in it does
+nothing. The cost is that footage is found by words only once it has
+been described, which needs the assistant on; kinds, events and
+movement are searchable without it.
+
+**No new dependency.** No Go module and no npm package was added.
+FTS5 is compiled into the SQLite driver the recorder already uses;
+the records are built by a new package, `internal/footage`, that only
+reads (detection's callback, the `events` table, a directory listing)
+and never writes under the recordings directory; the tier pass is one
+more sweeper in `internal/retention`. `internal/stream`,
+`internal/recorder` and `internal/recordstore` are unchanged.
+
+**When things go wrong, the record leans towards keeping.** These are
+the cases where the code had to choose, and each choice is the one
+that cannot delete footage that should have stayed:
+
+- The minutes are written to the database once a minute. If a write
+  fails, records are still made in that pass but none is made final,
+  because the minutes still in memory would be missing from it.
+- While the database cannot be written, up to 180 minutes per camera
+  wait in memory. Beyond that the oldest are dropped and the dropped
+  range is remembered; a segment overlapping it that would come out
+  `quiet` or `motion` is written as `unknown`.
+- A closed file's record is final two minutes after its last write.
+  Until then it can still change and cannot shorten the file's life.
+- The switch is on only when the stored value is exactly `true`. A
+  value that cannot be read is off.
+- Before the tier pass removes a file, the record must be final, be
+  about that file (same path, same camera, same start), and the file
+  must be a closed, regular file that no clip or investigation holds.
+  A policy that cannot be read, a listing that fails or an event
+  count that fails each mean nothing is removed for that camera or
+  segment in that pass.
+- The tier pass runs every 30 minutes and looks only at cameras that
+  are switched on. Footage of a camera that is switched off is left
+  to the existing age-based passes.
+- When the pass is cut short after it removed something, the audit
+  entry and the `retention_tiers_last_*` settings are still written.
+- Records are removed with their file, and any record older than 400
+  days is tidied away.
+
+**Descriptions at the edges.** A record with no moments still gets
+frames, spread evenly over the stretch, so it does not use up its
+three tries on a request with no times. A segment whose camera or
+footage is gone is skipped, not retried. A failure to start the call
+at all (no connection, no key) is not counted against the segment;
+the loop waits a minute and the segment stays waiting. A description
+is at most 600 characters. When the model says the frames show
+nothing happening, the record is `done` with an empty description.
+
+**Known limits.**
+
+- *Late bookmarks and a full disk.* The tier pass counts events again
+  before it removes a file, but the disk-full order uses the classes
+  as stored. A quiet segment that got a bookmark after its record was
+  made is still among the first to go under disk pressure until a
+  tier pass has looked at it, and the tier pass only looks at
+  segments past their tier age. Only segments that ended more than a
+  day ago are taken ahead of the queue. A clip or an investigation
+  holds footage against both passes; a bookmark alone does not.
+- *A `motion` event that arrives after the record is final* does not
+  move a quiet segment to `motion`. Only interesting event types are
+  counted again.
+- *The moment of a minute* is fixed when the minute is first written.
+  If the minute was written with only motion in it and an object
+  appears later in the same minute, the moment stays at the motion.
+  A moment can be up to a minute off.
+- *A half-typed word.* The last word typed matches as the start of a
+  word after stemming, so "tru" finds "truck", but a half-typed
+  inflected word such as "carryi" may not find "carrying" until it is
+  finished.
+- *Shutdown.* The minutes in memory are written for up to two seconds
+  when the recorder stops. If that fails they are lost, and the
+  segment reads as not fully watched, which is `unknown`.
+- *An assistant that is on but has lost its connection.* Each
+  one-minute retry decodes frames and logs them as viewed before the
+  call that then cannot start, so the viewing log can show frames
+  that were never sent.
+
+#### Deliberately left out
+
+- **Motion search in a region, and heatmaps.** The detection worker
+  reports one motion flag per picture, not where. A region search
+  needs a grid from the worker and a drawing tool in the client; it
+  is its own step.
+- **Embeddings (CLIP).** See above.
+- **Describing footage older than a day when this first runs, and
+  describing again.** A backlog of weeks would be hundreds of calls
+  nobody asked for.
+- **Letting a description change a segment's class.**
+- **Tiers per policy or per camera, and tier lengths as settings.**
+- **A switch, a card, limits or usage figures for descriptions.**
+- **Changing the two existing age-based deletion passes.** Tiers are
+  a third pass that only ever removes sooner what those would remove
+  later.
+- **A status endpoint for the description queue.** A search result
+  says `waiting` per segment.
+- **Hooking the recorder's segment-complete callback.** Listing the
+  disk finds closed files too, also after a crash.
+
+## Consequences
+
+- An upgrade starts deleting the oldest footage when a volume is
+  within 10 GB of full. That is the point, but it is new behaviour on
+  a volume shared with other programs: they can now cause footage to
+  be removed by filling the disk. The switch and both numbers are on
+  the Storage screen.
+- The audit log grows faster. A user watching eight cameras live for
+  an hour writes about 56 entries.
+- Signed media URLs (`/v1/media/snapshots/...`) carry no user, so
+  those `frames.accessed` entries have actor `unauthenticated` and an
+  address only.
+- With a cloud connection, the frames and text the assistant asks its
+  tools for are sent to that provider. The Extensions page says so
+  under the connection list. Nothing is sent while the extension is
+  off.
+- While the AI assistant is on, frames of recorded footage that had
+  activity are sent to the provider without anyone asking a question,
+  so that footage can be searched by words (decision 15). Switching
+  the assistant off stops it.
+- With "Keep interesting footage longer" on, footage where local
+  detection saw nothing is removed before its policy's retention is
+  up. What detection missed is treated as nothing: a person it did
+  not see, at a camera that raised no event, is in footage that goes
+  sooner. The switch is off by default.
+- The recorder does not know or limit what the assistant costs.
+  Each question, each triage and each investigation is paid for on
+  the owner's account with the provider; a limit, if wanted, is set
+  there (decision 9).
+- With auto investigations on, the recorder calls the provider without
+  anyone asking: once for every incident, and at length for those
+  that score 70 or more. A busy camera means many triage calls.
+- With smart notifications on, the assistant's own model (not the
+  small triage model) is called once for every event that matches a
+  notification subscription, with its snapshot. A notification is
+  delayed by the time that call takes, 15 seconds at most, and by up
+  to 60 more when the model chooses to hold it.
+- The assistant can now do things in the world without anyone asking:
+  turn a camera, switch a light, sound a siren. Each is short, undone
+  by the recorder, and in the audit log; none can be switched off by
+  a setting (decision 10). It can also say a sentence of its own
+  wording to whoever is at a camera.
+- With Local detection on, the recorder decodes every camera's video
+  a second time and runs a detector on it. On a small processor that
+  is a real share of it; the worker gives way (low priority, half the
+  threads, skipped pictures) but nothing measures recording and holds
+  detection back.
+- The recorder now downloads programs and runs them: ONNX Runtime in
+  the worker, the speech program as a child process. Each is checked
+  against a checksum that is part of the recorder, so what runs is
+  what was pinned, as long as the pinned file was good. The data
+  directory must allow running programs from it; mounted `noexec`,
+  speech fails and says why.
+- Local detection and a camera that detects people itself both raise
+  `person` events, so such a camera gives two per visit, told apart
+  by `source`.
+- The model library reaches pypi.org, huggingface.co and github.com
+  the first time each part is needed. A recorder with no way out to
+  the internet cannot use Local detection or `speak`; the card and
+  the tool say why.
+- A camera the assistant turns on its own gets a preset named
+  "Raikada return" that people will see in the camera's preset list.
+- Adding the `camera.output` permission changes the scope set of the
+  operator and administrator roles. A token issued before it no
+  longer matches either set exactly and is treated as a viewer's
+  until the user signs in again.
+- The client's settings form no longer draws integer or number
+  settings, `x-unit` or `format: password`; no extension uses them.
+  The recorder's schema check still accepts them, so an extension
+  that needs one needs the form put back.
+- Auto investigations has not been run against the live API either.
+- The Claude adapter has been compiled and tested against a fake
+  provider only. It has not yet been run against the live API. The
+  same is true of the OpenAI-compatible adapter and each of its seven
+  provider choices (decision 13).
+- With a model the owner picks from another provider or runs at home,
+  how well the assistant looks at pictures and uses its tools depends
+  on that model. The recorder does not check; it only refuses a model
+  that cannot call tools at all.
+- A model that cannot look at pictures still answers, from the text
+  its tools return. It is told that pictures were there and that it
+  cannot see them, so it should say so, but the recorder does not warn
+  the owner that he chose such a model.
+- The model names in the provider table will go out of date. Nothing
+  breaks when they do: a provider that lists none of them gives a
+  connection with no model, and the owner picks one from the list on
+  the card. The table is then worth a line's edit.
+- A model is picked once, when the connection is added. A better model
+  the provider adds later is not taken up until the owner chooses it,
+  or removes the connection and adds it again.
+- A server on the home network is reached over plain `http`, with its
+  key if it has one. Anyone who can listen on that network can read
+  the key and the pictures. That is the same trust the cameras
+  themselves are given.
+- An open case keeps its footage for as long as it stays open. A
+  forgotten case holding hours of video will hold that disk space; the
+  case list shows how much each one holds, and disk-full cleanup
+  cannot take it back.
+- The client's player cannot seek further back than seven days, so
+  older held footage is reachable through the ZIP, not the case
+  player.

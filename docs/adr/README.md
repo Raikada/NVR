@@ -11,7 +11,12 @@ a recorder-internal performance trade-off, a choice about which Go
 library to use for a recorder-local concern that has no contract
 implications upstream).
 
-There are none yet.
+| No. | Title |
+|---|---|
+| [0001](0001-extensions-ai-cases.md) | Extensions, the AI operator and its providers (Claude and any OpenAI-compatible server, decision 13), viewing audit, case files, the model library with local detection and the assistant's voice (decision 14), and notes per recorded segment with tiered retention and footage search (decision 15) |
+
+0001 also records decisions that belong in the platform docs, which
+were not available when it was written; see its first section.
 
 ## Adding a recorder-only ADR
 

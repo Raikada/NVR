@@ -22,11 +22,13 @@ import (
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/discovery"
 	"github.com/bluenviron/mediamtx/internal/events"
+	"github.com/bluenviron/mediamtx/internal/extensions"
 	"github.com/bluenviron/mediamtx/internal/identity"
 	"github.com/bluenviron/mediamtx/internal/localauth"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/mdns"
 	"github.com/bluenviron/mediamtx/internal/mediasign"
+	"github.com/bluenviron/mediamtx/internal/modellib"
 	"github.com/bluenviron/mediamtx/internal/notifications"
 	"github.com/bluenviron/mediamtx/internal/onvif"
 	"github.com/bluenviron/mediamtx/internal/protocols/httpp"
@@ -113,7 +115,12 @@ type API struct {
 	ScheduleResolver *schedule.Resolver
 	NotifDispatcher  *notifications.Dispatcher
 	RetentionMgr     *retention.Manager
-	Vault            *cameracred.Vault
+	// Extensions is the registry of optional built-in features, nil
+	// until core has opened the database.
+	Extensions *extensions.Registry
+	// Models is the model library; nil when there is no data directory.
+	Models *modellib.Library
+	Vault  *cameracred.Vault
 
 	// SP2 wiring: LAN discovery cache + ONVIF capability probe.
 	// ProbeCapabilitiesFn defaults to onvif.ProbeCapabilities when nil;
@@ -300,6 +307,16 @@ func (a *API) Initialize() error {
 
 	// Phase 5 Task 5.8: audit log export/purge + user management.
 	a.registerV1AuditExtensions(group)
+	a.registerV1AuditAnalysis(group)
+	a.registerV1Frames(group)
+	a.registerV1Footage(group)
+	a.registerV1Extensions(group)
+	a.registerV1Models(group)
+	a.registerV1AI(group)
+	a.registerV1Cases(group)
+	a.registerV1Incidents(group)
+	a.registerV1CaseExports(group)
+	a.registerV1CaseChat(group)
 	a.registerV1Users(group)
 
 	// Auth endpoint renamed mechanism-neutrally per ADR 0009 §D7.
@@ -435,7 +452,7 @@ func (a *API) Initialize() error {
 		group.GET("/recorder/hls-muxers", a.requirePermission("stream.list"), a.onV1RecorderHLSMuxersList)
 		group.GET("/recorder/hls-muxers/:id", a.requirePermission("stream.read"), a.onV1RecorderHLSMuxersGet)
 		// Live snapshot is a live-view operation per ADR 0010 D2.
-		group.GET("/recorder/cameras/:id/snapshot", a.requirePermission("camera.live.view"), a.onV1RecorderCameraSnapshot)
+		group.GET("/recorder/cameras/:id/snapshot", a.requirePermission("camera.live.view"), a.auditFramesServed("snapshot"), a.onV1RecorderCameraSnapshot)
 	}
 
 	// ONVIF subsystem (Wave 3). Discovery + device-info gate on
@@ -614,6 +631,16 @@ func (a *API) middlewareAuth(ctx *gin.Context) {
 		if qt := ctx.Query("access_token"); qt != "" {
 			ctx.Request.Header.Set("Authorization", "Bearer "+qt)
 		} else if ck, err := ctx.Request.Cookie(sessionCookieName); err == nil && ck.Value != "" {
+			ctx.Request.Header.Set("Authorization", "Bearer "+ck.Value)
+		}
+	}
+
+	// A case ZIP is fetched by a plain link so the browser can save a
+	// file of any size straight to disk; a link cannot send a header.
+	// The download is a read, so the login session cookie is enough.
+	if ctx.Request.Method == http.MethodGet && isCaseExportDownloadPath(ctx.Request.URL.Path) &&
+		ctx.Request.Header.Get("Authorization") == "" {
+		if ck, err := ctx.Request.Cookie(sessionCookieName); err == nil && ck.Value != "" {
 			ctx.Request.Header.Set("Authorization", "Bearer "+ck.Value)
 		}
 	}

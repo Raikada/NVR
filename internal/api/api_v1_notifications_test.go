@@ -227,4 +227,20 @@ func TestNotificationOutbox_ListAndRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, row, 1)
 	require.Equal(t, "pending", row[0].State)
+
+	// A notification the assistant decided against, or one that went
+	// out inside a combined notification, cannot be sent by a retry.
+	for _, state := range []string{store.NotificationStateSuppressed, store.NotificationStateMerged, store.NotificationStateHeld} {
+		_, err = st.DB.Exec(`UPDATE notification_outbox SET state = ? WHERE id = ?`, state, id)
+		require.NoError(t, err)
+		req, _ = http.NewRequest(http.MethodPost,
+			"http://localhost:9997/v1/notification-outbox/"+id+"/retry", nil)
+		res, err = hc.Do(req)
+		require.NoError(t, err)
+		res.Body.Close()
+		require.Equal(t, http.StatusConflict, res.StatusCode, state)
+		row, err = st.NotificationOutbox.ListRecent(context.Background(), 1)
+		require.NoError(t, err)
+		require.Equal(t, state, row[0].State)
+	}
 }

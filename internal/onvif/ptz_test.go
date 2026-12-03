@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -43,6 +44,22 @@ func TestPTZContinuousMoveAndStop(t *testing.T) {
 	require.Contains(t, (*bodies)[0], "0.5")
 	require.Contains(t, (*bodies)[0], "-0.25")
 	require.Contains(t, (*bodies)[1], "Stop")
+	require.NotContains(t, (*bodies)[0], "Timeout", "a plain move has no time limit")
+}
+
+// A move with a limit tells the camera to stop by itself, in whole
+// seconds rounded up.
+func TestPTZContinuousMoveFor(t *testing.T) {
+	srv, bodies := fixtureServer(t, map[string]string{"ContinuousMove": fixturePTZOK})
+	pc := &PTZClient{XAddr: srv.URL, Username: "admin", Password: "pw"}
+
+	require.NoError(t, pc.ContinuousMoveFor(context.Background(), "Profile000", 1, 0, 0, 2*time.Second))
+	require.NoError(t, pc.ContinuousMoveFor(context.Background(), "Profile000", 1, 0, 0, 1500*time.Millisecond))
+	require.NoError(t, pc.ContinuousMoveFor(context.Background(), "Profile000", 1, 0, 0, 200*time.Millisecond))
+
+	require.Contains(t, (*bodies)[0], "</tptz:Velocity><tptz:Timeout>PT2S</tptz:Timeout></tptz:ContinuousMove>")
+	require.Contains(t, (*bodies)[1], "<tptz:Timeout>PT2S</tptz:Timeout>")
+	require.Contains(t, (*bodies)[2], "<tptz:Timeout>PT1S</tptz:Timeout>")
 }
 
 func TestPTZGotoHome(t *testing.T) {

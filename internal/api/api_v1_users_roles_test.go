@@ -5,6 +5,7 @@ package api //nolint:revive
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -56,9 +57,11 @@ func authedJSON(t *testing.T, hc *http.Client, method, url, token string, body s
 	res, err := hc.Do(req)
 	require.NoError(t, err)
 	defer res.Body.Close()
-	var buf [8192]byte
-	n, _ := res.Body.Read(buf[:])
-	return res, buf[:n]
+	// The whole body: one Read may return only part of it, and the
+	// permission list of /v1/auth/me does not fit a small buffer.
+	out, err := io.ReadAll(res.Body)
+	require.NoError(t, err)
+	return res, out
 }
 
 func TestFiveRoleJourney(t *testing.T) {

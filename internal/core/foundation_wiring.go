@@ -17,10 +17,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/camerahealth"
 	"github.com/bluenviron/mediamtx/internal/cameras"
 	"github.com/bluenviron/mediamtx/internal/camvendor"
@@ -29,6 +33,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/mediasign"
 	"github.com/bluenviron/mediamtx/internal/onvif"
+	"github.com/bluenviron/mediamtx/internal/recordcleaner"
 	"github.com/bluenviron/mediamtx/internal/recordstore"
 	"github.com/bluenviron/mediamtx/internal/retention"
 	"github.com/bluenviron/mediamtx/internal/snapshots"
@@ -113,7 +118,12 @@ func (a *pathManagerAdapter) ReloadFromCameras(_ context.Context, specs []camera
 		}
 		merged[spec.Name] = cameraSpecToConfPath(spec, defaults[spec.Name], tmpl)
 	}
+	// A path that comes back brings its old recordings back within
+	// the sweepers' reach. Hold everything until the investigations'
+	// holds have been worked out against the new paths.
+	api.InvalidateCaseHolds()
 	a.pm.ReloadPathConfs(merged)
+	api.RefreshCaseHoldsSoon()
 	if a.logger != nil {
 		a.logger.Log(logger.Debug,
 			"[cameras.bridge] applied %d paths (defaults=%d, cameras=%d)",
@@ -251,6 +261,11 @@ func (a *segmentListerAdapter) SweepCamera(ctx context.Context, cameraID string,
 		if !seg.Start.Before(horizon) {
 			continue
 		}
+		// A segment being written, or one a clip or case holds, stays
+		// even past its policy's retention.
+		if recordstore.IsCurrentSegment(seg.Fpath) || segmentIsHeld(seg.Fpath) {
+			continue
+		}
 		if err := os.Remove(seg.Fpath); err != nil && !os.IsNotExist(err) {
 			if a.logger != nil {
 				a.logger.Log(logger.Warn,
@@ -261,6 +276,144 @@ func (a *segmentListerAdapter) SweepCamera(ctx context.Context, cameraID string,
 		removed++
 	}
 	return removed, nil
+}
+
+// segmentIsHeld reports whether a clip or case item holds a segment
+// file, by asking the predicate the api package registers with the
+// record cleaner. Every path that deletes segments must ask it.
+func segmentIsHeld(segmentPath string) bool {
+	pinned := recordcleaner.SegmentPinPredicate
+	return pinned != nil && pinned(segmentPath)
+}
+
+// Disk-full cleanup settings (system_settings keys) and their defaults.
+const (
+	settingPressureEnabled   = "storage_pressure_enabled"
+	settingPressureMinFreeGB = "storage_pressure_min_free_gb"
+	settingPressureMinKeepH  = "storage_pressure_min_keep_hours"
+
+	defaultPressureMinFreeGB = 10
+	defaultPressureMinKeepH  = 1
+)
+
+// newPressureSweeper builds the disk-full cleanup: settings come from
+// system_settings on every pass, holds from segmentIsHeld, and each
+// cleanup is written to the audit log (through audit) and to the
+// storage_pressure_last_* settings the client shows.
+func newPressureSweeper(
+	st *store.Store,
+	pathConfs func() map[string]*conf.Path,
+	audit func(action, resourceKind, resourceID string, attrs map[string]string),
+	log logger.Writer,
+) *retention.PressureSweeper {
+	return &retention.PressureSweeper{
+		PathConfs: pathConfs,
+		Config: func(ctx context.Context) retention.PressureConfig {
+			enabled, _ := st.SystemSettings.GetBool(ctx, settingPressureEnabled, true)
+			gb, _ := st.SystemSettings.GetInt(ctx, settingPressureMinFreeGB, defaultPressureMinFreeGB)
+			keep, _ := st.SystemSettings.GetInt(ctx, settingPressureMinKeepH, defaultPressureMinKeepH)
+			if gb < 0 {
+				gb = 0
+			}
+			if keep < 0 {
+				keep = 0
+			}
+			return retention.PressureConfig{
+				Enabled:      enabled,
+				MinFreeBytes: int64(gb) << 30,
+				MinKeep:      time.Duration(keep) * time.Hour,
+			}
+		},
+		Pinned: segmentIsHeld,
+		Report: func(ctx context.Context, res retention.PressureResult) {
+			_ = st.SystemSettings.UpsertMany(ctx, map[string]string{
+				"storage_pressure_last_run_at":           time.Now().UTC().Format(time.RFC3339),
+				"storage_pressure_last_volume":           res.MountPath,
+				"storage_pressure_last_removed_segments": strconv.Itoa(res.SegmentsRemoved),
+				"storage_pressure_last_freed_bytes":      strconv.FormatInt(res.BytesFreed, 10),
+				"storage_pressure_last_still_low":        strconv.FormatBool(res.StillLow),
+			}, "")
+			attrs := map[string]string{
+				"mount_path":       res.MountPath,
+				"segments_removed": strconv.Itoa(res.SegmentsRemoved),
+				"bytes_freed":      strconv.FormatInt(res.BytesFreed, 10),
+				"still_low":        strconv.FormatBool(res.StillLow),
+			}
+			if !res.OldestKept.IsZero() {
+				attrs["oldest_kept"] = res.OldestKept.UTC().Format(time.RFC3339)
+			}
+			volumeID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("storage-volume|"+res.MountPath)).String()
+			audit("storage.pressure_cleanup", "storage_volume", volumeID, attrs)
+		},
+		Logger: log,
+	}
+}
+
+// settingKeepInteresting is the switch "Keep interesting footage
+// longer" (system_settings key). It is off unless it is exactly "true".
+const settingKeepInteresting = "retention_keep_interesting"
+
+// keepInteresting reads the switch; an error or a value that is not a boolean is off.
+func keepInteresting(st *store.Store) func(ctx context.Context) bool {
+	return func(ctx context.Context) bool {
+		if st == nil || st.SystemSettings == nil {
+			return false
+		}
+		s, err := st.SystemSettings.Get(ctx, settingKeepInteresting)
+		return err == nil && s != nil && s.Value == "true"
+	}
+}
+
+// newTierSweeper builds the tier pass: the switch, holds from segmentIsHeld, and after a
+// pass that removed something the retention_tiers_last_* settings and one audit entry.
+func newTierSweeper(
+	st *store.Store,
+	pathConfs func() map[string]*conf.Path,
+	audit func(action, resourceKind, resourceID string, attrs map[string]string),
+	log logger.Writer,
+) *retention.TierSweeper {
+	return &retention.TierSweeper{
+		Cameras:   st.Cameras,
+		Policies:  st.RecordingPolicies,
+		Footage:   st.Footage,
+		PathConfs: pathConfs,
+		Enabled:   keepInteresting(st),
+		Pinned:    segmentIsHeld,
+		Report: func(ctx context.Context, res retention.TierResult) {
+			removed := res.QuietRemoved + res.MotionRemoved
+			_ = st.SystemSettings.UpsertMany(ctx, map[string]string{
+				"retention_tiers_last_run_at":           time.Now().UTC().Format(time.RFC3339),
+				"retention_tiers_last_removed_segments": strconv.Itoa(removed),
+				"retention_tiers_last_freed_bytes":      strconv.FormatInt(res.BytesFreed, 10),
+			}, "")
+			if audit != nil {
+				audit("storage.tier_cleanup", "system", "", map[string]string{
+					"quiet_removed":  strconv.Itoa(res.QuietRemoved),
+					"motion_removed": strconv.Itoa(res.MotionRemoved),
+					"bytes_freed":    strconv.FormatInt(res.BytesFreed, 10),
+				})
+			}
+		},
+		Logger: log,
+	}
+}
+
+// pressureTiers is what the disk-full cleanup asks for the footage to
+// take first: nothing while the switch is off or when the records
+// cannot be read, otherwise the final records with nothing or only
+// movement in them that ended at least retention.TierFloor ago.
+func pressureTiers(st *store.Store) func(ctx context.Context) map[string]int {
+	enabled := keepInteresting(st)
+	return func(ctx context.Context) map[string]int {
+		if !enabled(ctx) || st.Footage == nil {
+			return nil
+		}
+		ranks, err := st.Footage.Ranks(ctx, time.Now().Add(-retention.TierFloor))
+		if err != nil {
+			return nil
+		}
+		return ranks
+	}
 }
 
 // Compile-time interface satisfaction checks. Catch signature drift at
@@ -297,24 +450,38 @@ func makeSignedURL(apiAddr string, signer *mediasign.Signer) signURLFn {
 		if signer == nil {
 			return ""
 		}
-		host, port, err := net.SplitHostPort(apiAddr)
-		if err != nil {
-			host = ""
-			port = "9997"
-		}
-		if host == "" {
-			host = "localhost"
-		}
 		path := fmt.Sprintf("/v1/media/snapshots/%s/%s", eventID, kind)
 		exp, sig := signer.Sign(path, 24*time.Hour)
 		base := url.URL{
 			Scheme:   "https",
-			Host:     net.JoinHostPort(host, port),
+			Host:     apiHostPort(apiAddr),
 			Path:     path,
 			RawQuery: fmt.Sprintf("exp=%d&sig=%s", exp, sig),
 		}
 		return base.String()
 	}
+}
+
+// apiHostPort turns the API listen address into the host:port used in
+// links the recorder hands out. A listen address without a host (":9997")
+// has no name anyone else could use, so it becomes localhost.
+func apiHostPort(apiAddr string) string {
+	host, port, err := net.SplitHostPort(apiAddr)
+	if err != nil {
+		host = ""
+		port = "9997"
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	return net.JoinHostPort(host, port)
+}
+
+// apiBaseURL is where the web client is served when the operator has
+// not set the external_url setting: the same address the signed media
+// links use. Links in case notifications fall back to it.
+func apiBaseURL(apiAddr string) string {
+	return (&url.URL{Scheme: "https", Host: apiHostPort(apiAddr)}).String()
 }
 
 // getSiteName looks up the site_name system_setting, falling back to

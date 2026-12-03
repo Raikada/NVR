@@ -1087,3 +1087,291 @@ endpoint was added (console-polish slice, 2026-10-15). The same slice
 fixed `GET /v1/recordings/:id/playback` to return the relative
 `/playback/get?...` URL (it previously emitted `scheme://:9996/get`
 with an empty hostname, unusable by any client).
+
+### D22. Audit actor kind `ai` and the viewing actions
+
+`AuditLogEntry.actor_kind` accepts `ai` (an AI operator; `actor_id`
+is `<task>:<model>`, attribute `on_behalf_of` names the user or
+`auto`), and the recorder emits `live.viewed`, `recording.viewed` and
+`frames.accessed` for people and AI alike, folded into sessions.
+Neither the actor kind nor the actions are in the canonical model or
+ADR 0006 D7's action vocabulary. Decided in
+[`adr/0001-extensions-ai-cases.md`](adr/0001-extensions-ai-cases.md)
+§3 because the platform docs were not available; move there.
+
+### D23. `/v1/audit/summary`, `/anomalies`, `/verify` and new `/v1/audit` filters
+
+Three read-only endpoints under `audit.read` and three new filters
+(`source_ip`, `resource_id`, `correlation_id`, plus `kind=prefix.*`).
+Additive. The reply shapes are `defs.AuditSummary`,
+`defs.AuditAnomalies`, `defs.AuditChainVerification`; they have no
+canonical counterpart.
+
+### D24. Disk-full cleanup and its settings
+
+`storage_pressure_enabled`, `storage_pressure_min_free_gb`,
+`storage_pressure_min_keep_hours` on `/v1/system/settings`, the
+read-only `storage_pressure_last_*` keys, and the
+`storage.pressure_cleanup` audit action. The canonical
+`RecordingPolicy` describes retention by age only; removal for lack
+of space is recorder behaviour the platform model does not describe.
+
+### D25. The audit log on disk has an anchor file
+
+ADR 0006 D6 left "compaction, then restart" open (a sealing record
+was proposed). The recorder instead writes `audit-chain.log.anchor`
+at each compaction, naming the hash the first surviving record links
+to and the chain head. A reader of an exported chain cannot check
+the dropped prefix either way; the anchor only lets the recorder tell
+a compacted log from a truncated one.
+
+### D26. `/v1/cameras/{id}/frames` and `/contact-sheet`
+
+Decoded stills from recordings, under `recording.playback`, logged as
+`frames.accessed`. Additive; the shapes are `defs.FrameSequence` and
+`defs.ContactSheet` and have no canonical counterpart.
+
+### D27. `/v1/extensions`
+
+The registry of optional features, each with a switch, a settings
+schema, requirements and status (`defs.Extension`). The platform model
+has no such entity; settings there are flat keys. Additive, with audit
+actions `extension.enabled`, `extension.disabled`,
+`extension.configured`.
+
+### D28. `/v1/ai/connections` and `/v1/ai/chat`
+
+Provider connections (`defs.AIConnection`, key write-only) and the
+assistant's streamed chat (`defs.AIChatEvent` over server-sent events).
+Additive. New audit actions: `ai.connection.added`, `.replaced`,
+`.removed`, `ai.session.started`, `.ended`, `ai.tool.called`; tool
+calls carry actor kind `ai`. The assistant's settings are a
+connection, a model and an effort. The recorder keeps no price,
+cost or spending figure for AI calls (ADR 0001 decision 9).
+
+A connection's `provider` is one of eight fixed choices, listed by
+`GET /v1/ai/providers` (`defs.AIProviderPreset`): `anthropic`,
+`openai`, `gemini`, `deepseek`, `openrouter`, `ollama`, `lmstudio`
+and `other`. All but `anthropic` are spoken to with the OpenAI chat
+completions protocol. The first five have a fixed address and need a
+key; the last three take the address of a server (`base_url`) and
+the key is optional. `AIConnection.default_model` is the model the
+assistant uses on that connection until one is chosen; it is picked
+when the connection is added, from the models the provider lists,
+and the assistant's `model` setting has no default of its own. The
+platform model has no provider list and no per-connection model.
+Additive (ADR 0001 decision 13).
+
+`AIConnectionCreate` needs only `provider`; `api_key` may be left out
+where the provider says `key_optional`, and `key_last4` is then empty.
+`base_url` is stored with a scheme and, for a server of the owner's
+own, with `/v1` when no path was given. `local` is the recorder's own
+judgement of the address (a private address, a name with no dot, or
+one ending `.local`, `.lan`, `.home.arpa` or `.internal`). The model
+that scores incidents is also kept per connection, in the database
+only (`ai_connections.triage_model`, migration 0037); it is not on the
+wire. Removing the connection the assistant uses clears the
+assistant's `model` and `connection_id` settings and writes
+`extension.configured`. The `ai_assistant` status can now be
+`needs_setup` with a connection in place, when no model is known, and
+`POST /v1/ai/chat` and `POST /v1/cases/{id}/chat` then answer 409.
+
+### D29. Case and `/v1/cases`
+
+`Case`, `CaseItem`, `CaseExport` and `CaseMessage` (`internal/defs/case.go`)
+are recorder-local entities with no canonical counterpart; the
+platform's Clip covers one camera. New permissions `case.read`,
+`case.write`, `case.export`, `case.delete`, and audit actions
+`case.created`, `.item_added`, `.item_removed`, `.exported`, `.closed`,
+`.reopened`, `.deleted` and `ai.case.updated`. `DELETE
+/v1/recordings/{id}` and `/v1/recording-segments/{id}` now answer 409
+when a clip or case holds the footage. See ADR 0001 decision 7.
+
+### D30. Auto investigations: `/v1/ai/incidents`, case review, case notifications
+
+All additive and recorder-local; see ADR 0001 decision 8.
+
+- `AIIncident` (`internal/defs/auto_investigations.go`) and
+  `GET /v1/ai/incidents` under `case.read`: the log of incidents the
+  recorder scored. No canonical counterpart.
+- `Case` gains `origin`, `review`, `reviewed_by`, `reviewed_at`,
+  `score` and `category`; `GET /v1/cases` gains the `review` filter;
+  `POST /v1/cases/{id}/review` under `case.write`.
+- New audit actions `ai.triage.scored`, `ai.case.opened`,
+  `case.confirmed`, `case.dismissed`. The AI actor ids are
+  `triage:<model>` and `investigation:<model>`, acting on behalf of
+  `auto`.
+- Notifications about a case: webhook schema `raikada.case.v1` with
+  `X-Raikada-Event: case.needs_review`, sent to every enabled target
+  without going through subscriptions. `case.needs_review` is the
+  only type; the unused `case.alert` was removed. Rows of
+  `/v1/notification-outbox` gain `kind` (`event` or `case`) and
+  `case_id`. The platform's notification model covers events only.
+- New system setting `external_url`, the address links in those
+  notifications are built from.
+- The `auto_investigations` extension has one setting, `notify`.
+
+### D31. The assistant's camera tools, `camera.output`, and the guard audit actions
+
+Recorder-local; see ADR 0001 decision 10. No route is added.
+
+- The assistant gains tools that act on a camera: `look_live`,
+  `move_camera`, `sound_siren`, `set_light`, and a fifth, `speak`
+  (see D33 for it, its `talk` event with source `ai` and its audit
+  action `ai.camera.spoke`). They run in chat, in a
+  case, in an automatic investigation and after an urgent smart
+  notification, with no setting to switch them off. The platform
+  model has no notion of an AI operator that acts on a device.
+- New permission `camera.output` (operator, administrator, owner):
+  switching a camera's siren or light. ADR 0010 D2's permission list
+  does not have it. Tokens issued before it resolve to viewer until
+  the user signs in again, because a role is matched by its exact
+  scope set.
+- New audit actions, actor kind `ai`, resource kind `camera`:
+  `ai.camera.moved`, `ai.camera.returned`, `ai.siren.sounded`,
+  `ai.siren.stopped`, `ai.light.switched`. `ai.tool.called` gains the
+  attributes `camera` and `result` (`ok`, `unsupported`, `failed`).
+  `frames.accessed` gains the `source` value `ai_live`.
+- What a camera can switch is recorder state (`camera_guard`,
+  `camera_guard_actions`, migration 0036), probed over ONVIF relay
+  outputs or the Amcrest/Dahua call. The canonical Camera and its
+  capabilities do not describe sirens, lights or relay outputs.
+- `POST /v1/cameras/{id}/ptz/move`, `/ptz/home` and
+  `/ptz/presets/{token}/goto` also cancel a return the assistant had
+  planned for that camera. A camera the assistant turns on its own
+  gets a preset named "Raikada return".
+
+### D32. Smart notifications: `/v1/ai/notification-decisions`, `raikada.notification.v1`
+
+All additive and recorder-local; see ADR 0001 decision 11.
+
+- Extension `smart_notifications` (no settings). With it on, an event
+  notification is held until the assistant's model has decided to
+  send it, combine it with others or not send it; with no decision in
+  15 seconds it goes out unchanged. The platform's notification model
+  is subscription, then delivery, with nothing deciding in between.
+- `SmartDecision` and `SmartDecisionList`
+  (`internal/defs/smart_notifications.go`) and
+  `GET /v1/ai/notification-decisions` under `case.read`. No canonical
+  counterpart.
+- A new outgoing body, schema `raikada.notification.v1` with
+  `X-Raikada-Event: notification.smart`: one message for one or more
+  events, with a title and summary written by the model. Ordinary
+  event notifications (`raikada.event.v1`) are unchanged.
+- Rows of `/v1/notification-outbox` gain the `kind` value `smart` and
+  the `state` values `held`, `merged` and `suppressed`.
+- New audit actions `ai.notification.suppressed`, `.grouped`, `.sent`
+  and `.passed`, on resource kinds `event` and `smart_notification`;
+  AI actor id `notifications:<model>`, acting on behalf of `auto`.
+- Tables `smart_notifications` and `smart_notification_decisions`
+  (migration 0036).
+
+### D33. Model library, local detection, the assistant's voice
+
+All additive and recorder-local; see ADR 0001 decisions 10 and 14.
+
+- `Model` and `ModelList` (`internal/defs/models.go`) and the routes
+  `GET /v1/models`, `POST /v1/models/{id}/install` and
+  `DELETE /v1/models/{id}` under the system settings permissions. A
+  Model is an entry of the recorder's own library of downloads (a
+  runtime, a detector, a voice). It is recorder-local and not a
+  canonical entity: it has no tenant, no site and no id beyond its
+  fixed name, and the list is compiled into the recorder.
+- Extension `local_detection` (section `detection`, no settings).
+  With it on the recorder raises `person`, `vehicle` and `animal`
+  events with source `local_detection`. Their payload is
+  `LocalDetectionPayload`, made of `DetectedObject`
+  (`internal/defs/detection.go`); `LocalDetections`, of the same
+  objects, is what smart notifications are given with an event. The
+  canonical event model has no detections, boxes or tracks.
+- Snapshot kind `best` beside `full`, `thumb` and `audio`:
+  `GET /v1/media/snapshots/{event_id}/best`, and `best_snapshot_url`
+  on the event object the recorder serves. It is the best picture
+  local detection got of the object the event is about. The event
+  list's `source` filter takes `local_detection`.
+- `talk` events with source `ai`: words the assistant said through a
+  camera with its `speak` tool, with the payload
+  `{by, actor, text, duration_ms, audio}`. Until now a `talk` event
+  was always a person's.
+- A fifth assistant tool that acts on a camera, `speak`, under the
+  existing `camera.talk` permission. `list_cameras` gains the `can`
+  value `speak`.
+- New audit actions: `model.installed` and `model.removed` on
+  resource kind `model` (actor a person, `system` / `recorder` for
+  Local detection, or the AI actor for `speak`; attributes `model`,
+  `version`, `source`, `sha256`, `bytes`, `for`, `error`), and
+  `ai.camera.spoke` on resource kind `camera` (actor kind `ai`;
+  attributes `text`, `chars`, `duration_ms`, `via`, `voice`,
+  `audio_kept`, `event_id`, `on_behalf_of`, and `error` with outcome
+  `failure`). The words spoken are in the log on purpose.
+  `ai.tool.called` gains the `result` values `busy` and `setting_up`
+  for `speak`.
+- The design spec asked for detection to be "throttled when segment
+  writes fall behind". That is not built: it needs a hook in the
+  recording code, which this work may not change. Instead the
+  detection worker is a separate process at low priority, uses at
+  most half the processor threads (4 at most), and skips pictures
+  when it cannot keep up; the camera reader never waits for it.
+- Also against the spec, by the owner's decision: the library is four
+  built-in entries with no browsing, upload or remote index;
+  detection has no per-camera assignment, zones or thresholds; no
+  spend or usage is shown anywhere.
+- Left as it was: `internal/motion/local_detector.go`. Local motion
+  does not drive recording; the worker's motion gate only decides
+  when to run the detector.
+- No migration: nothing of this is in the database. Models are files
+  under `<identityDir>/models`.
+
+### D34. Footage notes: `/v1/footage/search`, `retention_keep_interesting`
+
+All additive and recorder-local; see ADR 0001 decision 15.
+
+- `FootageMatch`, `FootageCount`, `FootageMoment` and
+  `FootageSearchResult` (`internal/defs/footage.go`) and the route
+  `GET /v1/footage/search` under `recording.playback`. A FootageMatch
+  is what the recorder noted about one `RecordingSegment`: movement,
+  objects, events, moments and a written description. It refers to
+  the segment by `segment_id`, the canonical entity's id, and does
+  not redefine it or add fields to it; the segment's file path is
+  not on the wire. The record behind it (`footage_segments`,
+  `footage_minutes`, `footage_fts` in the recorder's database) is
+  recorder-local and has no canonical counterpart. Whether the notes
+  belong on the canonical `RecordingSegment`, or in an entity of
+  their own, is a platform decision; the platform docs are not on
+  this machine, so this is recorded here for when they are.
+- System setting `retention_keep_interesting` (`true` or `false`) and
+  the read-only `retention_tiers_last_run_at`,
+  `retention_tiers_last_removed_segments` and
+  `retention_tiers_last_freed_bytes`. With the switch on, footage
+  classed `quiet` or `motion` is pruned before
+  `RecordingPolicy.retention_duration` is up. The policy's retention
+  stays the longest any footage is kept; the tiers only shorten it,
+  by fixed fractions, for footage with nothing in it. The canonical
+  `RecordingPolicy` has one retention and no tiers.
+- New audit action `storage.tier_cleanup` on resource kind `system`
+  (attributes `quiet_removed`, `motion_removed`, `bytes_freed`).
+- AI task `footage`: `ai.session.started` / `ai.session.ended` with
+  actor `footage:<model>` and attributes `camera`, `from`, `to`, and
+  `frames.accessed` by the same actor with source
+  `ai_footage_description`. The actions are the existing ones (D22,
+  D28).
+- A new assistant tool that reads, `search_footage`, under
+  `recording.playback`. It runs the same query as the route. What it
+  hands the model is not the wire shape: times are in the recorder's
+  time zone, counts are text ("person ×3"), the movement number is
+  `movement_percent` and is left out when the stretch was not
+  watched, and `described` is true or false. Its `ai.tool.called`
+  entry carries `camera`, `from`, `to`, `kind`, `min_motion` and the
+  first 80 characters of `words`.
+- The audit anomaly `retention_changed_before_removal` now also
+  counts a change of `retention_keep_interesting` as a retention
+  change and `storage.tier_cleanup` as a removal. The anomaly kind
+  and its shape are unchanged.
+- Migration 0038 adds the three tables and the setting, off. Going
+  down drops them and the four settings; no other table is touched.
+- No Go module and no npm package was added.
+- The design spec asked for search by CLIP embeddings and motion
+  search in a region with heatmaps. Built instead, by the step's
+  brief and the owner's rule of fewest settings: descriptions written
+  by the assistant's model, searched with SQLite FTS5; no region
+  search; no switch, limit or usage figure for descriptions.

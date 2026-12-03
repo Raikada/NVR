@@ -293,23 +293,9 @@ func TestAuditDiskBuffer_Compaction_DropsOldEntries(t *testing.T) {
 	require.Equal(t, snap[0].EntryHash, snap[1].PrevHash,
 		"survivors' chain link must be intact post-compaction")
 
-	// NOTE on post-compaction reopen: the surviving first entry's
-	// prev_hash references a dropped predecessor (the last old
-	// entry), so recover()'s "first prev_hash must equal
-	// ZeroPrevHash" check would flag this as a chain break. That is
-	// the documented limitation: post-compaction, the disk log is
-	// internally chain-consistent but a fresh recovery cannot
-	// distinguish a legitimate compacted-tail from a forged first
-	// entry without a sealing-record (a "chain.compacted" entry
-	// re-anchoring the chain to ZeroPrevHash). The sealing-record
-	// design is queued as ADR 0006 follow-up work; this commit
-	// implements the disk-backed buffer's primary contract
-	// (durability across restart, corruption detection, retention
-	// drop) and leaves compaction-with-recovery as a separate
-	// concern. Compaction in production today is therefore safe
-	// when the buffer stays open across the call (the in-memory
-	// ring and disk handle are rebuilt internally); restart-after-
-	// compaction needs the sealing-record layer.
+	// Reopening a compacted log is covered by
+	// TestAuditDiskBuffer_ReopensAfterCompaction: the anchor file
+	// Compact writes names what the first surviving record links to.
 }
 
 // TestAuditDiskBuffer_Degraded_AtThreshold verifies IsDegraded flips

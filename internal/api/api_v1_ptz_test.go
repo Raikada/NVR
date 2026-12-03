@@ -38,7 +38,15 @@ func (r *recordingPTZ) ContinuousMove(_ ctxpkg.Context, profile string, x, y, z 
 	r.note("move:" + profile)
 	return nil
 }
-func (r *recordingPTZ) Stop(_ ctxpkg.Context, profile string) error { r.note("stop:" + profile); return nil }
+
+func (r *recordingPTZ) ContinuousMoveFor(_ ctxpkg.Context, profile string, x, y, z float64, _ time.Duration) error {
+	r.note("movefor:" + profile)
+	return nil
+}
+func (r *recordingPTZ) Stop(_ ctxpkg.Context, profile string) error {
+	r.note("stop:" + profile)
+	return nil
+}
 func (r *recordingPTZ) GotoHome(_ ctxpkg.Context, profile string) error {
 	r.note("home:" + profile)
 	return nil
@@ -54,6 +62,11 @@ func (r *recordingPTZ) GotoPreset(_ ctxpkg.Context, profile, preset string) erro
 func (r *recordingPTZ) SetPreset(_ ctxpkg.Context, profile, name string) (string, error) {
 	r.note("set:" + name)
 	return "P9", nil
+}
+
+func (r *recordingPTZ) SetPresetAt(_ ctxpkg.Context, profile, preset, name string) (string, error) {
+	r.note("setat:" + preset + ":" + name)
+	return preset, nil
 }
 
 func newPTZHarness(t *testing.T) (*httptestServerShim, *store.Store, *recordingPTZ, *recordingPTZ) {

@@ -6,23 +6,26 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"image"
 	"image/jpeg"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 
+	ctxpkg "context"
+	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/mediasign"
 	"github.com/bluenviron/mediamtx/internal/store"
 	"github.com/bluenviron/mediamtx/internal/test"
-	ctxpkg "context"
 )
 
 type sp4Harness struct {
@@ -165,6 +168,98 @@ func TestEventsListCarriesSignedSnapshotURLs(t *testing.T) {
 	got2 := make([]byte, len(body))
 	n, _ := res2.Body.Read(got2)
 	require.Equal(t, body[:n], got2[:n])
+}
+
+// The best picture local detection kept is served like the other
+// snapshots, and an event names it only when it has one.
+func TestEventsCarryTheBestSnapshot(t *testing.T) {
+	h := newSP4Harness(t)
+	h.insertCamera(t, "cam-a", "cama")
+	h.insertEvent(t, "ev-best", "cam-a", "person", time.Now().UTC())
+	h.insertEvent(t, "ev-plain", "cam-a", "person", time.Now().UTC())
+
+	jpg := testJPEGBytes(t, 64, 48)
+	bestPath := filepath.Join(h.dir, "ev-best-best.jpg")
+	require.NoError(t, os.WriteFile(bestPath, jpg, 0o644))
+	require.NoError(t, h.st.EventSnapshots.Insert(ctxpkg.Background(), &store.EventSnapshot{
+		EventID: "ev-best", Kind: "best", Width: 64, Height: 48,
+		Path: bestPath, SizeBytes: int64(len(jpg)), FetchedAt: time.Now().UTC(),
+	}))
+
+	get := func(id string) map[string]any {
+		res, err := http.Get(h.srv.URL + "/v1/events/" + id)
+		require.NoError(t, err)
+		defer res.Body.Close()
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		var got map[string]any
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&got))
+		return got
+	}
+	got := get("ev-best")
+	url, _ := got["best_snapshot_url"].(string)
+	require.Contains(t, url, "/v1/media/snapshots/ev-best/best?")
+	require.Contains(t, url, "sig=")
+	require.NotContains(t, got, "snapshot_url", "it has no full picture")
+
+	_, has := get("ev-plain")["best_snapshot_url"]
+	require.False(t, has, "an event without the row does not name a best picture")
+
+	// The list carries it too.
+	res, err := http.Get(h.srv.URL + "/v1/events")
+	require.NoError(t, err)
+	defer res.Body.Close()
+	var list struct {
+		Items []map[string]any `json:"items"`
+	}
+	require.NoError(t, json.NewDecoder(res.Body).Decode(&list))
+	named := 0
+	for _, it := range list.Items {
+		if _, ok := it["best_snapshot_url"]; ok {
+			named++
+			require.Equal(t, "ev-best", it["id"])
+		}
+	}
+	require.Equal(t, 1, named)
+
+	// The signed address serves the picture.
+	res2, err := http.Get(h.srv.URL + url)
+	require.NoError(t, err)
+	defer res2.Body.Close()
+	require.Equal(t, http.StatusOK, res2.StatusCode)
+	served, err := io.ReadAll(res2.Body)
+	require.NoError(t, err)
+	require.Equal(t, jpg, served)
+
+	// Its signature is for this kind only, and it is checked.
+	res3, err := http.Get(h.srv.URL + strings.Replace(url, "/best?", "/full?", 1))
+	require.NoError(t, err)
+	defer res3.Body.Close()
+	require.Equal(t, http.StatusForbidden, res3.StatusCode)
+	res4, err := http.Get(h.srv.URL + fmt.Sprintf("/v1/media/snapshots/ev-best/best?exp=%d&sig=deadbeef", time.Now().Add(time.Hour).Unix()))
+	require.NoError(t, err)
+	defer res4.Body.Close()
+	require.Equal(t, http.StatusForbidden, res4.StatusCode)
+
+	// A signed address for an event without the picture is a 404.
+	path := "/v1/media/snapshots/ev-plain/best"
+	res5, err := http.Get(h.srv.URL + h.a.signedMediaURL(path))
+	require.NoError(t, err)
+	defer res5.Body.Close()
+	require.Equal(t, http.StatusNotFound, res5.StatusCode)
+}
+
+// A kind that is not one of the four is refused before anything else.
+func TestMediaSnapshotUnknownKind(t *testing.T) {
+	h := newSP4Harness(t)
+	for _, kind := range []string{"clip", "BEST", "best.jpg"} {
+		res, err := http.Get(h.srv.URL + h.a.signedMediaURL("/v1/media/snapshots/ev-x/"+kind))
+		require.NoError(t, err)
+		var e defs.APIError
+		require.NoError(t, json.NewDecoder(res.Body).Decode(&e))
+		res.Body.Close()
+		require.Equal(t, http.StatusBadRequest, res.StatusCode, kind)
+		require.Equal(t, "kind must be full, thumb, best or audio", e.Error)
+	}
 }
 
 func TestMediaSnapshotRejectsBadSignature(t *testing.T) {
