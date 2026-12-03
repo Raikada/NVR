@@ -584,7 +584,7 @@ func (s *Service) passCamera(ctx context.Context, cam *store.Camera, confs map[s
 			rec.Class = store.FootageUnknown
 		}
 		// Only footage that is more than motion waits for a description:
-		// a moving person, vehicle or animal, or an event that is more
+		// a moving person, vehicle, animal, bag, knife or bat, or an event that is more
 		// than motion and that the assistant did not make itself. The
 		// class above is for retention and is not changed by this.
 		elevated := 0

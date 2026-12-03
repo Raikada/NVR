@@ -22,6 +22,22 @@ type Event struct {
 	AcknowledgedAt time.Time // zero if not acknowledged
 	AcknowledgedBy string    // empty if not acknowledged
 	ExpiresAt      time.Time
+	// Label is the specific thing the event is about ("dog", "backpack");
+	// empty when the type says it all.
+	Label string
+	// LastAt is the recorder's clock of the latest report that joined the
+	// event; zero when it stands for one report.
+	LastAt time.Time
+	// Reports is how many reports the event stands for. Insert stores 0 as 1.
+	Reports int
+	// StepsJSON is the event's trail, a []defs.EventStep, oldest first;
+	// empty on rows from before the trail existed.
+	StepsJSON string
+	// AssistantJSON is a defs.EventAssistant; empty while the assistant
+	// has not judged the event.
+	AssistantJSON string
+	// UpdatedAt is zero when the row never changed after it was stored.
+	UpdatedAt time.Time
 }
 
 // ListEventsFilter is the filter struct for EventsRepo.List.
@@ -29,6 +45,7 @@ type ListEventsFilter struct {
 	CameraIDs []string  // empty = any
 	TypeIDs   []string  // empty = any
 	Sources   []string  // empty = any
+	Labels    []string  // exact labels ("dog", "backpack"); empty = any
 	From      time.Time // zero = unbounded
 	To        time.Time // zero = unbounded
 	MinSev    string    // empty = any
@@ -58,20 +75,178 @@ func (r *EventsRepo) Insert(ctx context.Context, e *Event) error {
 	if e.AcknowledgedBy != "" {
 		ackBy = e.AcknowledgedBy
 	}
+	reports := e.Reports
+	if reports <= 0 {
+		reports = 1
+	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO events (
 			id, camera_id, type_id, source, occurred_at, received_at,
 			severity, payload_json, region_json,
-			acknowledged_at, acknowledged_by, expires_at
+			acknowledged_at, acknowledged_by, expires_at,
+			label, steps_json, reports
 		)
-		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?,
+		        NULLIF(?, ''), NULLIF(?, ''), ?)
 	`,
 		e.ID, e.CameraID, e.TypeID, e.Source,
 		FormatTime(e.OccurredAt), FormatTime(e.ReceivedAt),
 		e.Severity, e.PayloadJSON, e.RegionJSON,
 		ackAt, ackBy, FormatTime(e.ExpiresAt),
+		e.Label, e.StepsJSON, reports,
 	)
 	return err
+}
+
+// OpenSightings returns a camera's events of the given types whose latest
+// report (COALESCE(last_at, received_at)) is at or after since, oldest
+// first, at most 50.
+func (r *EventsRepo) OpenSightings(ctx context.Context, cameraID string, typeIDs []string, since time.Time) ([]*Event, error) {
+	if len(typeIDs) == 0 {
+		return nil, nil
+	}
+	args := []any{cameraID}
+	for _, id := range typeIDs {
+		args = append(args, id)
+	}
+	args = append(args, FormatTime(since))
+	// The 50 latest, then turned round so the oldest comes first.
+	rows, err := r.db.QueryContext(ctx, eventSelect+`
+		WHERE camera_id = ? AND type_id IN (`+placeholders(len(typeIDs))+`)
+		  AND COALESCE(last_at, received_at) >= ?
+		ORDER BY received_at DESC, id DESC LIMIT 50`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Event
+	for rows.Next() {
+		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+// EventJoin is what one more report changes on a stored event.
+type EventJoin struct {
+	ID        string
+	At        time.Time // the report's time on the recorder's clock; last_at becomes the later of the two
+	StepsJSON string    // the whole trail after the join
+	// From is the report's own time when that is on the recorder's clock
+	// and earlier than At (local detection's picture time); zero otherwise.
+	// The event's stretch then starts there for the footage records
+	// (first_at). occurred_at and received_at never change.
+	From time.Time
+	// Label is stored when the event has none yet, and always on an upgrade ("" leaves it).
+	Label string
+	// Upgrade: when TypeID is set and the event is still plain motion,
+	// type_id, source and payload_json are replaced and expires_at becomes the later of what is stored and ExpiresAt.
+	TypeID, Source, PayloadJSON string
+	ExpiresAt                   time.Time
+}
+
+// ErrEventNamed is returned by Join for an upgrade of an event that is no
+// longer plain motion: it already names a thing, and a named event never
+// changes kind. Nothing was changed.
+var ErrEventNamed = errors.New("the event already names a thing")
+
+// Join applies it in one UPDATE (reports = reports + 1, updated_at = now)
+// that also returns the row as stored, so there is no second read that
+// could fail after the change was made. ErrEventNotFound when the event
+// is gone. An upgrade applies only to a plain motion event; for any other
+// stored type nothing changes and the error is ErrEventNamed.
+//
+// last_at becomes the later of the report's time and the latest time the
+// row already has (last_at, or received_at while it stands for one
+// report), so it never moves back. first_at becomes j.From when that is
+// earlier than where the event's stretch starts now (first_at, or
+// received_at).
+func (r *EventsRepo) Join(ctx context.Context, j EventJoin) (*Event, error) {
+	at := FormatTime(j.At)
+	upgrade := 0
+	expires := ""
+	if j.TypeID != "" {
+		upgrade = 1
+		if !j.ExpiresAt.IsZero() {
+			expires = FormatTime(j.ExpiresAt)
+		}
+	}
+	from := ""
+	if !j.From.IsZero() {
+		from = FormatTime(j.From)
+	}
+	row := r.db.QueryRowContext(ctx, `
+		UPDATE events SET
+			reports = reports + 1,
+			updated_at = ?,
+			last_at = CASE WHEN COALESCE(last_at, received_at) > ? THEN COALESCE(last_at, received_at) ELSE ? END,
+			first_at = CASE WHEN ? <> '' AND ? < COALESCE(first_at, received_at) THEN ? ELSE first_at END,
+			steps_json = NULLIF(?, ''),
+			label = CASE WHEN ? = 1 THEN COALESCE(NULLIF(?, ''), label)
+			             ELSE COALESCE(label, NULLIF(?, '')) END,
+			type_id = CASE WHEN ? = 1 THEN ? ELSE type_id END,
+			source = CASE WHEN ? = 1 THEN ? ELSE source END,
+			payload_json = CASE WHEN ? = 1 THEN NULLIF(?, '') ELSE payload_json END,
+			expires_at = CASE WHEN ? <> '' AND expires_at < ? THEN ? ELSE expires_at END
+		WHERE id = ? AND (? = 0 OR type_id = ?)
+		RETURNING `+eventRowColumns,
+		Now(),
+		at, at,
+		from, from, from,
+		j.StepsJSON,
+		upgrade, j.Label, j.Label,
+		upgrade, j.TypeID,
+		upgrade, j.Source,
+		upgrade, j.PayloadJSON,
+		expires, expires, expires,
+		j.ID, upgrade, FootageMotionEventType,
+	)
+	e, err := scanEvent(row)
+	if err == nil {
+		return e, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if upgrade == 0 {
+		return nil, ErrEventNotFound
+	}
+	// Nothing matched: the event is gone, or it is not motion any more.
+	if _, err := r.GetByID(ctx, j.ID); err != nil {
+		return nil, err
+	}
+	return nil, ErrEventNamed
+}
+
+// SetAssistant stores the assistant's judgement ("" leaves what is there)
+// and the trail, sets updated_at, and returns the row. ErrEventNotFound.
+func (r *EventsRepo) SetAssistant(ctx context.Context, id, assistantJSON, stepsJSON string) (*Event, error) {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE events SET
+			assistant_json = COALESCE(NULLIF(?, ''), assistant_json),
+			steps_json = NULLIF(?, ''),
+			updated_at = ?
+		WHERE id = ?`, assistantJSON, stepsJSON, Now(), id)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrEventNotFound
+	}
+	return r.GetByID(ctx, id)
 }
 
 // GetByID fetches an event by id.
@@ -117,6 +292,12 @@ func (r *EventsRepo) List(ctx context.Context, f ListEventsFilter) ([]*Event, st
 		sb.WriteString(" AND source IN (" + placeholders(len(f.Sources)) + ")")
 		for _, src := range f.Sources {
 			args = append(args, src)
+		}
+	}
+	if len(f.Labels) > 0 {
+		sb.WriteString(" AND label IN (" + placeholders(len(f.Labels)) + ")")
+		for _, l := range f.Labels {
+			args = append(args, l)
 		}
 	}
 	if !f.From.IsZero() {
@@ -231,20 +412,26 @@ func placeholders(n int) string {
 	return strings.TrimRight(strings.Repeat("?,", n), ",")
 }
 
-const eventSelect = `
-SELECT id, camera_id, type_id, source, occurred_at, received_at,
+// eventRowColumns is what scanEvent reads, in its order.
+const eventRowColumns = `id, camera_id, type_id, source, occurred_at, received_at,
        COALESCE(severity, ''), COALESCE(payload_json, ''), COALESCE(region_json, ''),
-       COALESCE(acknowledged_at, ''), COALESCE(acknowledged_by, ''), expires_at
+       COALESCE(acknowledged_at, ''), COALESCE(acknowledged_by, ''), expires_at,
+       COALESCE(label, ''), COALESCE(last_at, ''), reports, COALESCE(steps_json, ''),
+       COALESCE(assistant_json, ''), COALESCE(updated_at, '')`
+
+const eventSelect = `
+SELECT ` + eventRowColumns + `
 FROM events
 `
 
 func scanEvent(row rowScanner) (*Event, error) {
 	var e Event
-	var occurredAt, receivedAt, ackAt, expiresAt string
+	var occurredAt, receivedAt, ackAt, expiresAt, lastAt, updatedAt string
 	if err := row.Scan(
 		&e.ID, &e.CameraID, &e.TypeID, &e.Source, &occurredAt, &receivedAt,
 		&e.Severity, &e.PayloadJSON, &e.RegionJSON,
 		&ackAt, &e.AcknowledgedBy, &expiresAt,
+		&e.Label, &lastAt, &e.Reports, &e.StepsJSON, &e.AssistantJSON, &updatedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -268,6 +455,16 @@ func scanEvent(row rowScanner) (*Event, error) {
 		return nil, err
 	}
 	e.ExpiresAt = t
+	if lastAt != "" {
+		if t, err := ParseTime(lastAt); err == nil {
+			e.LastAt = t
+		}
+	}
+	if updatedAt != "" {
+		if t, err := ParseTime(updatedAt); err == nil {
+			e.UpdatedAt = t
+		}
+	}
 	return &e, nil
 }
 

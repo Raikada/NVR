@@ -12,12 +12,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
 	"github.com/bluenviron/mediamtx/internal/ai"
+	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/labels"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
 
@@ -55,9 +58,9 @@ var smartDecisionSchema = ai.OutputSchema{
 // smartDecisionPrompt is fixed text, so a provider can cache it.
 // Everything about one event goes in the user message. The three and
 // ten minutes it mentions are elevate.Quiet and elevate.Longest.
-const smartDecisionPrompt = `You are the notification filter of Raikada, a network video recorder for a home or small site. Cameras raise events. The owner has chosen which events send a notification, and you are asked about those that report more than motion (a person, a vehicle or an animal, a doorbell press, a line crossing, tampering), one at a time, just before each would go out. A person's phone buzzes for whatever you send, so decide what is worth that.
+const smartDecisionPrompt = `You are the notification filter of Raikada, a network video recorder for a home or small site. Cameras raise events. The owner has chosen which events send a notification, and you are asked about those that report more than motion (a person, a vehicle or an animal, or a bag, a knife or a bat, a doorbell press, a line crossing, tampering), one at a time, just before each would go out. A person's phone buzzes for whatever you send, so decide what is worth that. An event is one occurrence: the camera's own report and what the recorder's detector found are the same event, and your title and summary are stored on it.
 
-What you are given: the recorder's local time; the event (when, which camera, what kind); the camera's snapshot of it when there is one; the results of the recorder's own detection when there are any; the other events of the last few minutes on all cameras that report more than motion; the notifications already sent or still waiting, each with an id and the events it covers; and events you recently decided not to send, with your reasons.
+What you are given: the recorder's local time; the event (when, which camera, what kind, and who reported it); the camera's snapshot of it when there is one; the results of the recorder's own detection when there are any; the other events of the last few minutes on all cameras that report more than motion; the notifications already sent or still waiting, each with an id and the events it covers; and events you recently decided not to send, with your reasons.
 
 Choose one action:
 - "send_now": a notification goes out at once. With "group_id" empty it is a new notification about this event. With the id of a waiting notification, that one is sent now and covers this event too. With the id of a notification that was already sent, a second message goes out that adds to it; do that only when this event makes things more serious than the first message said.
@@ -165,11 +168,57 @@ func parseSmartDecision(raw json.RawMessage, known map[string]string) (smartDeci
 // smartEventLine is one event as the model is told of it: what, where
 // and when, never the event's own payload.
 type smartEventLine struct {
-	ID       string
-	At       time.Time
-	Camera   string // the name a person knows it by
-	Kind     string // the event type's name
+	ID     string
+	At     time.Time
+	Camera string // the name a person knows it by
+	Kind   string // the event type's name
+	// Label is the detector's word for the thing ("dog"); empty when
+	// the type says it all.
+	Label    string
 	Severity string
+}
+
+// what is the event in words: the thing by name with its kind ("Dog
+// (animal)") when the event has a label that says more than its type,
+// otherwise the type's name ("Person", "Doorbell").
+func (l *smartEventLine) what() string {
+	thing := labels.Name(l.Label)
+	if l.Label == "" || strings.EqualFold(thing, l.Kind) {
+		return l.Kind
+	}
+	return thing + " (" + strings.ToLower(l.Kind) + ")"
+}
+
+// smartReportedBy is the "Reported by" line of an event: the camera's
+// and local detection's steps of its trail, in order. It is empty for
+// an event with no such step (one from before events kept a trail).
+func smartReportedBy(steps []defs.EventStep) string {
+	var parts []string
+	for _, s := range steps {
+		var part string
+		switch s.By {
+		case defs.EventByCamera:
+			part = "the camera (" + s.Said
+			if s.Source != "" {
+				part += ", over " + s.Source
+			}
+		case defs.EventByLocalDetection:
+			part = "the recorder's detector (" + s.Said
+			if s.Label != "" && s.Label != s.Said {
+				part += ": " + s.Label
+			}
+			if s.Score > 0 {
+				part += fmt.Sprintf(", %d%% sure", int(math.Round(s.Score*100)))
+			}
+		default:
+			continue
+		}
+		if s.Count > 1 {
+			part += fmt.Sprintf(", %d times", s.Count)
+		}
+		parts = append(parts, part+")")
+	}
+	return strings.Join(parts, "; ")
 }
 
 // smartTextInput is everything the user message is made of.
@@ -177,6 +226,8 @@ type smartTextInput struct {
 	Now   time.Time
 	Loc   *time.Location
 	Event smartEventLine
+	// Steps is the event's trail: who reported it.
+	Steps []defs.EventStep
 	// Detections is what the recorder's own models found; empty when
 	// there is nothing (always, until those models exist).
 	Detections json.RawMessage
@@ -215,11 +266,15 @@ func smartDecisionText(in smartTextInput) string {
 		in.Now.In(loc).Format("Monday 2 January 2006, 15:04:05"), loc.String())
 
 	ev := in.Event
-	fmt.Fprintf(&b, "This event:\n%s on camera %s: %s", ev.At.In(loc).Format(clock), strconv.Quote(ev.Camera), strconv.Quote(ev.Kind))
+	fmt.Fprintf(&b, "This event:\n%s on camera %s: %s", ev.At.In(loc).Format(clock), strconv.Quote(ev.Camera), strconv.Quote(ev.what()))
 	if ev.Severity != "" {
 		fmt.Fprintf(&b, ", severity %s", ev.Severity)
 	}
-	fmt.Fprintf(&b, ", event id %s\n\n", ev.ID)
+	fmt.Fprintf(&b, ", event id %s\n", ev.ID)
+	if by := smartReportedBy(in.Steps); by != "" {
+		fmt.Fprintf(&b, "Reported by: %s\n", by)
+	}
+	b.WriteString("\n")
 
 	if len(in.Detections) > 0 {
 		fmt.Fprintf(&b, "Local detection (data): %s\n\n", string(in.Detections))
@@ -236,7 +291,7 @@ func smartDecisionText(in smartTextInput) string {
 		recent = recent[len(recent)-smartRecentEventsMax:]
 	}
 	for _, r := range recent {
-		fmt.Fprintf(&b, "- %s %s: %s\n", r.At.In(loc).Format(clock), strconv.Quote(r.Camera), strconv.Quote(r.Kind))
+		fmt.Fprintf(&b, "- %s %s: %s\n", r.At.In(loc).Format(clock), strconv.Quote(r.Camera), strconv.Quote(r.what()))
 	}
 	if len(recent) == 0 {
 		b.WriteString("(none)\n")

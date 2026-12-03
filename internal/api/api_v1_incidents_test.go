@@ -42,7 +42,7 @@ func TestIncidentListPagingAndFilters(t *testing.T) {
 		}
 		if st == store.AIIncidentCaseOpened {
 			in.Score, in.Category, in.Reason = &score, "person", "Someone climbed the gate."
-			in.TriageModel, in.Outcome, in.CaseID = "claude-haiku-5-5", "Opened an investigation.", "case-1"
+			in.TriageModel, in.Outcome, in.CaseID = "claude-opus-5-5", "Opened an investigation.", "case-1"
 		}
 		require.NoError(t, env.api.Store.AIIncidents.Insert(ctx, in))
 	}
@@ -66,7 +66,7 @@ func TestIncidentListPagingAndFilters(t *testing.T) {
 	require.Equal(t, 82, *opened.Score)
 	require.Equal(t, "person", opened.Category)
 	require.Equal(t, "Someone climbed the gate.", opened.Reason)
-	require.Equal(t, "claude-haiku-5-5", opened.TriageModel)
+	require.Equal(t, "claude-opus-5-5", opened.TriageModel)
 	require.Equal(t, "Opened an investigation.", opened.Outcome)
 	require.Equal(t, "case-1", opened.CaseID)
 	require.Equal(t, []string{env.cam1}, opened.CameraIDs)

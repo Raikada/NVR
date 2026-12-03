@@ -1,0 +1,44 @@
+// Package api: which model a call to an AI provider uses.
+//
+// The owner chooses one model on the AI assistant card, and the
+// recorder uses that model for everything: a chat, scoring an
+// incident, building a case, deciding about a notification and
+// describing footage. Nothing else in the recorder picks a model.
+package api //nolint:revive
+
+// aiPurpose names what a call to a provider is for.
+type aiPurpose string
+
+const (
+	aiPurposeChat          aiPurpose = "chat"          // a person's conversation, plain or inside a case
+	aiPurposeTriage        aiPurpose = "triage"        // scoring an incident
+	aiPurposeInvestigation aiPurpose = "investigation" // building a case
+	aiPurposeNotification  aiPurpose = "notification"  // deciding about an event, and the guard turn after an urgent one
+	aiPurposeFootage       aiPurpose = "footage"       // describing recorded footage
+)
+
+// aiModelFor is the one place that says which model a provider call
+// uses and how hard it thinks. The model is always the one chosen on
+// the AI assistant card (assistant.Model, already resolved by
+// aiAssistantSettings to the connection's default while none is
+// chosen): the recorder never picks a second model. The effort is the
+// card's, except where a fixed lower effort keeps a background step
+// quick; those are listed here and nowhere else.
+func aiModelFor(purpose aiPurpose, assistant aiSettings) (model, effort string) {
+	switch purpose {
+	case aiPurposeFootage:
+		// One call for every stretch of footage, in the background:
+		// being quick matters more here than thinking long.
+		return assistant.Model, footageDescribeEffort
+	default:
+		return assistant.Model, assistant.Effort
+	}
+}
+
+// aiSettingsFor is the assistant's settings as a call for one purpose
+// uses them: the same connection, with the model and effort
+// aiModelFor gives.
+func aiSettingsFor(purpose aiPurpose, assistant aiSettings) aiSettings {
+	model, effort := aiModelFor(purpose, assistant)
+	return aiSettings{ConnectionID: assistant.ConnectionID, Model: model, Effort: effort}
+}

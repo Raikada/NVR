@@ -51,6 +51,10 @@ func TestEvent(t *testing.T) {
 
 func TestFootage(t *testing.T) {
 	objects := []store.FootageCount{{Label: "person", Count: 1}}
+	noted := []store.FootageCount{
+		{Label: "chair", Kind: "object", Count: 2},
+		{Label: "bottle", Kind: "object", Count: 1},
+	}
 	seg := func(class store.FootageClass, objs []store.FootageCount) *store.FootageSegment {
 		return &store.FootageSegment{Class: class, Objects: objs}
 	}
@@ -68,10 +72,35 @@ func TestFootage(t *testing.T) {
 		{"interesting with elevated events", seg(store.FootageInteresting, nil), 1, true},
 		{"interesting with both", seg(store.FootageInteresting, objects), 4, true},
 		{"interesting only because the assistant spoke", seg(store.FootageInteresting, nil), 0, false},
+		{"interesting with only noted things", seg(store.FootageInteresting, noted), 0, false},
+		{"only noted things and an elevated event", seg(store.FootageInteresting, noted), 1, true},
+		{"noted things and a backpack", seg(store.FootageInteresting, append(noted[:2:2], store.FootageCount{Label: "backpack", Kind: "object", Count: 1})), 0, true},
+		{"an unknown label of kind vehicle", seg(store.FootageInteresting, []store.FootageCount{{Label: "lorry", Kind: "vehicle", Count: 1}}), 0, true},
+		{"an unknown label of kind object", seg(store.FootageInteresting, []store.FootageCount{{Label: "gadget", Kind: "object", Count: 1}}), 0, false},
+		{"an unknown label of no kind", seg(store.FootageInteresting, []store.FootageCount{{Label: "gadget", Count: 1}}), 0, false},
+		{"motion with a backpack", seg(store.FootageMotion, []store.FootageCount{{Label: "backpack", Kind: "object", Count: 1}}), 0, false},
 	} {
 		if got := Footage(c.seg, c.elevated); got != c.want {
 			t.Errorf("%s: Footage = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+func TestRaisingObjects(t *testing.T) {
+	if n := RaisingObjects(nil); n != 0 {
+		t.Errorf("no record: %d", n)
+	}
+	seg := &store.FootageSegment{Objects: []store.FootageCount{
+		{Label: "person", Kind: "person", Count: 3},
+		{Label: "chair", Kind: "object", Count: 2},
+		{Label: "knife", Kind: "object", Count: 1},
+		{Label: "truck", Count: 1},                  // a known label needs no kind
+		{Label: "lorry", Kind: "vehicle", Count: 1}, // unknown label: by its kind
+		{Label: "gadget", Kind: "object", Count: 1},
+		{Label: "tv", Kind: "object", Count: 1},
+	}}
+	if n := RaisingObjects(seg); n != 4 {
+		t.Errorf("RaisingObjects = %d, want 4 (person, knife, truck, lorry)", n)
 	}
 }
 

@@ -43,9 +43,13 @@ type AIIncident struct {
 	EventKinds []string        `json:"event_kinds"`
 	Anomaly    *AuditAnomaly   `json:"anomaly,omitempty"`
 	// Score is absent until triage has run.
-	Score       *int      `json:"score,omitempty"`
-	Category    string    `json:"category,omitempty"`
-	Reason      string    `json:"reason,omitempty"`
+	Score    *int   `json:"score,omitempty"`
+	Category string `json:"category,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+	// TriageModel is the model that scored the incident. It is always
+	// the model chosen on the AI assistant card: the recorder uses one
+	// model for everything. An incident scored by an older version
+	// may name another.
 	TriageModel string    `json:"triage_model,omitempty"`
 	Outcome     string    `json:"outcome,omitempty"`
 	CaseID      string    `json:"case_id,omitempty"`

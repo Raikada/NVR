@@ -125,6 +125,76 @@ func releaseHeldEvent(ctx context.Context, db execer, eventID string) (sql.Resul
 	`, Now(), eventID)
 }
 
+// EventTargets returns the ids of the targets that have a row of kind
+// event for this event in any state but held: they were told, are being
+// told, or the assistant settled it (merged, suppressed).
+func (r *NotificationOutboxRepo) EventTargets(ctx context.Context, eventID string) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT DISTINCT target_id FROM notification_outbox
+		WHERE kind = 'event' AND event_id = ? AND state <> 'held'
+		ORDER BY target_id
+	`, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// ReplaceHeld puts rows in the place of an event's held rows, in one
+// transaction: for each target that is given a new row, its held rows of
+// this event are deleted. A held row of a target that gets no new row is
+// left alone and goes out at its own time. With a zero releaseAt the new
+// rows are pending and due now; otherwise they are held until releaseAt.
+// Every row must be an event row of this event. When anything fails
+// nothing has changed: the held rows are still there.
+func (r *NotificationOutboxRepo) ReplaceHeld(ctx context.Context, eventID string, rows []*NotificationOutboxRow, releaseAt time.Time) error {
+	if eventID == "" {
+		return errors.New("an event notification needs the id of its event")
+	}
+	now := time.Now().UTC()
+	for _, n := range rows {
+		if err := prepareOutboxRow(n); err != nil {
+			return err
+		}
+		if n.Kind != NotificationKindEvent || n.EventID != eventID {
+			return errors.New("only notifications of the same event can replace its held ones")
+		}
+		if releaseAt.IsZero() {
+			n.State, n.NextAttemptAt = "pending", now
+		} else {
+			n.State, n.NextAttemptAt = NotificationStateHeld, releaseAt
+		}
+	}
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for _, n := range rows {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM notification_outbox
+			WHERE kind = 'event' AND event_id = ? AND state = 'held' AND target_id = ?
+		`, eventID, n.TargetID); err != nil {
+			return err
+		}
+	}
+	for _, n := range rows {
+		if err := insertOutboxRow(ctx, tx, n); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // execer is what *sql.DB and *sql.Tx share for writing.
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)

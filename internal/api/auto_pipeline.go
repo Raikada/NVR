@@ -112,6 +112,9 @@ type autoPipeline struct {
 	subscribe func() (<-chan events.Event, func())
 	// notify queues a case notification; nil uses the API's dispatcher.
 	notify func(ctx context.Context, n notifications.CaseNotice) (int, error)
+	// judge writes a triage score onto an event; nil uses the API's
+	// events service.
+	judge func(ctx context.Context, eventID string, j events.Judgement) (*events.Event, error)
 
 	mu       sync.Mutex
 	settings autoSettings
@@ -165,6 +168,15 @@ type autoRun struct {
 	// It begins empty with the run. The grouper keeps it; triage only
 	// forgets the occurrences of an incident that got no score.
 	debounce *elevate.Debouncer
+	// again holds the events whose incident got no answer from the
+	// assistant (it was not stored, was dropped, or its triage failed).
+	// An event is one occurrence, so the camera's next report joins the
+	// same event instead of making a new one; for these events that
+	// report is taken as if the event were new, so a failure does not
+	// silence the camera for as long as the event lasts. againMu guards
+	// it: the pump reads it, the grouper and the triager write it.
+	againMu sync.Mutex
+	again   map[string]bool
 
 	// assistantOn caches whether the AI assistant is switched on, for
 	// the per-event check.
@@ -183,8 +195,10 @@ type autoRun struct {
 	caseBusy    map[string]bool
 	casePending map[string][]*store.AIIncident
 
-	// receivedEvents counts the events the pump has handed on or
-	// dropped, and droppedEvents those it had no room for.
+	// receivedEvents counts the reports the pump has taken off the
+	// bus: handed on, left out because they only joined an event that
+	// is already there, or dropped. droppedEvents counts those it had
+	// no room for.
 	receivedEvents atomic.Int64
 	// started is closed once the run is subscribed to the events and
 	// has closed what the run before it left. A test waits for it, so
@@ -330,6 +344,7 @@ func (p *autoPipeline) start(s autoSettings) {
 		skip:        map[string]bool{},
 		unasked:     map[string]bool{},
 		debounce:    elevate.NewDebouncer(),
+		again:       map[string]bool{},
 		caseBusy:    map[string]bool{},
 		casePending: map[string][]*store.AIIncident{},
 	}
@@ -525,8 +540,59 @@ func (r *autoRun) resumeUnfinished() {
 	}
 }
 
+// judgeEvent writes what the assistant made of an event onto the
+// event, where the event list shows it. It is a note on something
+// already decided: when it cannot be written (the event was removed
+// since, the database is busy) that is logged and nothing else
+// changes.
+//
+// judge is a test's stand-in for the events service; nil uses the
+// service.
+func (a *API) judgeEvent(
+	ctx context.Context, judge func(context.Context, string, events.Judgement) (*events.Event, error),
+	eventID string, j events.Judgement,
+) {
+	if eventID == "" || j.Summary == "" {
+		return
+	}
+	if judge == nil {
+		if a.EventsService == nil {
+			return
+		}
+		judge = a.EventsService.Judge
+	}
+	if _, err := judge(ctx, eventID, j); err != nil {
+		a.Log(logger.Warn, "the assistant's judgement could not be stored on event %s: %v", eventID, err)
+	}
+}
+
+// forget ends the occurrences these events started, and marks the
+// events to be asked about again at their next report: the assistant
+// gave no answer about them.
+func (r *autoRun) forget(eventIDs ...string) {
+	r.debounce.Forget(eventIDs...)
+	r.againMu.Lock()
+	for _, id := range eventIDs {
+		r.again[id] = true
+	}
+	r.againMu.Unlock()
+}
+
+// askAgain says whether an event is marked by forget.
+func (r *autoRun) askAgain(eventID string) bool {
+	r.againMu.Lock()
+	defer r.againMu.Unlock()
+	return r.again[eventID]
+}
+
 // pump copies events from the bus to the worker's own queue. It never
-// blocks: with the queue full the event is dropped and counted.
+// blocks: with the queue full the event is dropped and counted. The
+// bus also carries news about events that are already there. A new
+// event and one that was given a higher type (motion that turned out
+// to be a person) go on. Another report joining an event goes no
+// further, unless nobody answered about that event the first time
+// (see forget); the assistant's own judgement being attached never
+// does.
 func (r *autoRun) pump(bus <-chan events.Event) {
 	for {
 		select {
@@ -535,6 +601,18 @@ func (r *autoRun) pump(bus <-chan events.Event) {
 		case ev, ok := <-bus:
 			if !ok {
 				return
+			}
+			switch ev.Change {
+			case events.Judged:
+				continue
+			case events.Repeated:
+				if !r.askAgain(ev.ID) {
+					// A report, so it is counted, but it goes no further.
+					r.receivedEvents.Add(1)
+					continue
+				}
+				// Nobody answered about this event the first time: its
+				// next report is put forward like a new event.
 			}
 			select {
 			case r.events <- ev:
@@ -552,8 +630,16 @@ func (r *autoRun) pump(bus <-chan events.Event) {
 
 // autoEventAt is the moment an event counts as happening for the
 // window: when the recorder received it. A camera's own clock can be
-// hours off.
+// hours off. An event that was just given a higher type counts from
+// when it became what it is: the motion it began as was nothing to
+// act on. One that another report just joined counts from that report.
 func autoEventAt(ev *events.Event) time.Time {
+	switch {
+	case ev.Change == events.Upgraded && !ev.UpdatedAt.IsZero():
+		return ev.UpdatedAt
+	case ev.Change == events.Repeated && !ev.LastAt.IsZero():
+		return ev.LastAt
+	}
 	if !ev.ReceivedAt.IsZero() {
 		return ev.ReceivedAt
 	}
@@ -633,6 +719,10 @@ func (r *autoRun) catchUp() {
 			r.skip[id] = true
 			if unasked {
 				r.unasked[id] = true
+				// Its next report is asked about (see forget).
+				r.againMu.Lock()
+				r.again[id] = true
+				r.againMu.Unlock()
 			}
 		}
 	}
@@ -691,6 +781,13 @@ func (r *autoRun) handleEvent(ev *events.Event) {
 		return
 	}
 	at := autoEventAt(ev)
+	if ev.Change == events.Repeated {
+		// Only a report of an event nobody answered about gets here
+		// (see pump). It is no longer an event that a stored incident
+		// already covers.
+		delete(r.skip, ev.ID)
+		delete(r.unasked, ev.ID)
+	}
 	if r.skip[ev.ID] {
 		// Already in a stored incident. It still counts toward its
 		// occurrence, so after a restart its repeats are not triaged as
@@ -726,6 +823,9 @@ func (r *autoRun) handleEvent(ev *events.Event) {
 		return
 	}
 	g.seen[ev.ID] = true
+	r.againMu.Lock()
+	delete(r.again, ev.ID)
+	r.againMu.Unlock()
 	if len(g.events) >= autoMaxIncidentEvents {
 		g.more++
 		return
@@ -783,7 +883,7 @@ func (r *autoRun) closeGroup() {
 	if err := r.p.api.Store.AIIncidents.Insert(r.ctx, in); err != nil {
 		r.p.log(logger.Warn, "an incident of %d events could not be stored: %v", len(g.events), err)
 		// Nobody will look at it, so what follows is not a repeat.
-		r.debounce.Forget(g.led...)
+		r.forget(g.led...)
 		return
 	}
 	r.queueForTriage(in)
@@ -809,7 +909,7 @@ func (r *autoRun) abandonGroup() {
 
 func (r *autoRun) queueForTriage(in *store.AIIncident) {
 	if dropped := r.triage.push(in); dropped != nil {
-		r.debounce.Forget(dropped.EventIDs...)
+		r.forget(dropped.EventIDs...)
 		r.setState(dropped.ID, store.AIIncidentFailed,
 			fmt.Sprintf("Dropped before triage: more than %d incidents were waiting, and newer ones go first.", autoTriageQueueMax), "")
 	}

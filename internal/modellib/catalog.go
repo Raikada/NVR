@@ -95,10 +95,11 @@ func Builtin() []Entry {
 	sherpaKeep := []string{"bin/sherpa-onnx-offline-tts", "lib/"}
 	return []Entry{
 		{
-			ID:      IDOnnxRuntime,
-			Kind:    defs.ModelKindRuntime,
-			Name:    "ONNX Runtime",
-			Summary: "Runs the detection model on this recorder's processor.",
+			ID:   IDOnnxRuntime,
+			Kind: defs.ModelKindRuntime,
+			Name: "Detection engine (ONNX Runtime)",
+			Summary: "The program that runs the object detector on this recorder's processor. It finds " +
+				"nothing by itself: local detection needs it and the object detector together.",
 			Version: "1.31.0",
 			License: "MIT",
 			Source:  "https://pypi.org/project/onnxruntime/1.31.0/",
@@ -126,10 +127,11 @@ func Builtin() []Entry {
 			},
 		},
 		{
-			ID:      IDDetector,
-			Kind:    defs.ModelKindDetector,
-			Name:    "YOLO26n object detector",
-			Summary: "Finds people, vehicles and animals in a picture.",
+			ID:   IDDetector,
+			Kind: defs.ModelKindDetector,
+			Name: "Object detector (YOLO26n)",
+			Summary: "Looks at a picture and says what is in it: people, vehicles, animals and about " +
+				"sixty everyday things such as bags, bottles and chairs. Local detection uses it on every camera.",
 			Version: "a8dc7e1",
 			License: "AGPL-3.0",
 			Source:  "https://huggingface.co/onnx-community/yolo26n-ONNX",
@@ -147,10 +149,11 @@ func Builtin() []Entry {
 			InputSize: 640,
 		},
 		{
-			ID:      IDSpeechEngine,
-			Kind:    defs.ModelKindRuntime,
-			Name:    "Speech engine (sherpa-onnx)",
-			Summary: "Turns text into speech on this recorder, for the assistant's voice.",
+			ID:   IDSpeechEngine,
+			Kind: defs.ModelKindRuntime,
+			Name: "Speech engine (sherpa-onnx)",
+			Summary: "The program that turns text into speech on this recorder. It needs a voice, below. " +
+				"Used when the assistant speaks through a camera.",
 			Version: "1.13.8",
 			License: "Apache-2.0",
 			Source:  "https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8",
@@ -176,10 +179,11 @@ func Builtin() []Entry {
 			},
 		},
 		{
-			ID:      IDVoice,
-			Kind:    defs.ModelKindVoice,
-			Name:    "Voice: Ryan (US English)",
-			Summary: "The voice the assistant speaks with through a camera's loudspeaker. English.",
+			ID:   IDVoice,
+			Kind: defs.ModelKindVoice,
+			Name: "Voice: Ryan (US English)",
+			Summary: "The voice the assistant speaks with through a camera's loudspeaker. English. " +
+				"It needs the speech engine.",
 			Version: "2025-12-02",
 			License: "MIT (Piper voice)",
 			Source:  "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models",

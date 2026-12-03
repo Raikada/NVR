@@ -22,11 +22,8 @@ type AIConnection struct {
 	// until one is chosen. It is picked when the connection is added;
 	// empty when the provider did not say what it has.
 	DefaultModel string
-	// TriageModel is a small, fast model for scoring incidents; empty
-	// means the assistant's model.
-	TriageModel string
-	CreatedAt   string
-	UpdatedAt   string
+	CreatedAt    string
+	UpdatedAt    string
 }
 
 // ErrAIConnectionNotFound is returned when no connection has the id.
@@ -37,12 +34,15 @@ type AIConnectionsRepo struct {
 	db *sql.DB
 }
 
-const aiConnectionCols = `id, name, provider, base_url, key_ciphertext, key_nonce, key_last4, default_model, triage_model, created_at, updated_at`
+// The table has one more column, left over from a release that could
+// score incidents with a second model. Nothing reads or writes it now
+// (the recorder uses one model for everything); it keeps its default.
+const aiConnectionCols = `id, name, provider, base_url, key_ciphertext, key_nonce, key_last4, default_model, created_at, updated_at`
 
 func scanAIConnection(row rowScanner) (*AIConnection, error) {
 	var c AIConnection
 	if err := row.Scan(&c.ID, &c.Name, &c.Provider, &c.BaseURL, &c.KeyCiphertext, &c.KeyNonce,
-		&c.KeyLast4, &c.DefaultModel, &c.TriageModel, &c.CreatedAt, &c.UpdatedAt); err != nil {
+		&c.KeyLast4, &c.DefaultModel, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return nil, err
 	}
 	return &c, nil
@@ -80,9 +80,9 @@ func (r *AIConnectionsRepo) Get(ctx context.Context, id string) (*AIConnection, 
 func (r *AIConnectionsRepo) Insert(ctx context.Context, c *AIConnection) error {
 	now := Now()
 	_, err := r.db.ExecContext(ctx, `
-		INSERT INTO ai_connections (`+aiConnectionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO ai_connections (`+aiConnectionCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.Name, c.Provider, c.BaseURL, c.KeyCiphertext, c.KeyNonce, c.KeyLast4,
-		c.DefaultModel, c.TriageModel, now, now)
+		c.DefaultModel, now, now)
 	return err
 }
 

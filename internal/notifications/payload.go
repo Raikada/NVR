@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bluenviron/mediamtx/internal/events"
+	"github.com/bluenviron/mediamtx/internal/labels"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
 
@@ -35,16 +36,21 @@ type SitePayload struct {
 
 // EventPayload is the per-event slice of the payload.
 type EventPayload struct {
-	ID              string          `json:"id"`
-	Type            string          `json:"type"`
-	TypeDisplayName string          `json:"type_display_name"`
-	Camera          CameraPayload   `json:"camera"`
-	Source          string          `json:"source"`
-	Severity        string          `json:"severity,omitempty"`
-	OccurredAt      time.Time       `json:"occurred_at"`
-	ReceivedAt      time.Time       `json:"received_at"`
-	Region          json.RawMessage `json:"region,omitempty"`
-	Payload         json.RawMessage `json:"payload,omitempty"`
+	ID              string `json:"id"`
+	Type            string `json:"type"`
+	TypeDisplayName string `json:"type_display_name"`
+	// Label is the specific thing the event is about, in the detector's
+	// word ("dog", "backpack"), and Thing the same in plain words
+	// ("Dog", "Backpack"). Both are left out when the type says it all.
+	Label      string          `json:"label,omitempty"`
+	Thing      string          `json:"thing,omitempty"`
+	Camera     CameraPayload   `json:"camera"`
+	Source     string          `json:"source"`
+	Severity   string          `json:"severity,omitempty"`
+	OccurredAt time.Time       `json:"occurred_at"`
+	ReceivedAt time.Time       `json:"received_at"`
+	Region     json.RawMessage `json:"region,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
 }
 
 // CameraPayload identifies the camera that produced the event.
@@ -58,6 +64,10 @@ type CameraPayload struct {
 // the caller supplies. URLs are filled in by the dispatcher (it knows
 // the recorder's external URL); this function leaves them empty.
 func Build(deliveryID string, site SitePayload, ev *events.Event, cam *store.Camera, evType *store.EventType) *Payload {
+	thing := ""
+	if ev.Label != "" {
+		thing = labels.Name(ev.Label)
+	}
 	return &Payload{
 		Schema:     PayloadSchema,
 		DeliveryID: deliveryID,
@@ -66,6 +76,8 @@ func Build(deliveryID string, site SitePayload, ev *events.Event, cam *store.Cam
 			ID:              ev.ID,
 			Type:            ev.TypeID,
 			TypeDisplayName: evType.DisplayName,
+			Label:           ev.Label,
+			Thing:           thing,
 			Camera: CameraPayload{
 				ID: cam.ID, Name: cam.Name, DisplayName: cam.DisplayName,
 			},

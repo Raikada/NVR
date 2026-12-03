@@ -175,8 +175,10 @@ func TestEventsListCarriesSignedSnapshotURLs(t *testing.T) {
 func TestEventsCarryTheBestSnapshot(t *testing.T) {
 	h := newSP4Harness(t)
 	h.insertCamera(t, "cam-a", "cama")
+	h.insertCamera(t, "cam-b", "camb")
 	h.insertEvent(t, "ev-best", "cam-a", "person", time.Now().UTC())
-	h.insertEvent(t, "ev-plain", "cam-a", "person", time.Now().UTC())
+	// At another camera: two person reports at one camera are one event.
+	h.insertEvent(t, "ev-plain", "cam-b", "person", time.Now().UTC())
 
 	jpg := testJPEGBytes(t, 64, 48)
 	bestPath := filepath.Join(h.dir, "ev-best-best.jpg")

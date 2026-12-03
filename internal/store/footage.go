@@ -84,16 +84,29 @@ const footageBookmarkEventType = "bookmark"
 // event belongs when either occurred_at or received_at (always the
 // recorder's clock) falls in the span. A bookmark is matched by
 // occurred_at only: the moment was chosen by a person, and when it was
-// saved says nothing about the footage. lastOp is "<" or "<=". The
-// test takes the arguments of footageEventSpanArgs.
+// saved says nothing about the footage.
+//
+// One event may stand for several reports over a stretch of time
+// (received_at to last_at, both the recorder's clock). Such an event
+// also belongs to every span that stretch touches: it began before the
+// span ended and its latest report came at or after the span began.
+//
+// The stretch can begin before received_at. A report by local detection
+// is about a picture taken a moment before the report was stored, and
+// when it joins an event its own time is kept in first_at if that is
+// earlier. Without it, a car seen just before a segment's end whose
+// event was received just after would leave that segment without the
+// event. lastOp is "<" or "<=". The test takes the arguments of
+// footageEventSpanArgs.
 func footageEventInSpan(lastOp string) string {
 	return `((occurred_at >= ? AND occurred_at ` + lastOp + ` ?)
-		OR (type_id <> ? AND received_at >= ? AND received_at ` + lastOp + ` ?))`
+		OR (type_id <> ? AND received_at >= ? AND received_at ` + lastOp + ` ?)
+		OR (last_at IS NOT NULL AND type_id <> ? AND COALESCE(first_at, received_at) ` + lastOp + ` ? AND last_at >= ?))`
 }
 
 func footageEventSpanArgs(from, to time.Time) []any {
 	f, t := FormatTime(from), FormatTime(to)
-	return []any{f, t, footageBookmarkEventType, f, t}
+	return []any{f, t, footageBookmarkEventType, f, t, footageBookmarkEventType, t, f}
 }
 
 // The most words of a search that are used.
@@ -119,7 +132,7 @@ type FootageMinute struct {
 // FootageCount is how many of one thing a segment has.
 type FootageCount struct {
 	Label string `json:"label"`          // an object label ("person", "truck") or an event type id
-	Kind  string `json:"kind,omitempty"` // objects only: person | vehicle | animal
+	Kind  string `json:"kind,omitempty"` // objects only: person | vehicle | animal | object
 	Count int    `json:"count"`
 }
 
@@ -260,17 +273,23 @@ func (r *FootageRepo) DeleteMinutesBefore(ctx context.Context, minute int64) (in
 // ---- the events table, read only ----
 
 // EventsIn returns a camera's events in [from, to), oldest first, at most 5000. An event
-// is in the span when its occurred_at is, or when the recorder received it then (see
-// footageEventInSpan); in the second case OccurredAt is the time it was received, so the
-// time returned is always inside the span. Source is what made the event.
+// is in the span when its occurred_at is, when the recorder received it then, or when it
+// began earlier and a later report of it came in or after the span (see
+// footageEventInSpan). The time returned is always inside the span: occurred_at when that
+// is in it, else the time it was received when that is, else the time of the earliest
+// picture a joined report was about (first_at) when that is, else the span's start (the
+// event began earlier and was still going). Source is what made the event.
 func (r *FootageRepo) EventsIn(ctx context.Context, cameraID string, from, to time.Time) ([]FootageEvent, error) {
 	f, t := FormatTime(from), FormatTime(to)
-	args := []any{f, t, cameraID}
+	args := []any{f, t, f, t, f, t, f, cameraID}
 	args = append(args, footageEventSpanArgs(from, to)...)
 	args = append(args, footageEventsLimit)
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT type_id, source,
-		       CASE WHEN occurred_at >= ? AND occurred_at < ? THEN occurred_at ELSE received_at END AS at
+		       CASE WHEN occurred_at >= ? AND occurred_at < ? THEN occurred_at
+		            WHEN received_at >= ? AND received_at < ? THEN received_at
+		            WHEN first_at >= ? AND first_at < ? THEN first_at
+		            ELSE ? END AS at
 		FROM events
 		WHERE camera_id = ? AND `+footageEventInSpan("<")+`
 		ORDER BY at, id LIMIT ?`, args...)
@@ -621,7 +640,10 @@ func (r *FootageRepo) Removable(ctx context.Context, cameraID string) (map[strin
 // the first to go when the disk is full.
 func (r *FootageRepo) Ranks(ctx context.Context, endedBefore time.Time) (map[string]int, error) {
 	dull := footageDullEventTypes()
-	args := []any{string(FootageQuiet), string(FootageMotion), FormatTime(endedBefore), footageBookmarkEventType}
+	args := []any{
+		string(FootageQuiet), string(FootageMotion), FormatTime(endedBefore),
+		footageBookmarkEventType, footageBookmarkEventType,
+	}
 	args = append(args, dull...)
 	rows, err := r.db.QueryContext(ctx, `
 		SELECT path, class, started_at, objects_json, events_json, moments_json FROM footage_segments AS s
@@ -630,7 +652,8 @@ func (r *FootageRepo) Ranks(ctx context.Context, endedBefore time.Time) (map[str
 			SELECT 1 FROM events AS e
 			WHERE e.camera_id = s.camera_id
 			  AND ((e.occurred_at >= s.started_at AND e.occurred_at <= s.ended_at)
-			    OR (e.type_id <> ? AND e.received_at >= s.started_at AND e.received_at <= s.ended_at))
+			    OR (e.type_id <> ? AND e.received_at >= s.started_at AND e.received_at <= s.ended_at)
+			    OR (e.last_at IS NOT NULL AND e.type_id <> ? AND COALESCE(e.first_at, e.received_at) <= s.ended_at AND e.last_at >= s.started_at))
 			  AND e.type_id NOT IN (`+placeholders(len(dull))+`))`, args...)
 	if err != nil {
 		return nil, err

@@ -1167,10 +1167,14 @@ where the provider says `key_optional`, and `key_last4` is then empty.
 `base_url` is stored with a scheme and, for a server of the owner's
 own, with `/v1` when no path was given. `local` is the recorder's own
 judgement of the address (a private address, a name with no dot, or
-one ending `.local`, `.lan`, `.home.arpa` or `.internal`). The model
-that scores incidents is also kept per connection, in the database
-only (`ai_connections.triage_model`, migration 0037); it is not on the
-wire. Removing the connection the assistant uses clears the
+one ending `.local`, `.lan`, `.home.arpa` or `.internal`). The
+recorder uses one model for every call to a provider: the one chosen
+on the AI assistant card (ADR 0001 decision 17). A second, smaller
+model for scoring incidents used to be kept per connection, in the
+database only (`ai_connections.triage_model`, migration 0037). It is
+no longer read or written; the column is still in the table because
+a released migration is not edited, and it was never on the wire.
+Removing the connection the assistant uses clears the
 assistant's `model` and `connection_id` settings and writes
 `extension.configured`. The `ai_assistant` status can now be
 `needs_setup` with a connection in place, when no model is known, and
@@ -1285,8 +1289,13 @@ All additive and recorder-local; see ADR 0001 decisions 11 and 16.
   counterpart.
 - A new outgoing body, schema `raikada.notification.v1` with
   `X-Raikada-Event: notification.smart`: one message for one or more
-  events, with a title and summary written by the model. Ordinary
-  event notifications (`raikada.event.v1`) are unchanged.
+  events, with a title and summary written by the model. Each event
+  in it gains `label` and `thing` when the event has a label (D35).
+  Ordinary event notifications (`raikada.event.v1`) are unchanged for
+  an event without a label.
+- A `motion` event that a later report upgrades (D35) is put to the
+  model then, as the event it has become. The model's title, summary
+  and urgency are stored on the event.
 - Rows of `/v1/notification-outbox` gain the `kind` value `smart` and
   the `state` values `held`, `merged` and `suppressed`.
 - New audit actions `ai.notification.suppressed`, `.grouped`, `.sent`
@@ -1310,8 +1319,16 @@ All additive and recorder-local; see ADR 0001 decisions 10 and 14.
   canonical entity: it has no tenant, no site and no id beyond its
   fixed name, and the list is compiled into the recorder.
 - Extension `local_detection` (section `detection`, no settings).
-  With it on the recorder raises `person`, `vehicle` and `animal`
-  events with source `local_detection`. Their payload is
+  With it on the recorder follows all 80 things its detector knows
+  and reports a person, a vehicle, an animal and five objects (a
+  backpack, a handbag, a suitcase, a knife, a baseball bat) with
+  source `local_detection`; the five have the new event type `object`
+  (migration 0039) and the thing in the event's `label`. The other 56
+  labels never raise an event; a moved one is noted on the footage
+  record (ADR 0001 decision 18). `DetectedObject.kind` gains the value
+  `object`. A report joins the event a camera already raised for the
+  same occurrence instead of making a second one (D35). The payload
+  of such a report is
   `LocalDetectionPayload`, made of `DetectedObject`
   (`internal/defs/detection.go`); `LocalDetections`, of the same
   objects, is what smart notifications are given with an event. The
@@ -1319,7 +1336,8 @@ All additive and recorder-local; see ADR 0001 decisions 10 and 14.
 - Snapshot kind `best` beside `full`, `thumb` and `audio`:
   `GET /v1/media/snapshots/{event_id}/best`, and `best_snapshot_url`
   on the event object the recorder serves. It is the best picture
-  local detection got of the object the event is about. The event
+  local detection got of the object the event is about, on any event
+  local detection reported into. The event
   list's `source` filter takes `local_detection`.
 - `talk` events with source `ai`: words the assistant said through a
   camera with its `speak` tool, with the payload
@@ -1389,7 +1407,8 @@ All additive and recorder-local; see ADR 0001 decisions 15 and 16.
   D28).
 - What is and is not sent to the provider for descriptions: up to six
   frames of a segment classed `interesting` because local detection
-  followed a moving person, vehicle or animal in it, or because an
+  followed a moving person, vehicle or animal in it (or a bag, a
+  knife or a bat: the labels that raise an event), or because an
   event other than `motion`, `camera_online` and `camera_offline`
   fell in it. Footage classed `motion`, `quiet` or `unknown` is never
   sent, and neither is a segment that is interesting only because the
@@ -1408,6 +1427,12 @@ All additive and recorder-local; see ADR 0001 decisions 15 and 16.
   counts a change of `retention_keep_interesting` as a retention
   change and `storage.tier_cleanup` as a removal. The anomaly kind
   and its shape are unchanged.
+- `FootageCount.kind` and the `kind` query of the search take
+  `object` beside `person`, `vehicle` and `animal`: any other thing
+  local detection follows, such as a chair. Such a thing is on the
+  record when it was moved and is found by its word (`q=chair`); it
+  never makes footage `interesting` unless it is one that raises an
+  event (ADR 0001 decision 18).
 - Migration 0038 adds the three tables and the setting, off. Going
   down drops them and the four settings; no other table is touched.
 - No Go module and no npm package was added.
@@ -1416,3 +1441,61 @@ All additive and recorder-local; see ADR 0001 decisions 15 and 16.
   brief and the owner's rule of fewest settings: descriptions written
   by the assistant's model, searched with SQLite FTS5; no region
   search; no switch, limit or usage figure for descriptions.
+
+### D35. One event per occurrence: the trail, `label`, the stream's `Change`
+
+All additive on the wire and recorder-local; see ADR 0001 decisions
+17, 18 and 19.
+
+- **What an event is has changed.** The event object the recorder
+  serves (`StoredEvent`, `GET /v1/events`) was one report: a camera's
+  motion report, the detector's "person" and the assistant's
+  judgement were separate. It is now one occurrence at one camera.
+  Reports of `motion`, `person`, `vehicle`, `animal` and `object` at
+  a camera join the event that is already there (each less than 3
+  minutes after the last, 10 minutes at most; a named report turns a
+  motion event into its own type only within 30 seconds of its
+  start). The canonical Event is a single emitted fact that never
+  changes; here an event's `type_id`, `source` and `payload` can
+  change once (an upgrade from motion), and the fields below at any
+  time. `id`, `occurred_at` and `received_at` never change. Whether
+  the platform wants the occurrence or the single reports is a
+  platform decision; the reports are all in `steps`.
+- New fields on the event object, all optional: `label` (the specific
+  thing, in the detector's word), `last_at`, `reports`, `steps`
+  (`EventStep`: who said what, and when), `assistant`
+  (`EventAssistant`: the assistant's title, summary, urgency or
+  score) and `updated_at`. `EventStep` and `EventAssistant` are in
+  `internal/defs/event_trail.go` and have no canonical counterpart.
+  `GET /v1/events` takes `label`. Events stored by v1.17.3 or older
+  are not merged and have none of these.
+- New event type `object` (migration 0039), for a thing that is not a
+  person, a vehicle or an animal. A custom type an operator already
+  made with that id is left alone.
+- `GET /v1/events/stream` is documented in the OpenAPI for the first
+  time. It sends the recorder's in-memory event with the field names
+  it always had (`ID`, `CameraID`, `TypeID`, ...), not the wire shape
+  of `StoredEvent`; that mismatch is older than this change and is
+  kept so existing readers go on working. It now also sends a message
+  for each change of an event already sent, with `Change`
+  (`upgraded`, `repeated`, `judged`; empty for a new event) and the
+  same `ID`.
+- The cloud outbox gets one row of kind `event` for a new event and
+  one more when it is upgraded, carrying the event as it then is. A
+  reader that keys on the event id must take the second as an update.
+- Notifications: a target gets one message for an event. Two matching
+  subscriptions of one target used to give two. While local detection
+  is watching a camera, a plain motion notification from that camera
+  waits up to 5 seconds (outbox state `held`) so that it can say what
+  moved. The body `raikada.event.v1` gains `event.label` and
+  `event.thing` when the event has a label; without one it is the
+  same bytes as before.
+- `AutoIncident.triage_model` stays on the wire as the record of
+  which model scored an incident. It is now always the assistant's
+  model. The AI actor id `triage:<model>` carries that model too.
+- Migration 0039 adds six columns to `events` (`label`, `last_at`,
+  `reports`, `steps_json`, `assistant_json`, `updated_at`), an index
+  and the `object` type. Going down removes them, the `object` type
+  when it is the recorder's own, and the events and subscriptions of
+  that type. Nothing is backfilled.
+- No new endpoint, setting, Go module or npm package.

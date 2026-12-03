@@ -238,7 +238,7 @@ func (a *API) caseChatSession(ctx *gin.Context, call *aiChatCall, caseID string)
 			go a.endAISession(sess, why)
 		}
 	}
-	sess, err := a.openAISession(ctx.Request.Context(), call.settings, call.userID, call.role, aiSessionSpec{
+	sess, err := a.openAISession(ctx.Request.Context(), aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
 		sessions:   sessions,
 		sourceIP:   clientIP(ctx),
 		key:        key,

@@ -439,13 +439,14 @@ func TestSmartCardHasNoSettingsAndNeedsTheAssistant(t *testing.T) {
 	require.Equal(t, defs.ExtensionSectionAIAssistant, card.Section)
 	require.Equal(t, "Smart notifications", card.Name)
 	require.Equal(t, "The assistant looks at each event that would send a notification and reports more than motion "+
-		"(a person, a vehicle or an animal, a doorbell press, a line crossing, tampering), with its "+
+		"(a person, a vehicle or an animal, or a bag, a knife or a bat, a doorbell press, a line crossing, tampering), with its "+
 		"snapshot and what else has just happened, and decides: send it now, hold it for a few seconds so "+
 		"related events go out as one message, or not send it. Notifications for plain motion, and for a "+
 		"camera going offline or coming back, are not shown to it: they are sent as usual. When a camera "+
 		"reports the same kind of event again within three minutes, the assistant is not asked again and "+
 		"the repeat follows its last decision, for up to ten minutes; a doorbell press is always put to "+
-		"it. Every decision and its reason is kept in the triage log. If the assistant has not answered "+
+		"it. Its title and summary are stored on the event, so the event list shows them. "+
+		"Every decision and its reason is kept in the triage log. If the assistant has not answered "+
 		"within 15 seconds, or is off, the notification is sent as usual, so an alert is never lost. "+
 		"Snapshots it looks at are sent to the provider you connect. Notifications about cases are not "+
 		"affected.", card.Summary)
@@ -995,10 +996,12 @@ func TestSmartAssistantOffAndSwitchedOffWhileWaiting(t *testing.T) {
 	env.waitDeliveries(t, 1)
 	nDecisions, _ := env.model.counts()
 	require.Zero(t, nDecisions)
-	// Once it has noticed, events are not held at all.
+	// Once it has noticed, events are not held at all. (Each event
+	// from here on is at another camera or of another kind: a second
+	// person report at the first camera would join the event above.)
 	env.w.refresh(context.Background())
 	require.False(t, env.w.Active())
-	ev2 := env.publish(t, env.cam1, "person")
+	ev2 := env.publish(t, env.cam2, "person")
 	env.waitDeliveries(t, 2)
 	require.Equal(t, "person", env.deliveries()[1].Event)
 	got, err := env.api.Store.SmartNotifications.GetDecision(context.Background(), ev2)
@@ -1009,9 +1012,9 @@ func TestSmartAssistantOffAndSwitchedOffWhileWaiting(t *testing.T) {
 	env.setEnabled(t, aiExtensionID, true)
 	env.w.refresh(context.Background())
 	env.model.set(func(m *smartModel) { m.hold = make(chan struct{}) })
-	first := env.publish(t, env.cam1, "person")
+	first := env.publish(t, env.cam1, "vehicle")
 	require.True(t, waitFor(func() bool { n, _ := env.model.counts(); return n == 1 }))
-	second := env.publish(t, env.cam2, "person")
+	second := env.publish(t, env.cam2, "vehicle")
 	require.True(t, waitFor(func() bool { return len(env.rowStates(t, second)) == 1 }))
 	require.Equal(t, []string{"held"}, env.rowStates(t, second))
 	env.setEnabled(t, smartExtensionID, false)
@@ -1023,7 +1026,7 @@ func TestSmartAssistantOffAndSwitchedOffWhileWaiting(t *testing.T) {
 	env.waitDeliveries(t, 4)
 
 	// Off: the dispatcher no longer holds anything.
-	third := env.publish(t, env.cam1, "person")
+	third := env.publish(t, env.cam1, "animal")
 	env.waitDeliveries(t, 5)
 	require.True(t, waitFor(func() bool { s := env.rowStates(t, third); return len(s) == 1 && s[0] == "delivered" }),
 		"with the switch off an event is an ordinary notification")
@@ -1517,14 +1520,17 @@ func TestSmartMotionNeverReachesTheModel(t *testing.T) {
 	}
 	require.Zero(t, env.calls())
 
-	// A person event is still asked about.
-	env.decision(t, env.publish(t, env.cam1, "person"))
+	// An event that is more than motion is still asked about. It is a
+	// line crossing, which is always its own event: a person reported
+	// now would turn the motion event above into a person event, and
+	// its target has already been told about that one.
+	env.decision(t, env.publish(t, env.cam1, "line_cross"))
 	require.Equal(t, 1, env.calls())
 	// The decision is stored before its notification is marked sent,
 	// so the count is waited for, not read once.
 	require.True(t, waitFor(func() bool {
 		return statusMetric(env.ext.Status(context.Background()), "Sent today") == "1"
-	}), "the person event's notification was not counted as sent")
+	}), "the line crossing's notification was not counted as sent")
 	require.Equal(t, "0", statusMetric(env.ext.Status(context.Background()), "Not sent today"))
 }
 
@@ -1899,14 +1905,19 @@ func TestSmartDecisionTextLeavesOutMotionAndRepeats(t *testing.T) {
 	env.decision(t, env.publish(t, env.cam2, "camera_offline"))
 	lead := env.publish(t, env.cam2, "vehicle")
 	require.Equal(t, store.SmartActionSuppress, env.decision(t, lead).Action)
-	rep := env.publish(t, env.cam2, "vehicle")
-	d := env.decision(t, rep)
+	// A second vehicle event at that camera, as after a restart of the
+	// events service (a report that arrives now joins the first event
+	// and is never offered): it follows the decision about the first.
+	d := env.offer(t, env.heldEvent(t, env.cam2, "vehicle", notifications.SmartMaxWait))
 	require.Equal(t, store.SmartActionSuppress, d.Action)
 	require.Empty(t, d.Model)
 	require.Contains(t, d.Reason, "A repeat of the Vehicle event at ")
 	env.decision(t, env.publish(t, env.cam1, "motion"))
 
-	env.decision(t, env.publish(t, env.cam1, "person"))
+	// A line crossing, which is always its own event (a person now
+	// would turn the motion event into a person event, and its target
+	// has been told about that one).
+	env.decision(t, env.publish(t, env.cam1, "line_cross"))
 	require.Equal(t, 2, env.calls())
 	text := env.model.text(1)
 	recent := text[strings.Index(text, "Recent events"):strings.Index(text, "\nNotifications (")]

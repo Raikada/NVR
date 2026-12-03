@@ -509,3 +509,232 @@ func TestNotificationOutbox_ListRecentOrderWithinAMillisecond(t *testing.T) {
 		}
 	}
 }
+
+func outboxStates(t *testing.T, s *Store, eventID string) map[string][]string {
+	t.Helper()
+	rows, err := s.DB.Query(`SELECT state, id FROM notification_outbox WHERE event_id = ? ORDER BY id`, eventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var state, id string
+		if err := rows.Scan(&state, &id); err != nil {
+			t.Fatal(err)
+		}
+		out[state] = append(out[state], id)
+	}
+	return out
+}
+
+// EventTargets names every target that has a row for the event which
+// is not held, each once, and no target of another event.
+func TestNotificationOutbox_EventTargetsIgnoresHeld(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	told, eventID := mustInsertOutboxParents(t, s)
+	waiting, otherEvent := mustInsertOutboxParents(t, s)
+	settled, _ := mustInsertOutboxParents(t, s)
+	elsewhere, _ := mustInsertOutboxParents(t, s)
+	now := time.Now().UTC()
+
+	if got, err := s.NotificationOutbox.EventTargets(ctx, eventID); err != nil || len(got) != 0 {
+		t.Fatalf("an event with no rows: %v %v", got, err)
+	}
+	// Two rows of one target: it is named once.
+	for i := 0; i < 2; i++ {
+		if err := s.NotificationOutbox.Insert(ctx, &NotificationOutboxRow{ID: uuid.NewString(), TargetID: told, EventID: eventID, PayloadJSON: `{}`}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.NotificationOutbox.InsertHeld(ctx, &NotificationOutboxRow{ID: uuid.NewString(), TargetID: waiting, EventID: eventID, PayloadJSON: `{}`}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A row the assistant settled counts as told.
+	gone := &NotificationOutboxRow{ID: uuid.NewString(), TargetID: settled, EventID: eventID, PayloadJSON: `{}`}
+	if err := s.NotificationOutbox.Insert(ctx, gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`UPDATE notification_outbox SET state = ? WHERE id = ?`, NotificationStateSuppressed, gone.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NotificationOutbox.Insert(ctx, &NotificationOutboxRow{ID: uuid.NewString(), TargetID: elsewhere, EventID: otherEvent, PayloadJSON: `{}`}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.NotificationOutbox.EventTargets(ctx, eventID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{told: true, settled: true}
+	if len(got) != len(want) {
+		t.Fatalf("EventTargets = %v, want %v", got, want)
+	}
+	for _, id := range got {
+		if !want[id] {
+			t.Errorf("EventTargets named %s", id)
+		}
+	}
+	// Once released, the waiting target counts too.
+	if _, err := s.NotificationOutbox.ReleaseHeldEvent(ctx, eventID); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.NotificationOutbox.EventTargets(ctx, eventID); len(got) != 3 {
+		t.Errorf("after the release EventTargets = %v, want three targets", got)
+	}
+}
+
+// ReplaceHeld swaps the held rows of one event for new ones: pending
+// and due now, or held until a time. Rows that are not held and rows
+// of other events are left alone.
+func TestNotificationOutbox_ReplaceHeld(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	targetID, eventID := mustInsertOutboxParents(t, s)
+	otherTarget, otherEvent := mustInsertOutboxParents(t, s)
+	now := time.Now().UTC()
+
+	held := &NotificationOutboxRow{ID: "held-1", TargetID: targetID, EventID: eventID, PayloadJSON: `{"was":"motion"}`}
+	if err := s.NotificationOutbox.InsertHeld(ctx, held, now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	sent := &NotificationOutboxRow{ID: "sent-1", TargetID: otherTarget, EventID: eventID, PayloadJSON: `{}`}
+	if err := s.NotificationOutbox.Insert(ctx, sent); err != nil {
+		t.Fatal(err)
+	}
+	otherHeld := &NotificationOutboxRow{ID: "other-held", TargetID: targetID, EventID: otherEvent, PayloadJSON: `{}`}
+	if err := s.NotificationOutbox.InsertHeld(ctx, otherHeld, now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pending and due now.
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, []*NotificationOutboxRow{
+		{ID: "new-1", TargetID: targetID, EventID: eventID, PayloadJSON: `{"is":"person"}`},
+	}, time.Time{}); err != nil {
+		t.Fatalf("replace: %v", err)
+	}
+	got := outboxStates(t, s, eventID)
+	if len(got["held"]) != 0 || len(got["pending"]) != 2 {
+		t.Fatalf("after the replace: %v", got)
+	}
+	if other := outboxStates(t, s, otherEvent); len(other["held"]) != 1 {
+		t.Fatalf("another event's held row was touched: %v", other)
+	}
+	claimed, err := s.NotificationOutbox.ClaimBatch(ctx, 10)
+	if err != nil || len(claimed) != 2 {
+		t.Fatalf("the new row must be due at once: %d %v", len(claimed), err)
+	}
+	for _, c := range claimed {
+		if c.ID == "new-1" && c.PayloadJSON != `{"is":"person"}` {
+			t.Errorf("payload = %s", c.PayloadJSON)
+		}
+		if c.ID == "held-1" {
+			t.Errorf("the replaced row was delivered")
+		}
+	}
+
+	// Held until a time: not claimable, released when due.
+	until := now.Add(15 * time.Second)
+	if err := s.NotificationOutbox.InsertHeld(ctx, &NotificationOutboxRow{ID: "held-2", TargetID: targetID, EventID: otherEvent, PayloadJSON: `{}`}, now.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, otherEvent, []*NotificationOutboxRow{
+		{ID: "new-2", TargetID: targetID, EventID: otherEvent, PayloadJSON: `{}`},
+		{ID: "new-3", TargetID: otherTarget, EventID: otherEvent, PayloadJSON: `{}`},
+	}, until); err != nil {
+		t.Fatalf("replace held: %v", err)
+	}
+	got = outboxStates(t, s, otherEvent)
+	if len(got["held"]) != 2 || len(got) != 1 {
+		t.Fatalf("the new rows should be the only ones, held: %v", got)
+	}
+	if n, _ := s.NotificationOutbox.ReleaseHeldDue(ctx, until.Add(-time.Second)); n != 0 {
+		t.Errorf("released before its time")
+	}
+	if n, _ := s.NotificationOutbox.ReleaseHeldDue(ctx, until); n != 2 {
+		t.Errorf("not released at its time")
+	}
+
+	// A held row of a target that gets no new row stays as it is: that
+	// target would otherwise never be told about the event.
+	if err := s.NotificationOutbox.InsertHeld(ctx, &NotificationOutboxRow{ID: "held-3", TargetID: targetID, EventID: eventID, PayloadJSON: `{"was":"motion"}`}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, []*NotificationOutboxRow{
+		{ID: "new-4", TargetID: otherTarget, EventID: eventID, PayloadJSON: `{}`},
+	}, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := outboxStates(t, s, eventID); len(got["held"]) != 1 {
+		t.Errorf("the held row of a target without a new row should stay: %v", got)
+	}
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, nil, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := outboxStates(t, s, eventID); len(got["held"]) != 1 {
+		t.Errorf("with no rows to put in place nothing should change: %v", got)
+	}
+	if n, _ := s.NotificationOutbox.ReleaseHeldDue(ctx, now.Add(time.Minute)); n != 1 {
+		t.Errorf("the row left alone was not released at its own time")
+	}
+}
+
+// When a new row cannot be stored, the held rows are still there.
+func TestNotificationOutbox_ReplaceHeldIsAtomic(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	targetID, eventID := mustInsertOutboxParents(t, s)
+	_, otherEvent := mustInsertOutboxParents(t, s)
+	now := time.Now().UTC()
+	release := now.Add(5 * time.Second)
+	if err := s.NotificationOutbox.InsertHeld(ctx, &NotificationOutboxRow{ID: "held-1", TargetID: targetID, EventID: eventID, PayloadJSON: `{}`}, release); err != nil {
+		t.Fatal(err)
+	}
+	check := func(why string) {
+		t.Helper()
+		got := outboxStates(t, s, eventID)
+		if len(got["held"]) != 1 || got["held"][0] != "held-1" || len(got) != 1 {
+			t.Fatalf("%s: the held row must be all there is: %v", why, got)
+		}
+	}
+
+	// The second insert fails inside the transaction (an id used twice).
+	err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, []*NotificationOutboxRow{
+		{ID: "new-1", TargetID: targetID, EventID: eventID, PayloadJSON: `{}`},
+		{ID: "new-1", TargetID: targetID, EventID: eventID, PayloadJSON: `{}`},
+	}, time.Time{})
+	if err == nil {
+		t.Fatal("two rows with one id were stored")
+	}
+	check("a failing insert")
+
+	// A target that does not exist.
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, []*NotificationOutboxRow{
+		{ID: "new-2", TargetID: "no-such-target", EventID: eventID, PayloadJSON: `{}`},
+	}, time.Time{}); err == nil {
+		t.Fatal("a row for a missing target was stored")
+	}
+	check("a missing target")
+
+	// A row of another event, or of another kind, is refused before anything is deleted.
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, []*NotificationOutboxRow{
+		{ID: "new-3", TargetID: targetID, EventID: otherEvent, PayloadJSON: `{}`},
+	}, time.Time{}); err == nil {
+		t.Fatal("a row of another event was accepted")
+	}
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, eventID, []*NotificationOutboxRow{
+		{ID: "new-4", TargetID: targetID, Kind: NotificationKindCase, CaseID: "c", PayloadJSON: `{}`},
+	}, time.Time{}); err == nil {
+		t.Fatal("a case row was accepted")
+	}
+	if err := s.NotificationOutbox.ReplaceHeld(ctx, "", nil, time.Time{}); err == nil {
+		t.Fatal("an empty event id was accepted")
+	}
+	check("refused rows")
+
+	// And it is still released at its own time.
+	if n, err := s.NotificationOutbox.ReleaseHeldDue(ctx, release); err != nil || n != 1 {
+		t.Fatalf("release: %d %v", n, err)
+	}
+}

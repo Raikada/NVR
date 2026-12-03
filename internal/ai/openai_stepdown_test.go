@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -419,21 +420,32 @@ func TestOpenAIModelWithoutVision(t *testing.T) {
 
 // 12. A conversation too long for the model is trimmed in two steps.
 func TestOpenAIConversationTooLong(t *testing.T) {
+	// What the fake answers next. The adapter stops reading a reply at
+	// [DONE] and may send its next request on a new connection while
+	// the handler that wrote the reply is still running, so the fake
+	// decides and updates this under a lock BEFORE it writes anything:
+	// a request can then never see what the one before it left behind.
+	var mu sync.Mutex
 	refuse := 0
 	status := http.StatusBadRequest
 	next := ""
 	f := newOAFake(t, func(_ int, _ map[string]any, w http.ResponseWriter, _ *http.Request) {
-		if refuse > 0 {
+		mu.Lock()
+		refused, code, id := refuse > 0, status, ""
+		if refused {
 			refuse--
-			oaRefuse(w, status, "This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens.")
-			return
+		} else {
+			id, next = next, ""
 		}
-		if next != "" {
-			oaSSE(w, oaToolDelta(oaCall(0, next, "get_frames", `{"camera":"door"}`)), oaFinish("tool_calls"), "[DONE]")
-			next = ""
-			return
+		mu.Unlock()
+		switch {
+		case refused:
+			oaRefuse(w, code, "This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens.")
+		case id != "":
+			oaSSE(w, oaToolDelta(oaCall(0, id, "get_frames", `{"camera":"door"}`)), oaFinish("tool_calls"), "[DONE]")
+		default:
+			oaReplyText(w, "ok")
 		}
-		oaReplyText(w, "ok")
 	})
 	ctx := context.Background()
 	conv := f.provider(oaKey).NewConversation(ConversationConfig{Model: "m", System: "sys", Tools: oaTools})
@@ -441,12 +453,16 @@ func TestOpenAIConversationTooLong(t *testing.T) {
 	long := func(ch string) string { return strings.Repeat(ch, 300) }
 	ask := func(question, id, result string, pics int, refusals int) (*Turn, error) {
 		t.Helper()
+		mu.Lock()
 		next = id
+		mu.Unlock()
 		turn, err := conv.SendUser(ctx, question, nil)
 		if err != nil || len(turn.ToolCalls) != 1 {
 			t.Fatalf("%s: turn %+v err %v", question, turn, err)
 		}
+		mu.Lock()
 		refuse = refusals
+		mu.Unlock()
 		res := ToolResult{Text: result}
 		for range pics {
 			res.Images = append(res.Images, jpg)
@@ -513,8 +529,10 @@ func TestOpenAIConversationTooLong(t *testing.T) {
 
 	// Refused every time: the error says so, and the server is not
 	// asked more often than there are steps. 413 means the same.
+	mu.Lock()
 	status = http.StatusRequestEntityTooLarge
 	refuse = 100
+	mu.Unlock()
 	before = f.count()
 	_, err := conv.SendUser(ctx, "fourth", nil)
 	if !errors.Is(err, ErrContextTooLong) {

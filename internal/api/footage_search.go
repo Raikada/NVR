@@ -93,7 +93,7 @@ func (a *API) onV1FootageSearch(ctx *gin.Context) {
 	for _, k := range ctx.QueryArray("kind") {
 		if !footageKindPattern.MatchString(k) {
 			a.writeError(ctx, http.StatusBadRequest,
-				errors.New("kind must be person, vehicle, animal, motion or an event type id"))
+				errors.New("kind must be person, vehicle, animal, object, motion or an event type id"))
 			return
 		}
 		if seenKind[k] {

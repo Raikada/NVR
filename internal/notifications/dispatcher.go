@@ -67,6 +67,15 @@ type Dispatcher struct {
 	// lastSmartPrune is when old decisions were last removed. Only the
 	// bus consumer touches it.
 	lastSmartPrune time.Time
+	// deferred holds, by event id, the triage-log lines of motion events
+	// that are waiting for local detection. Only the bus consumer
+	// touches it. It is memory only: a restart loses a log line, never
+	// a notification.
+	deferred map[string]deferredPass
+	// clock is time.Now except in tests.
+	clock func() time.Time
+	// eventTargets is the outbox's EventTargets except in tests.
+	eventTargets func(ctx context.Context, eventID string) ([]string, error)
 }
 
 // DetectionSource says what local detection sees at a camera; nil JSON
@@ -116,9 +125,11 @@ func NewDispatcher(
 		store: st, vault: vault, events: evs,
 		bus: bus, unsub: unsub,
 		site: site, signURL: signURL,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
-		logger:     log,
-		sendEmail:  SendEmail,
+		httpClient:   &http.Client{Timeout: 5 * time.Second},
+		logger:       log,
+		sendEmail:    SendEmail,
+		clock:        time.Now,
+		eventTargets: st.NotificationOutbox.EventTargets,
 	}
 }
 
@@ -149,42 +160,73 @@ func (d *Dispatcher) runBusConsumer(ctx context.Context) {
 			if !ok {
 				return
 			}
-			d.handleEvent(ctx, ev)
+			d.handle(ctx, ev)
 		}
 	}
 }
 
-func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
+// UpgradeWait is how long the notification of a plain motion event waits
+// for local detection to say what moved. It applies only while local
+// detection is watching that camera.
+const UpgradeWait = 5 * time.Second
+
+// handle deals with one message from the events bus. A new event and an
+// event that was given a higher type are notified about; another report
+// joining an event, and the assistant's judgement being attached, are
+// not: a target gets one message for an event.
+func (d *Dispatcher) handle(ctx context.Context, ev events.Event) {
+	switch ev.Change {
+	case events.Created:
+		d.handleEvent(ctx, ev)
+	case events.Upgraded:
+		d.handleUpgrade(ctx, ev)
+	}
+}
+
+// watching says whether local detection is looking at a camera now: it
+// is on and has examined a picture of that camera in the last seconds.
+func (d *Dispatcher) watching(cameraID string, now time.Time) bool {
+	d.mu.RLock()
+	fn := d.detections
+	d.mu.RUnlock()
+	return fn != nil && len(fn(cameraID, now)) > 0
+}
+
+// eventParts loads what every notification of an event needs. ok is
+// false when there is nothing to notify about.
+func (d *Dispatcher) eventParts(ctx context.Context, ev events.Event) (subs []SubscriptionView, cam *store.Camera, evType *store.EventType, ok bool) {
 	subs, err := d.subscriptions(ctx)
 	if err != nil {
-		if d.logger != nil {
-			d.logger.Log(logger.Warn, "[notifications] load subscriptions: %v", err)
-		}
-		return
+		d.logf(logger.Warn, "[notifications] load subscriptions: %v", err)
+		return nil, nil, nil, false
 	}
-	cam, _ := d.store.Cameras.GetByID(ctx, ev.CameraID)
-	evType, _ := d.store.EventTypes.GetByID(ctx, ev.TypeID)
+	cam, _ = d.store.Cameras.GetByID(ctx, ev.CameraID)
+	evType, _ = d.store.EventTypes.GetByID(ctx, ev.TypeID)
 	if cam == nil || evType == nil {
-		return
+		return nil, nil, nil, false
 	}
-	now := time.Now().UTC()
-	// With smart notifications on and ready, the rows of an event that
-	// reports more than motion are stored held: the assistant decides
-	// what becomes of them, and if it has not by releaseAt they go out
-	// as they are. A bookmark or a talk is made by a person in the
-	// client and is never held. Plain motion and a camera going offline
-	// or coming back are never shown to the assistant (elevate.Event):
-	// their rows are stored exactly as with smart notifications off.
-	gate := d.smartGate()
-	active := gate != nil && gate.Active()
-	personMade := ev.TypeID == "bookmark" || ev.TypeID == "talk"
-	elevated := elevate.Event(ev.TypeID, ev.Source)
-	hold := active && !personMade && elevated
-	releaseAt := now.Add(SmartMaxWait)
-	var heldTargets []string
-	queued := 0
+	return subs, cam, evType, true
+}
+
+// eventRows builds one outbox row per target that has a subscription
+// matching the event, in the order of the subscriptions. The first
+// matching subscription of a target wins: a target gets one message for
+// an event however many of its subscriptions match. Targets in skip get
+// none. With alsoAs set, a subscription that would match the event if
+// its type were alsoAs counts as matching too.
+func (d *Dispatcher) eventRows(
+	ev events.Event, cam *store.Camera, evType *store.EventType,
+	subs []SubscriptionView, now time.Time, skip []string, alsoAs string,
+) []*store.NotificationOutboxRow {
+	was := ev
+	was.TypeID = alsoAs
+	var rows []*store.NotificationOutboxRow
+	var targets []string
 	for _, sub := range subs {
-		if !matches(sub, ev, now) {
+		if containsString(skip, sub.TargetID) || containsString(targets, sub.TargetID) {
+			continue
+		}
+		if !matches(sub, ev, now) && (alsoAs == "" || !matches(sub, was, now)) {
 			continue
 		}
 		p := Build(uuid.New().String(), d.site, &ev, cam, evType)
@@ -193,47 +235,186 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
 			p.ThumbnailURL = d.signURL(ev.ID, "thumb")
 		}
 		raw, _ := json.Marshal(p)
-		row := &store.NotificationOutboxRow{
+		rows = append(rows, &store.NotificationOutboxRow{
 			ID: p.DeliveryID, TargetID: sub.TargetID, EventID: ev.ID,
 			PayloadJSON: string(raw), State: "pending",
 			NextAttemptAt: now, CreatedAt: now,
-		}
-		if hold {
-			err = d.store.NotificationOutbox.InsertHeld(ctx, row, releaseAt)
-		} else {
+		})
+		targets = append(targets, sub.TargetID)
+	}
+	return rows
+}
+
+// handleEvent queues the notifications of a new event.
+func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
+	subs, cam, evType, ok := d.eventParts(ctx, ev)
+	if !ok {
+		return
+	}
+	now := d.clock().UTC()
+	// With smart notifications on and ready, the rows of an event that
+	// reports more than motion are stored held: the assistant decides
+	// what becomes of them, and if it has not by releaseAt they go out
+	// as they are. A bookmark or a talk is made by a person in the
+	// client and is never held. Plain motion and a camera going offline
+	// or coming back are never shown to the assistant (elevate.Event).
+	gate := d.smartGate()
+	q := queued{
+		gate: gate, active: gate != nil && gate.Active(),
+		personMade: ev.TypeID == "bookmark" || ev.TypeID == "talk",
+		elevated:   elevate.Event(ev.TypeID, ev.Source),
+	}
+	q.hold = q.active && !q.personMade && q.elevated
+	// A plain motion event waits a few seconds for local detection to
+	// say what moved, so that the one message a target gets can say
+	// "person". Only while local detection is watching that camera: with
+	// it off, starting, or not seeing the camera, nothing is delayed.
+	// The wait uses the held state too, so the tick releases the rows
+	// when the time is up, also after a restart.
+	q.wait = !q.hold && ev.TypeID == elevate.TypeMotion && d.watching(ev.CameraID, now)
+	switch {
+	case q.hold:
+		q.releaseAt = now.Add(SmartMaxWait)
+	case q.wait:
+		q.releaseAt = now.Add(UpgradeWait)
+	}
+	for _, row := range d.eventRows(ev, cam, evType, subs, now, nil, "") {
+		var err error
+		if q.releaseAt.IsZero() {
 			err = d.store.NotificationOutbox.Insert(ctx, row)
+		} else {
+			err = d.store.NotificationOutbox.InsertHeld(ctx, row, q.releaseAt)
 		}
 		if err != nil {
-			if d.logger != nil {
-				d.logger.Log(logger.Warn, "[notifications] enqueue: %v", err)
-			}
+			d.logf(logger.Warn, "[notifications] enqueue: %v", err)
 			continue
 		}
-		queued++
-		if hold && !containsString(heldTargets, sub.TargetID) {
-			heldTargets = append(heldTargets, sub.TargetID)
-		}
+		q.targets = append(q.targets, row.TargetID)
 	}
-	if active && !personMade && !elevated && queued > 0 {
-		// The notification is already queued as usual. The triage log
-		// says why the assistant never saw the event; a failure to write
-		// that changes nothing about the notification.
-		if err := d.store.SmartNotifications.Pass(ctx, &store.SmartDecision{
+	d.afterQueued(ctx, ev, cam, evType, q, now)
+}
+
+// handleUpgrade deals with an event that a later report gave a higher
+// type (motion became a person). Targets that were already told about
+// it get nothing more. For every other target the notification is built
+// from the event as it now is, and takes the place of one still waiting
+// to go out as motion. A target subscribed only to motion still gets
+// its one message, now saying what moved. A waiting row of a target that
+// no longer matches (its quiet hours began during the wait) is not
+// replaced and not removed: it goes out as motion when its wait ends.
+func (d *Dispatcher) handleUpgrade(ctx context.Context, ev events.Event) {
+	// The log line "not shown to the assistant" was about the motion
+	// event; it is no longer true.
+	delete(d.deferred, ev.ID)
+	done, err := d.eventTargets(ctx, ev.ID)
+	if err != nil {
+		// Whatever is waiting goes out by itself when its time comes.
+		d.logf(logger.Warn, "[notifications] event %s was upgraded, but who was told could not be read: %v", ev.ID, err)
+		return
+	}
+	subs, cam, evType, ok := d.eventParts(ctx, ev)
+	if !ok {
+		return
+	}
+	now := d.clock().UTC()
+	rows := d.eventRows(ev, cam, evType, subs, now, done, elevate.TypeMotion)
+	if len(rows) == 0 {
+		// Nobody left to tell. A row still waiting (its subscription
+		// stopped matching in the meantime) is left to go out as it is.
+		return
+	}
+	gate := d.smartGate()
+	q := queued{
+		gate: gate, active: gate != nil && gate.Active(),
+		personMade: ev.TypeID == "bookmark" || ev.TypeID == "talk",
+		elevated:   elevate.Event(ev.TypeID, ev.Source),
+	}
+	q.hold = q.active && !q.personMade && q.elevated
+	if q.hold {
+		q.releaseAt = now.Add(SmartMaxWait)
+	}
+	if err := d.store.NotificationOutbox.ReplaceHeld(ctx, ev.ID, rows, q.releaseAt); err != nil {
+		// Nothing was changed: the waiting rows go out as motion.
+		d.logf(logger.Warn, "[notifications] replace the waiting notifications of event %s: %v", ev.ID, err)
+		return
+	}
+	for _, row := range rows {
+		q.targets = append(q.targets, row.TargetID)
+	}
+	d.afterQueued(ctx, ev, cam, evType, q, now)
+}
+
+// queued is what was decided about an event's rows while they were stored.
+type queued struct {
+	gate       SmartGate
+	active     bool      // smart notifications is on and ready
+	personMade bool      // a bookmark or a talk
+	elevated   bool      // more than motion
+	hold       bool      // the rows are held for the assistant
+	wait       bool      // the rows are held for local detection
+	releaseAt  time.Time // when held rows go out by themselves; zero: not held
+	targets    []string  // the targets a row was stored for
+}
+
+// deferredPass is a triage-log line that is written once a motion
+// event's wait for local detection is over.
+type deferredPass struct {
+	due      time.Time
+	decision store.SmartDecision
+}
+
+// afterQueued does what follows storing an event's rows: the triage-log
+// line for an event the assistant is not shown, or the offer to the
+// assistant of one whose rows are held for it.
+func (d *Dispatcher) afterQueued(ctx context.Context, ev events.Event, cam *store.Camera, evType *store.EventType, q queued, now time.Time) {
+	if q.active && !q.personMade && !q.elevated && len(q.targets) > 0 {
+		// The triage log says why the assistant never saw the event; a
+		// failure to write that changes nothing about the notification.
+		dec := store.SmartDecision{
 			EventID: ev.ID, CameraID: ev.CameraID, EventKind: ev.TypeID, OccurredAt: ev.OccurredAt,
 			Reason: SmartPassedNotElevated, DecidedAt: now,
-		}); err != nil && d.logger != nil {
-			d.logger.Log(logger.Warn, "[notifications] record an event not shown to the assistant: %v", err)
+		}
+		if q.wait {
+			// Writing it now would send the waiting rows at once (Pass
+			// releases them), and it may yet become an event the
+			// assistant is shown. The tick writes it when the wait ends.
+			if d.deferred == nil {
+				d.deferred = map[string]deferredPass{}
+			}
+			d.deferred[ev.ID] = deferredPass{due: q.releaseAt, decision: dec}
+		} else {
+			d.recordPass(ctx, &dec)
 		}
 	}
-	if hold && len(heldTargets) > 0 && !gate.Offer(SmartEvent{
-		Event: ev, Camera: cam, Type: evType, TargetIDs: heldTargets, ReleaseAt: releaseAt,
+	if q.hold && len(q.targets) > 0 && !q.gate.Offer(SmartEvent{
+		Event: ev, Camera: cam, Type: evType, TargetIDs: q.targets, ReleaseAt: q.releaseAt,
 		Detections: d.detectionsFor(ev),
 	}) {
 		// Not taken (its queue is full, or it has just stopped): the
 		// notifications go out now, as if it were off.
-		if _, err := d.store.NotificationOutbox.ReleaseHeldEvent(ctx, ev.ID); err != nil && d.logger != nil {
-			d.logger.Log(logger.Warn, "[notifications] release held: %v", err)
+		if _, err := d.store.NotificationOutbox.ReleaseHeldEvent(ctx, ev.ID); err != nil {
+			d.logf(logger.Warn, "[notifications] release held: %v", err)
 		}
+	}
+}
+
+func (d *Dispatcher) recordPass(ctx context.Context, dec *store.SmartDecision) {
+	if err := d.store.SmartNotifications.Pass(ctx, dec); err != nil {
+		d.logf(logger.Warn, "[notifications] record an event not shown to the assistant: %v", err)
+	}
+}
+
+// writeDeferred writes the triage-log lines of motion events whose wait
+// for local detection has ended without an upgrade.
+func (d *Dispatcher) writeDeferred(ctx context.Context, now time.Time) {
+	for id, p := range d.deferred {
+		if now.Before(p.due) {
+			continue
+		}
+		delete(d.deferred, id)
+		dec := p.decision
+		dec.DecidedAt = now.UTC()
+		d.recordPass(ctx, &dec)
 	}
 }
 

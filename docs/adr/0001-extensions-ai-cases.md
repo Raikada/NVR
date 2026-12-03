@@ -12,7 +12,7 @@ That workspace is not on the machine this work is done on, and the
 recorder is, for now, run by one person for personal use. So the
 decisions are recorded here, next to the code, and each one that
 belongs in the platform docs is listed in
-[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D33)
+[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D35)
 so it can be moved when the platform docs are available. Nothing in
 this ADR renames or removes an existing shape.
 
@@ -65,8 +65,10 @@ installed. It is now opened at startup (`api.OpenDurableAudit`, under
 
 - `AuditLogEntry.actor_kind` gains `ai`. `actor_id` is
   `<task>:<model>` (`copilot:claude-opus-5-5`,
-  `triage:claude-haiku-5-5`, `investigation:claude-opus-5-5`,
-  `notifications:claude-opus-5-5`). The `on_behalf_of` attribute is
+  `triage:claude-opus-5-5`, `investigation:claude-opus-5-5`,
+  `notifications:claude-opus-5-5`). The model is the same in every
+  one of them: the one chosen on the AI assistant card (decision 17).
+  The `on_behalf_of` attribute is
   the user id for chat, or `auto` for auto investigations and smart
   notifications. Entries from one conversation or investigation share
   `correlation_id`; those about one event's notification use the
@@ -264,9 +266,9 @@ wire shapes are in `internal/defs/case.go`; the tables (`cases`,
 ### 8. Auto investigations (done)
 
 A second extension, `auto_investigations`. With it on, the recorder
-groups its own camera events into incidents, has a small model score
-each one (triage), and lets the assistant's model open and build a
-case only for those that score high enough. A person then confirms or
+groups its own camera events into incidents, has the assistant's
+model score each one (triage), and lets the same model open and build
+a case only for those that score high enough. A person then confirms or
 dismisses the case. It needs the assistant switched on with a
 connection. The code is `internal/api/auto_*.go`; the tables and
 columns are migration 0035.
@@ -276,7 +278,10 @@ columns are migration 0035.
   - the event kinds that count are person, vehicle, doorbell,
     line_cross and tamper, on every camera, at every hour. Plain
     motion never starts an incident, and neither does an event the
-    assistant made itself (decision 16);
+    assistant made itself (decision 16). An `object` event (a bag, a
+    knife, a bat; decision 18) does not start one either. A motion
+    event that is upgraded to a person or a vehicle (decision 19)
+    counts from the moment it was upgraded;
   - events within 120 seconds of the first one are one incident, so a
     person crossing three cameras is triaged once;
   - a camera that keeps reporting the same kind of event starts one
@@ -291,11 +296,14 @@ columns are migration 0035.
     pruning of the incident log, go on while the card is switched
     off (`RunAutoUpkeep`): a case it opened must not keep footage for
     ever because it was switched off afterwards.
-- **Models.** The investigation uses the assistant's connection, model
-  and effort. Triage uses the small model picked for the
-  connection when it was added (decision 13), `claude-haiku-5-5` on a
-  Claude connection added before that, and otherwise the assistant's
-  model (`autoTriageModel`).
+- **One model.** Triage and the investigation both use the
+  assistant's connection, model and effort (decision 17). The first
+  version scored incidents with a second, smaller model; the owner
+  removed that. The incident keeps which model scored it
+  (`triage_model`), which is now always the assistant's.
+- **The assistant's score is written on the events.** After an
+  incident is scored, each of its events gets the score and the
+  reason as a step of its trail (decision 19).
 - **Triage** is one model call per incident: the events as text, up
   to six of the cameras' own snapshots, and as examples up to ten
   automatic cases a person has already confirmed or dismissed. The reply
@@ -576,8 +584,12 @@ The code is `internal/api/smart_notifications*.go`,
   its snapshot (waited for up to 2 seconds), the events of the last
   five minutes on all cameras that are more than motion, the
   notifications sent or waiting in the last ten, and what it recently
-  chose not to send. Results of the recorder's own detection models
-  are passed too once they exist; nothing fills them yet.
+  chose not to send. What local detection sees at the camera is
+  passed too (decision 14). A motion event that a later report
+  upgrades to a person, a vehicle, an animal or an object is put to
+  the model then, as the event it has become (decision 19). The
+  model's title and summary are stored on the event, so the event
+  list shows them.
 - **Plain motion, and a camera going offline or coming back, are not
   shown to it.** Their notifications are stored and sent exactly as
   with smart notifications off: not held, not delayed, and nothing
@@ -615,7 +627,9 @@ The code is `internal/api/smart_notifications*.go`,
   case: the model is told a press is always urgent and sent now, and
   fail-open covers the rest.
 - **What is sent** is one message per target, to every target whose
-  subscription matched any event in it: webhook schema
+  subscription matched any event in it (a target has one held row per
+  event however many of its subscriptions match; decision 19): webhook
+  schema
   `raikada.notification.v1`, event name `notification.smart`, with
   the model's title and summary, up to 20 events and a link. Outbox
   rows gain `kind` `smart` and states `held`, `merged`, `suppressed`.
@@ -642,8 +656,9 @@ The code is `internal/api/smart_notifications*.go`,
 
 ### 12. New dependencies
 
-Decisions 10, 11 and 13 added no module. Decision 14 added one, and
-two programs that are downloaded, not built in.
+Decisions 10, 11, 13 and 15 to 19 added no module and no npm
+package. Decision 14 added one, and two programs that are downloaded,
+not built in.
 
 - **`github.com/anthropics/anthropic-sdk-go/v2`** (added, v2.17.0):
   the Claude adapter. The alternative was hand-written HTTP and
@@ -721,11 +736,12 @@ protocol, OpenAI's chat completions, so one adapter covers them.
   never used. A server the owner runs gets the first model it lists.
   If nothing fits, or the server lists nothing, the connection has no
   model, the card says "Choose a model below", and a chat is refused
-  until one is chosen. A second, small model for scoring incidents
-  (`triage_model`) is picked the same way where the provider clearly
-  has one; otherwise triage uses the assistant's model. Neither is a
-  setting, and the models are not picked again when the key is
-  replaced.
+  until one is chosen. It is not a setting of the connection, and it
+  is not picked again when the key is replaced. The first build also
+  picked a second, smaller model per connection for scoring incidents
+  (`triage_model`). Decision 17 removed it: every call uses the one
+  model chosen on the card. The column `ai_connections.triage_model`
+  (migration 0037, released) stays in the table, unused.
 - **No prices, no model catalog, no per-task model settings, no
   capability flags**, although the spec had them. That is decision 9:
   cost is between the owner and his provider, and a list of what every
@@ -862,10 +878,15 @@ starts a worker process (`raikada worker detect`, the same binary)
 and feeds it every camera's video. The worker decodes, gates on
 motion, runs the detector on the processor and returns detections;
 the recorder tracks them (association, stationary objects, best
-picture per track) and raises ordinary `person`, `vehicle` and
-`animal` events through `events.Service.Insert`, so snapshots,
-notifications, smart notifications, auto investigations and anything
-else that follows events picks them up. Smart notifications are given
+picture per track) and reports what it finds through
+`events.Service.Insert`, so snapshots, notifications, smart
+notifications, auto investigations and anything else that follows
+events picks it up. At first it followed 13 of the detector's labels
+and every report was a `person`, `vehicle` or `animal` event of its
+own. Since decision 18 it follows all 80 labels and raises an event
+for 24 of them (type `object` for a bag, a knife or a bat); since
+decision 19 a report joins the event the camera already raised for
+the same occurrence instead of making a second one. Smart notifications are given
 what local detection sees at the camera. A fifth guard tool, `speak`
 (decision 10): text becomes speech with a local voice run as a child
 process, is resampled to what the camera's back channel takes, and is
@@ -1018,10 +1039,12 @@ cgo.
 - **A camera's own time is trusted only within 2 seconds of the
   recorder's clock.** A camera clock hours off would otherwise make
   the once-a-second sweep drop every track.
-- **One event per camera and kind in 10 seconds, and the rest are
+- **One report per camera and kind in 10 seconds, and the rest are
   not raised later.** A second person arriving with the first is in
   the first event's `others`. Five people together are one event,
-  not five over 50 seconds.
+  not five over 50 seconds. (Since decision 18 the 10 seconds are
+  counted per sort of thing, so a knife and a backpack three seconds
+  apart are both reported.)
 - **After 10 seconds of silence from a camera, what is seen when it
   returns counts as already there,** so a reconnect raises nothing
   for a parked car.
@@ -1389,7 +1412,10 @@ every call in the table uses it; none restates it.
   and a test holds the two together.
 - A **segment** is elevated when its class is `interesting` and that
   is so because local detection followed a moving person, vehicle or
-  animal in it, or because an event that passes the rule fell in it.
+  animal in it (or a bag, a knife or a bat: the labels that raise an
+  event, decision 18), or because an event that passes the rule fell
+  in it. Things that are only noted (a chair, a bottle) never make a
+  segment elevated.
   Class `motion`, `quiet` and `unknown` are never elevated. A segment
   that is interesting only because the assistant spoke in it is not
   elevated.
@@ -1416,7 +1442,9 @@ camera's. Two fixed constants:
   local detection raises a new event when a person who stood still
   for a minute moves again, or when its tracker loses and finds them.
   A person at the door for five minutes, setting the camera off again
-  and again, is one occurrence and one call. A new visit four or ten
+  and again, is one occurrence and one call. (Since decision 19 it is
+  also one event: the same two constants decide which reports join an
+  event, so the debounce seldom has anything left to do.) A new visit four or ten
   minutes later is more than three minutes after the last event, so
   it is a new occurrence and is looked at afresh.
 - **`Longest` = 10 minutes.** It caps an occurrence. A camera that
@@ -1454,7 +1482,10 @@ press either. Two presses are two calls.
   being collected joins it, as context for the one triage call that
   incident already costs. A repeat that would start a new incident
   is dropped: no incident, no triage, no investigation. The event
-  itself stays in the events table. An event already in a stored
+  itself stays in the events table. (That was written when every
+  report was its own event. Since decision 19 most repeats join the
+  event that is already there and never reach this step; it still
+  covers what is left, such as the first report after a restart.) An event already in a stored
   incident still counts towards its occurrence, so after a restart
   its repeats are not triaged as new. Nothing is debounced while the
   assistant is off, and the occurrences belong to one run of the
@@ -1545,8 +1576,8 @@ was added.
 - **A debounce in the dispatcher.** A burst larger than the worker's
   queue (64) while the leader's call is still running goes out as
   ordinary notifications, as before. Elevated kinds do not arrive at
-  that rate; local detection raises one event per camera and kind
-  per 10 seconds.
+  that rate; local detection reports at most once per camera and sort
+  of thing per 10 seconds, and repeats join one event (decision 19).
 - **A "repeated N times for M minutes" line** in the triage or
   decision text. The decision text already lists the recent elevated
   events.
@@ -1557,12 +1588,428 @@ was added.
 - **Any change to the investigation step, the guard tools, a
   person's chat, or search.** The investigation of an elevated
   incident may look at whatever a guard would.
-- **A debounce or a smaller model for descriptions.**
+- **A debounce or a smaller model for descriptions.** (Decision 17
+  later ruled a second model out everywhere.)
 - **Animal and package events starting an incident.** The shared
   rule allows them; the owner's fixed list for incidents does not,
   and widening it would send more, not less.
 - `internal/stream`, `internal/recorder`, `internal/recordstore`,
   retention and the class rules are untouched.
+
+### 17. One model for everything (owner, 2026-12-03)
+
+The owner asked for it:
+
+> "I only want to use one model for everything. if I selected opus,
+> never use haiku."
+
+Until now triage (scoring an incident, decision 8) ran on a second,
+smaller model that the recorder picked by itself when a connection
+was added (decision 13): `claude-haiku-5-5` on a Claude connection.
+The owner chose a model on the card and the recorder then used
+another one for part of the work without saying so. That is removed.
+This replaces the spec's "a connection and model per task" and "a
+cheap model triages", and the parts of decisions 8, 9 and 13 that
+named a triage model.
+
+- **One function says which model a call uses**:
+  `aiModelFor(purpose, assistant)` in `internal/api/ai_model.go`. The
+  purposes are chat (plain or inside a case), triage, investigation,
+  notification (the decision about an event, and the guard turn after
+  an urgent one) and footage (describing recorded footage). For every
+  one of them the model is the one chosen on the AI assistant card.
+  Every place that calls a provider reads its model and effort from
+  this function and from nothing else, and one test drives each path
+  once and checks the model that was asked for.
+- **Effort.** The card's effort is used for every call but one:
+  describing footage always uses `low`. That is one call per stretch
+  of footage, in the background, where being quick matters more than
+  depth. It is the only fixed effort, and it is written in that one
+  function. Triage used to send no effort to the small model; it now
+  sends the card's, like the investigation that follows it. Its
+  two-minute timeout stays.
+- **What was removed**: the function that chose a triage model, the
+  list of small models per provider, and the reading and writing of a
+  triage model on a connection. Card and prompt texts no longer
+  mention a small or fast model.
+- **The column `ai_connections.triage_model` stays in the table,
+  unused.** Migration 0037 is released and is not edited, and nothing
+  is gained by a migration that drops a column. A row written by
+  v1.17.3 with a value in it still loads; new rows do not name it.
+- **`triage_model` on an incident stays on the wire**
+  (`GET /v1/ai/incidents`). It is a record of which model scored the
+  incident, and old incidents truthfully say the small one. From now
+  on it is always the assistant's model. Audit actor ids keep the
+  form `<task>:<model>`; `triage:<model>` now carries the assistant's
+  model.
+- **A test reads the source**: no non-test file of the recorder's AI
+  code names a small model or a triage model, apart from the three
+  files that hold the incident's record.
+
+**One exception is announced and not built.** The owner wants the
+live voice at a doorbell to use the provider's quickest model, where
+a pause of seconds is worse than a plainer answer. That is a later
+pass. It will be one more purpose and one more case in `aiModelFor`;
+model choice goes nowhere else.
+
+What it costs: triage runs once per incident on the larger model, so
+it is slower and dearer than before. The owner chose that knowingly;
+the recorder does not count cost (decision 9).
+
+### 18. Local detection follows all 80 labels (owner, 2026-12-03)
+
+The owner asked for it:
+
+> "add all of those labels and simplify the label UI"
+
+The detector (YOLO26n, decision 14) knows 80 kinds of thing. Local
+detection followed 13 of them: a person, six vehicles and six
+animals. It now follows all 80. This replaces "raises person, vehicle
+and animal events" in decision 14.
+
+**One table.** A new package, `internal/labels`, holds what the
+recorder knows about each label: its kind (`person`, `vehicle`,
+`animal`, or `object` for everything else), whether a new or newly
+moving one raises an event, and its name in plain words ("Potted
+plant"; four are not just the label with a capital: TV, Phone, Hair
+dryer, Ball). Nothing else restates it. It is fixed in code; there is
+no setting and no per-camera list.
+
+| Kind | Raises an event | Labels |
+|---|---|---|
+| person | yes | person |
+| vehicle | yes | bicycle, car, motorcycle, airplane, bus, train, truck, boat |
+| animal | yes | bird, cat, dog, horse, sheep, cow, elephant, bear, zebra, giraffe |
+| object | yes | backpack, handbag, suitcase, knife, baseball bat |
+| object | no (noted only) | traffic light, fire hydrant, stop sign, parking meter, bench, umbrella, tie, frisbee, skis, snowboard, sports ball, kite, baseball glove, skateboard, surfboard, tennis racket, bottle, wine glass, cup, fork, spoon, bowl, banana, apple, sandwich, orange, broccoli, carrot, hot dog, pizza, donut, cake, chair, couch, potted plant, bed, dining table, toilet, tv, laptop, mouse, remote, keyboard, cell phone, microwave, oven, toaster, sink, refrigerator, book, clock, vase, scissors, teddy bear, hair drier, toothbrush |
+
+24 labels raise an event (1 + 8 + 10 + 5); 56 are noted only; 80 in
+all.
+
+**Why these raise and those do not.** An event is for what a guard
+would turn his head for. Something alive or driving always is. Of
+things, only what is brought in or left behind (a backpack, a
+handbag, a suitcase) and what can hurt (a knife, a baseball bat).
+Furniture, fixtures, street furniture, appliances, tableware, food,
+sports gear and desk things sit in view all day or come and go with a
+person who raises the event anyway; a "laptop" event every time a lid
+opens, or a "chair" event every time the detector flickers, is the
+noise the owner asked to be rid of. They are still followed, so they
+show in what detection sees now and, when one is moved, on the
+footage record where it can be searched ("chair", "bottle"). A noted
+thing that never moves is on no record, exactly as a parked car is on
+none today. Stated cost: a knife in a kitchen raises a Knife event
+beside the Person event each time someone cooks in view.
+
+**What changes.**
+
+- *The tracker* asks the table. Whether two detections can be the
+  same thing is decided by the label's family: the kind for a person,
+  a vehicle or an animal (a pickup the model calls `car` in one
+  picture and `truck` in the next is one vehicle), and the label
+  itself for an object (a cup is never a bowl, and a cup on a table
+  does not hide the table). A noted thing is followed like any other,
+  becomes stationary, and is listed in what detection sees now; it
+  never raises an event whatever it does.
+- *A new event type, `object`* (migration 0039), display name
+  "Object", kept as long as a person event. The event's `label` says
+  which thing ("backpack"). A notification subscription can name the
+  type. If an operator already made a custom type with that id, it is
+  left as it is.
+- *The card's count* ("objects in view") counts only things that
+  raise an event, so it is not the furniture.
+- *Footage records* (decision 15) list every moving thing with its
+  kind and count, noted ones included; that is what makes "chair"
+  searchable. Only a moving thing that raises an event makes a minute
+  count towards class `interesting`. A minute in which only a noted
+  thing moved is a motion minute. No footage is classed lower than
+  before: every label v1.17.3 followed still raises.
+  `GET /v1/footage/search` accepts `kind=object`.
+- *What reaches the assistant unasked* (decision 16). An `object`
+  event is more than motion and may be put to the assistant. A
+  segment is elevated for its objects only when one of them raises an
+  event (`elevate.RaisingObjects`). When the assistant is asked what
+  detection sees at a camera, it gets everything followed, noted
+  things included: that is what a guard looking at the screen sees.
+- *Auto investigations are not widened.* The kinds that start an
+  incident stay person, vehicle, doorbell, line_cross and tamper
+  (decision 8). A bag or a knife almost always comes with a person,
+  who starts the incident. This is the owner's list and it is his to
+  change: adding `object` would be one word in `autoEventKinds`.
+- *Load.* The worker already decoded all 80 classes and already runs
+  again every 10 seconds while its last run found anything. Only the
+  tracker has more to do, and that is a few dozen boxes.
+
+**The simpler label UI** is in the client: one chip per event that
+names the thing ("Dog", "Backpack"), never a kind and a label side by
+side; one row of choices (All, People, Vehicles, Animals, Objects,
+Motion, Other) with a small box to find a specific thing by typing.
+There is no endpoint that lists the labels: the client names a thing
+from its label by the same rule as `labels.Name`.
+
+### 19. One event per occurrence, improved at each step (owner, 2026-12-03)
+
+The owner asked for it:
+
+> "I want to make sure events are going through the different
+> escalations properly and being improved at each step instead of
+> having one event get created as a motion event from the camera, a
+> person from the yolo model, and then a third event with a
+> description from the assistant. All of those would just be noisy."
+
+Until now every report was its own event: the camera's motion report,
+local detection's "person" a second later, and the assistant's
+judgement somewhere else again. This replaces that, in decisions 11,
+14 and 16 and in the earlier design of the debounce ("the event
+itself stays in the events table" for every repeat).
+
+**The idea.** An event is one occurrence at one camera. The first
+report of it creates the row. Later reports of the same occurrence
+(the camera's own motion or person report, local detection's finding,
+the assistant's judgement) update that row: its type can only move up
+(motion to person, vehicle, animal or object), and each step is added
+to an ordered trail on the event. An update is published on the same
+bus as a new event, marked with what changed. One row in every list;
+one notification per target.
+
+**Which reports are the same occurrence.** `internal/elevate/sighting.go`
+holds the rule (`Join`). The sighting types are `motion`, `person`,
+`vehicle`, `animal` and `object`; motion ranks below the four named
+ones, and a type never moves down. A report is compared with the
+events still open at its camera. An event is open while its latest
+report is less than `Quiet` (3 minutes) old and its first less than
+`Longest` (10 minutes) old. All times are the recorder's clock, never
+a camera's.
+
+1. A report that is not a sighting is always its own event: a
+   doorbell press, a line crossing, tampering, a package, a bookmark,
+   a talk, a camera going offline or coming back, any custom type.
+2. A report that names a thing joins an open event of the same type
+   (for `object`: and the same label). Otherwise it upgrades an open
+   motion event that began less than `UpgradeWithin` (30 seconds)
+   before. Otherwise it is a new event. A person while a vehicle
+   event is open is a second event: different kinds of thing are
+   different events.
+3. A motion report joins an open named event (motion within three
+   minutes of a person at that camera is that person), else an open
+   motion event, else it is a new event. A motion report does not
+   keep a named event open for later named reports.
+
+Why these values. `Quiet` and `Longest` are the ones decision 16
+already argued for, so "an event" and "an occurrence the assistant is
+asked about once" are the same stretch of time. Thirty seconds for an
+upgrade covers a camera's own motion report and its classification (1
+to 2 seconds apart), local detection's confirmation (under a second
+on a full stream, two keyframes on a keyframes-only one) and someone
+walking in from far off. Beyond it, a "person" stamped on motion that
+began minutes earlier would open playback on an empty picture.
+Stated cost, the same as decision 16: inside one event a second
+visitor of the same kind at the same camera is not a separate event;
+the cap of ten minutes bounds it.
+
+**What an upgrade changes.** The event's `type_id`, `source` and
+`payload` become those of the report that gave it its present type,
+so an event local detection upgraded reads exactly like a
+local-detection event of v1.17.3. Its `label` is set. It is kept at
+least as long as it would have been (motion is kept 90 days, a person
+7; the later date wins). Its id, `occurred_at`, `received_at`,
+severity and acknowledgement do not change, so lists and cursors stay
+stable; the client opens playback at the step that named the thing.
+A repeat changes only `last_at`, `reports`, the trail and, when the
+event had none, the label.
+
+**The trail.** New columns on `events` (migration 0039): `label`,
+`last_at`, `reports`, `steps_json`, `assistant_json`, `updated_at`.
+`steps` is an ordered list of who said what and when
+(`defs.EventStep`): the camera ("motion", on which channel), local
+detection (label, score, track, box, model), the assistant (its task,
+title, text, urgency, model), a user or the recorder. Repeats are
+counted, not listed: a report equal to an earlier step adds to that
+step's count and its latest time, and there are at most 12 report
+steps: a report past that is counted into the last step by the same
+reporter. The assistant's one or two steps may come on top of the 12.
+The first report is always `steps[0]`. `last_at` only moves forward:
+a report stamped before the event began does not move it back. An
+event stored before the trail existed reads with no steps; when a
+report joins it, or the assistant judges it, its trail starts with a
+step made from the row itself (who, from its source; what, its type).
+
+**The assistant writes back.** A smart-notification decision
+(send, group or suppress) stores its title, summary and urgency on
+the event, and triage stores its score and reason on each event of
+the incident (`events.Service.Judge`). Both add a step. `assistant`
+on the event is the judgement to show: one made about this event is
+never replaced by an incident's score. A failure to write it is
+logged and changes nothing about the notification or the triage. A
+decision that was not the model's own (an event passed on without
+asking, or a repeat that followed an earlier decision) writes
+nothing. The description of footage stays on the footage record; it
+is about a stretch of time, not one event.
+
+**What the assistant is shown.** The picture of an event is local
+detection's best one when there is one, then the camera's full
+snapshot, then the thumbnail: the best picture is the one with the
+thing in it. An upgrade is published a few milliseconds before that
+picture is stored, so when the trail has a local-detection step the
+notification decision waits for it for up to the 2 seconds it already
+waited for a snapshot, then uses what there is. The text of the
+decision names the thing ("Dog (animal)", plain "Person" when the
+label says no more than the type) and has a line "Reported by:" with
+the camera's and local detection's steps in order. The tools follow:
+`search_events` takes `thing` (the detector's word) and its rows carry
+`thing`, the assistant's `title`, `reports` and `until`; `get_event`
+adds the trail as `reported_by` and the stored judgement as
+`assistant`. Both say that an event is one occurrence and may stand
+for several reports.
+
+**The bus.** Every message carries `Change`: empty for a new event,
+`upgraded`, `repeated` or `judged`. Snapshots are taken for a new
+event only. The live stream (`GET /v1/events/stream`) sends all four,
+as plain messages of the shape it always had, so a client that treats
+any message as "something changed, fetch again" keeps working and
+shows the row changing in place. Auto investigations takes new and
+upgraded events and counts an upgraded one from when it was upgraded.
+It drops `judged`, and `repeated` with one exception that differs
+from the first design of this decision, which dropped every repeat.
+Decision 16 promises that when an incident got no answer (it was not
+stored, it was dropped from a full queue, or its triage failed) the
+camera's next report is asked about. With one event per occurrence
+that next report joins the same event, so dropping it would leave the
+camera silent for up to ten minutes after one provider hiccup. So the
+events of an incident that got no answer are remembered, in memory,
+and the next `repeated` message for one of them is taken as if the
+event were new; it leads a new incident with the same event id.
+Stored incidents without a score mark their events the same way when
+the recorder starts. Every other repeat goes no further.
+The cloud outbox gets one row for a new event and one for an upgrade.
+Local detection keeps its best picture under the event its report
+became part of, once per event: its first report into an event keeps
+the picture (and may replace it once with a better one), a later
+report into the same event keeps none, and a file that is already
+there is never overwritten. A noted thing keeps no picture, since it
+can never raise an event.
+
+**Notifications: one per target per event.** The dispatcher
+(`internal/notifications`) ignores `repeated` and `judged`.
+
+- *A new event*: one outbox row per target whose subscription
+  matches; the first matching subscription of a target wins. Before,
+  a target with two matching subscriptions got two messages.
+- *A new plain motion event while local detection is watching that
+  camera* (it has examined a picture of it in the last 10 seconds):
+  the rows are stored held for `UpgradeWait`, 5 seconds, in the same
+  held state smart notifications uses, which the dispatcher's
+  one-second tick releases from the database, also after a restart.
+  With local detection off, starting, or not seeing that camera,
+  nothing is held and nothing is delayed.
+- *An upgraded event*: the targets that already have a row for it
+  that is not held (they were told, are being told, or the assistant
+  settled it) get nothing more. For every other target with a
+  subscription that matches the event as it now is, or as plain
+  motion, a row is built from the event as it now is, and these rows
+  replace the held ones in one transaction. So a target subscribed
+  only to motion still gets its one message, now saying what moved,
+  and a target subscribed only to person gets its message then. With
+  smart notifications on, the new rows are held for the assistant
+  exactly like those of a new person event, and the event is offered
+  to it once.
+- The triage-log line "not shown to the assistant" for a waiting
+  motion event is written when its wait ends, and not at all if the
+  event was upgraded first. Its time is when it was written.
+- *An upgrade with nobody left to tell* changes nothing. A row that
+  is still waiting then (its subscription was removed in the last 5
+  seconds) goes out as motion.
+
+Why 5 seconds. The worker examines a picture every 200 ms and an
+object is confirmed after three matches (0.6 s) on a full stream, or
+two keyframes on a keyframes-only stream (cameras send one every 1 to
+4 seconds); add the detector's time per picture (tens of
+milliseconds, more with many cameras sharing it) and storing. Five
+seconds covers a keyframes-only camera with a 4 second keyframe
+interval, and it is a third of the 15 seconds smart notifications may
+take. A camera's own report usually arrives after the object is
+already in view, so most upgrades land well inside it.
+
+What follows:
+
+- A target gets at most one message for an event, whatever joins it
+  later.
+- Local detection off: a motion notification goes at once. If the
+  camera itself then reports a person, targets that already got the
+  motion message get nothing more. With smart notifications on, the
+  assistant is then not asked about that event either, when every
+  target was already told: there is no notification left to decide.
+- Local detection on: the motion notification waits up to 5 seconds
+  (6 with the tick). Upgraded in that time, it says person, or goes
+  to the assistant when smart notifications is on. Not upgraded, it
+  goes out as motion. An upgrade after the wait reaches only targets
+  not yet told.
+- It fails open everywhere: a failed read, a failed write, a dropped
+  bus message, a restart or a stopped detector ends in the ordinary
+  notification going out. Late at worst, never lost.
+
+The webhook body of an event gains `label` and `thing` (the label in
+plain words) when the event has a label; the email then names the
+thing ("Backpack", not "Object"). An event without a label is sent as
+the same bytes as before.
+
+**Footage is never classed lower.** One event now stands for a
+stretch of time, so "is this event in the span" is also true for the
+part after its first report: the SQL that finds a segment's events
+(`internal/store/footage.go`) also takes an event that began before
+the span and whose `last_at` falls in it. The argument: in v1.17.3
+every report is its own event at its own time. Now a report at time t
+is part of an event whose span from `received_at` to `last_at`
+contains t and whose type is the report's type or a higher one. So
+every segment that held a report still holds an event at least as
+interesting. Segments are an hour long and an event at most ten
+minutes, so the only footage classed higher than before is the gap
+between two reports of one event.
+
+One report's time is not the time it was stored: local detection's
+report is about a picture taken a moment earlier. When such a report
+joins an event that was received after the picture, the picture's time
+is kept in `first_at` (never on the wire), and the event's span for
+footage starts there. Without it, a car seen just before a segment
+ended whose event was received just after would leave that segment
+without the event. `occurred_at` and `received_at` still never change.
+
+An upgrade is applied only to an event the store still holds as
+motion, and the changed row comes back from the same statement. If the
+recorder's table of open events is behind the store (a join that
+failed half way), the table is read again and the report placed again,
+so a person event can never be turned into a vehicle event.
+
+**No backfill.** Events stored before this keep empty new columns and
+read as events with one report and no trail. Nothing merges old rows.
+
+No new endpoint and no new setting. `GET /v1/events` gains the query
+`label`; the event shape gains fields only.
+
+#### Deliberately left out
+
+- **A setting** for any window, wait or label list.
+- **Merging across cameras** (auto investigations' incidents already
+  group those), and merging of types that are not sightings: every
+  doorbell press, line crossing and tamper report is its own event.
+- **Moving `occurred_at`** on an upgrade.
+- **Listing every repeat.** A step carries a count and the time of
+  the latest.
+- **Telling a target again.** A target that got "motion" is not told
+  when the event is later upgraded.
+- **`object` events starting auto investigations** (decision 18).
+- **An endpoint that lists the labels**, and a server-side label
+  filter in the client's event search: it filters the loaded pages as
+  before. The `label` query is for the API and the assistant's tool.
+- **A duration bar on the playback timeline** for an event that
+  lasted; it is a tick as before.
+- **Removing the debouncers of decision 16.** With one event per
+  occurrence they rarely fire, and they still cover a restart.
+- **The doorbell live-voice model** (decision 17) and **dropping
+  `ai_connections.triage_model`**.
+- `internal/stream`, `internal/recorder`, `internal/recordstore`,
+  `internal/core`, the detection worker process and retention's own
+  code are untouched.
 
 ## Consequences
 
@@ -1581,8 +2028,9 @@ was added.
   under the connection list. Nothing is sent while the extension is
   off.
 - While the AI assistant is on, frames of recorded footage in which a
-  person, a vehicle or an animal was seen, or a camera reported more
-  than motion, are sent to the provider without anyone asking a
+  person, a vehicle or an animal was seen, or a bag, a knife or a bat,
+  or in which a camera reported more than motion, are sent to the
+  provider without anyone asking a
   question, so that footage can be searched by words (decisions 15
   and 16). Footage in which something only moved, or nothing
   happened, is never sent. Switching the assistant off stops it.
@@ -1600,8 +2048,8 @@ was added.
   that score 70 or more. A camera that keeps reporting the same kind
   of event starts an incident, and so a triage call, every ten
   minutes at most for that kind, not one per event (decision 16).
-- With smart notifications on, the assistant's own model (not the
-  small triage model) is called, with the snapshot, for an event that
+- With smart notifications on, the assistant's model is called, with
+  the snapshot, for an event that
   matches a notification subscription and reports more than motion,
   unless it repeats one already decided (decision 16). Such a
   notification is delayed by the time that call takes, 15 seconds at
@@ -1634,9 +2082,38 @@ was added.
   what was pinned, as long as the pinned file was good. The data
   directory must allow running programs from it; mounted `noexec`,
   speech fails and says why.
-- Local detection and a camera that detects people itself both raise
-  `person` events, so such a camera gives two per visit, told apart
-  by `source`.
+- Local detection and a camera that detects people itself both report
+  a person, and since decision 19 the two reports are one event: its
+  trail says who reported what. Before that such a camera gave two
+  events per visit.
+- Every call to a provider uses the model chosen on the AI assistant
+  card. Triage, which used to run on a smaller model, now costs what
+  that model costs and takes as long as it takes; the two-minute
+  triage timeout is unchanged (decision 17).
+- Local detection follows about sixty more kinds of thing than
+  before. Only a bag, a knife or a bat adds events: a knife in a
+  kitchen raises a Knife event beside the Person event each time
+  someone cooks in view. The rest are noted on the footage record
+  when they move and can be searched for (decision 18).
+- The events list is shorter. A camera's motion report, local
+  detection's "person" and the assistant's description are one row,
+  whose type can change from motion to the thing that moved a moment
+  after it appears. Anything that reads events must expect a row it
+  has already seen to change: its `type_id`, `source` and `payload`
+  on an upgrade, and `label`, `last_at`, `reports`, `steps`,
+  `assistant` and `updated_at` at any time (decision 19).
+- Inside one event a second visitor of the same kind at the same
+  camera is not a separate event. Ten minutes bound it (decision 19).
+- While local detection is watching a camera, a notification for
+  plain motion at that camera is up to 5 or 6 seconds late, so that
+  it can say what moved. With local detection off nothing is delayed
+  (decision 19).
+- A notification target gets one message for an event. A target that
+  was told "motion" is not told again when the event later turns out
+  to be a person. A target with two subscriptions that both match an
+  event used to get two messages and now gets one (decision 19).
+- Events stored before this change are not merged. A visit recorded
+  by v1.17.3 stays the two or three rows it was.
 - The model library reaches pypi.org, huggingface.co and github.com
   the first time each part is needed. A recorder with no way out to
   the internet cannot use Local detection or `speak`; the card and

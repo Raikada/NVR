@@ -17,12 +17,15 @@ import (
 // is also the name models are "used by" (defs.ModelUserLocalDetection).
 const localDetectionExtensionID = defs.ModelUserLocalDetection
 
-const localDetectionSummary = "Finds people, vehicles and animals in the cameras' pictures on this recorder, with no " +
-	"cloud service. The first time it is switched on it downloads a detection model (about 34 MB). It " +
-	"watches every camera, on the camera's low-resolution stream where there is one, and raises " +
-	"person, vehicle and animal events like the ones cameras raise themselves, so notifications, " +
-	"smart notifications and auto investigations use them. It runs at low priority and skips pictures " +
-	"rather than slow recording down."
+const localDetectionSummary = "Looks at every camera's video on this recorder, with no cloud service, and says what is " +
+	"in it. It raises an event when a person, a vehicle or an animal appears or starts moving, and when " +
+	"a bag (backpack, handbag, suitcase), a knife or a baseball bat appears. It also recognises more " +
+	"than fifty everyday things such as chairs, bottles, TVs and plants. Those never raise an event; " +
+	"when one is moved it is noted on the recorded footage, so you can search for it. When a camera has " +
+	"already reported motion, what local detection finds is added to that same event instead of making " +
+	"a second one. The first time it is switched on it downloads a detection model (about 34 MB). It " +
+	"watches each camera's low-resolution stream where there is one, runs at low priority and skips " +
+	"pictures rather than slow recording down."
 
 // localDetector is the part of detect.Service the card uses.
 type localDetector interface {

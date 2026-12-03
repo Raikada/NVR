@@ -26,7 +26,7 @@ func fakeMessages(t *testing.T, reply string, got *map[string]any) *httptest.Ser
 			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", name, b)
 		}
 		event("message_start", map[string]any{"type": "message_start", "message": map[string]any{
-			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5", "content": []any{},
+			"id": "msg_1", "type": "message", "role": "assistant", "model": "claude-opus-5-5", "content": []any{},
 			"usage": map[string]any{"input_tokens": 120, "output_tokens": 1},
 		}})
 		event("content_block_start", map[string]any{"type": "content_block_start", "index": 0,
@@ -53,7 +53,7 @@ func TestClaudeSendsImagesAndTheOutputSchema(t *testing.T) {
 	}
 	jpg := []byte{0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3}
 	res, err := Structured(context.Background(), p, StructuredRequest{
-		Model: "claude-haiku-5-5", System: "You score incidents.", Text: "Score this.", Images: [][]byte{jpg}, Schema: triageLike,
+		Model: "claude-opus-5-5", System: "You score incidents.", Text: "Score this.", Images: [][]byte{jpg}, Schema: triageLike,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +61,7 @@ func TestClaudeSendsImagesAndTheOutputSchema(t *testing.T) {
 	if string(res.JSON) != `{"score":82,"category":"person","reason":"Someone at the door."}` {
 		t.Fatalf("json %s", res.JSON)
 	}
-	if res.Usage.InputTokens != 120 || res.Usage.OutputTokens != 30 || res.Model != "claude-haiku-5-5" {
+	if res.Usage.InputTokens != 120 || res.Usage.OutputTokens != 30 || res.Model != "claude-opus-5-5" {
 		t.Fatalf("result %+v", res)
 	}
 

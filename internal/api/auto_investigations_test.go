@@ -10,7 +10,6 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/extensions"
-	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 // The card: its place on the page, its settings and their defaults,
@@ -103,14 +102,4 @@ func TestAutoExtensionCardSettingsAndRequirements(t *testing.T) {
 	st := ext.Status(ctx)
 	require.Equal(t, defs.ExtensionStateNeedsSetup, st.State)
 	require.Contains(t, st.Detail, "the AI assistant is switched off")
-}
-
-// Triage uses the small model picked when the connection was added.
-// Without one it uses the small Claude model on a Claude connection
-// and the assistant's own model on any other.
-func TestAutoTriageModel(t *testing.T) {
-	require.Equal(t, "gpt-6-luna",
-		autoTriageModel(&store.AIConnection{Provider: "openai", TriageModel: "gpt-6-luna"}, "gpt-6.2-astra"))
-	require.Equal(t, "claude-haiku-5-5", autoTriageModel(&store.AIConnection{Provider: "anthropic"}, "claude-opus-5-5"))
-	require.Equal(t, "local-vision", autoTriageModel(&store.AIConnection{Provider: "ollama"}, "local-vision"))
 }

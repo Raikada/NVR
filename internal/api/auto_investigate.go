@@ -347,8 +347,8 @@ func (r *autoRun) addIncidentItems(ctx context.Context, caseID string, in *store
 	}
 }
 
-// assistantFor reads the assistant's connection, model and effort,
-// which an investigation uses. When the assistant cannot be used the
+// assistantFor reads the assistant's connection, and the model and
+// effort an investigation uses (aiModelFor). When the assistant cannot be used the
 // incidents are failed, saying why, and ok is false.
 func (r *autoRun) assistantFor(batch []*store.AIIncident) (assistant aiSettings, ok bool) {
 	enabled, assistant, err := r.p.api.aiAssistantSettings(r.ctx)
@@ -367,7 +367,7 @@ func (r *autoRun) assistantFor(batch []*store.AIIncident) (assistant aiSettings,
 			r.failIncident(in, fmt.Sprintf("Scored %d, but %s", *in.Score, autoNoModel))
 		}
 	}
-	return assistant, err == nil && enabled && assistant.Model != ""
+	return aiSettingsFor(aiPurposeInvestigation, assistant), err == nil && enabled && assistant.Model != ""
 }
 
 // investigateIncident finds or opens the case for a scored incident

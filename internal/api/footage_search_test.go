@@ -292,3 +292,55 @@ func TestFootageSearchPermissions(t *testing.T) {
 	res, _ = env.get(t, url.Values{})
 	require.Equal(t, http.StatusServiceUnavailable, res.StatusCode)
 }
+
+// Things that are not a person, a vehicle or an animal are found by the
+// kind "object", and a noted thing (a chair) by its word.
+func TestFootageSearchObjects(t *testing.T) {
+	env := newFootageSearchEnv(t)
+	st := env.api.Store
+	day := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	hour := func(h int) time.Time { return day.Add(time.Duration(h) * time.Hour) }
+
+	// 09:00: a chair was moved. Movement only, so not interesting.
+	footageSeed(t, st, store.FootageSegment{
+		CameraID: "cam-hall", Path: "/recordings/hall/2026-12-03_09-00-00-000000.mp4",
+		StartedAt: hour(9), EndedAt: hour(10), Final: true, WatchedPct: 100, MotionPct: 2, ActiveMinutes: 1,
+		Objects: []store.FootageCount{{Label: "chair", Kind: "object", Count: 1}},
+		Kinds:   []string{"motion", "object"},
+		Moments: []store.FootageMoment{{At: hour(9).Add(5 * time.Minute), What: "motion"}},
+		Class:   store.FootageMotion,
+	}, "")
+	// 10:00: a backpack.
+	footageSeed(t, st, store.FootageSegment{
+		CameraID: "cam-hall", Path: "/recordings/hall/2026-12-03_10-00-00-000000.mp4",
+		StartedAt: hour(10), EndedAt: hour(11), Final: true, WatchedPct: 100, MotionPct: 4, ActiveMinutes: 2,
+		Objects: []store.FootageCount{{Label: "backpack", Kind: "object", Count: 1}},
+		Kinds:   []string{"motion", "object"},
+		Moments: []store.FootageMoment{{At: hour(10).Add(7 * time.Minute), What: "object"}},
+		Class:   store.FootageInteresting,
+	}, "")
+	// 11:00: a person only.
+	footageSeed(t, st, store.FootageSegment{
+		CameraID: "cam-hall", Path: "/recordings/hall/2026-12-03_11-00-00-000000.mp4",
+		StartedAt: hour(11), EndedAt: hour(12), Final: true, WatchedPct: 100, MotionPct: 4, ActiveMinutes: 2,
+		Objects: []store.FootageCount{{Label: "person", Kind: "person", Count: 1}},
+		Kinds:   []string{"motion", "person"},
+		Moments: []store.FootageMoment{{At: hour(11).Add(7 * time.Minute), What: "person"}},
+		Class:   store.FootageInteresting,
+	}, "")
+
+	objects := env.search(t, url.Values{"kind": {"object"}})
+	require.Equal(t, []string{"10:00", "09:00"}, footageFroms(objects.Items))
+	require.Equal(t, []defs.FootageCount{{Label: "backpack", Kind: "object", Count: 1}}, objects.Items[0].Objects)
+	require.Equal(t, hour(10).Add(7*time.Minute), objects.Items[0].OpenAt.UTC(), "the player opens at the object")
+	require.Equal(t, []defs.FootageCount{{Label: "chair", Kind: "object", Count: 1}}, objects.Items[1].Objects)
+
+	require.Equal(t, []string{"09:00"}, footageFroms(env.search(t, url.Values{"q": {"chair"}}).Items))
+	require.Equal(t, []string{"10:00"}, footageFroms(env.search(t, url.Values{"q": {"backpack"}}).Items))
+	require.Equal(t, []string{"11:00", "10:00"},
+		footageFroms(env.search(t, url.Values{"kind": {"object", "person"}, "min_motion": {"3"}}).Items))
+
+	res, body := env.get(t, url.Values{"kind": {"Object!"}})
+	require.Equal(t, http.StatusBadRequest, res.StatusCode, body)
+	require.Contains(t, body, "kind must be person, vehicle, animal, object, motion or an event type id")
+}

@@ -315,7 +315,7 @@ func TestAIStructuredCallIsAudited(t *testing.T) {
 	}
 	spec := func(corr string) aiStructuredSpec {
 		return aiStructuredSpec{
-			Task: "triage", Model: "claude-haiku-5-5", System: "You score incidents.", Text: "Score this.",
+			Task: "triage", Model: "claude-opus-5-5", System: "You score incidents.", Text: "Score this.",
 			Images: [][]byte{jpg}, Schema: schema, OnBehalfOf: "auto", CorrelationID: corr,
 			ExtraAudit: map[string]string{"incident": "inc-1"},
 		}
@@ -328,8 +328,8 @@ func TestAIStructuredCallIsAudited(t *testing.T) {
 	res, err := env.api.runAIStructured(ctx, spec("corr-triage-1"))
 	require.NoError(t, err)
 	require.JSONEq(t, reply, string(res.JSON))
-	require.Equal(t, "triage:claude-haiku-5-5", res.ActorID)
-	require.Equal(t, "claude-haiku-5-5", res.Model)
+	require.Equal(t, "triage:claude-opus-5-5", res.ActorID)
+	require.Equal(t, "claude-opus-5-5", res.Model)
 	require.Equal(t, ai.Usage{InputTokens: 10_000, OutputTokens: 1000}, res.Usage)
 
 	// One message with the picture, the schema, and no tools.
@@ -343,7 +343,7 @@ func TestAIStructuredCallIsAudited(t *testing.T) {
 	require.Len(t, acts[auditActionAISessionStarted], 1)
 	started := acts[auditActionAISessionStarted][0]
 	require.Equal(t, defs.AuditActorKindAI, started.ActorKind)
-	require.Equal(t, "triage:claude-haiku-5-5", started.ActorID)
+	require.Equal(t, "triage:claude-opus-5-5", started.ActorID)
 	require.Equal(t, res.SessionID, started.ResourceID)
 	require.Equal(t, "triage", started.Attributes["task"])
 	require.Equal(t, "auto", started.Attributes["on_behalf_of"])

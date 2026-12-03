@@ -311,3 +311,114 @@ func TestSegmentEnd(t *testing.T) {
 		}
 	}
 }
+
+func hasCount(counts []store.FootageCount, want store.FootageCount) bool {
+	for _, c := range counts {
+		if c == want {
+			return true
+		}
+	}
+	return false
+}
+
+// A noted thing that moved (a chair, a bottle) is on the record and can
+// be searched, but never makes footage interesting. A thing an event is
+// raised for does.
+func TestSummariseNotedAndRaisingThings(t *testing.T) {
+	chair := watchedMinutes(60)
+	chair[10].Objects = moving("chair", "object", "c1")
+	got := Summarise(hour(chair))
+	if got.Class != store.FootageMotion || got.ActiveMinutes != 1 {
+		t.Errorf("a moving chair: class %q, %d active minutes; want motion and 1", got.Class, got.ActiveMinutes)
+	}
+	if len(got.Objects) != 1 || got.Objects[0] != (store.FootageCount{Label: "chair", Kind: "object", Count: 1}) {
+		t.Errorf("a moving chair: objects = %+v", got.Objects)
+	}
+	if !sameStrings(got.Kinds, []string{"motion", "object"}) {
+		t.Errorf("a moving chair: kinds = %v, want motion and object", got.Kinds)
+	}
+	if m := momentsOf(got); len(m) != 1 || got.Moments[0].What != store.FootageMotionEventType {
+		t.Errorf("a moving chair: moments = %v, want one motion moment", m)
+	}
+
+	// Too little watched still comes first: noted things do not change
+	// the class rules.
+	few := watchedMinutes(10)
+	few[3].Objects = moving("bottle", "object", "b1")
+	if got := Summarise(hour(few)); got.Class != store.FootageUnknown {
+		t.Errorf("a moving bottle in ten watched minutes: class %q, want unknown", got.Class)
+	}
+
+	backpack := watchedMinutes(60)
+	backpack[10].Objects = moving("backpack", "object", "b1")
+	got = Summarise(hour(backpack))
+	if got.Class != store.FootageInteresting {
+		t.Errorf("a moving backpack: class %q, want interesting", got.Class)
+	}
+	if len(got.Moments) != 1 || got.Moments[0].What != "object" {
+		t.Errorf("a moving backpack: moments = %+v, want one object moment", got.Moments)
+	}
+	if !sameStrings(got.Kinds, []string{"motion", "object"}) {
+		t.Errorf("a moving backpack: kinds = %v", got.Kinds)
+	}
+
+	// A row as v1.17 wrote it.
+	dog := watchedMinutes(60)
+	dog[10].Objects = moving("dog", "animal", "d1")
+	if got := Summarise(hour(dog)); got.Class != store.FootageInteresting {
+		t.Errorf("an old row with a dog: class %q, want interesting", got.Class)
+	}
+	// A label the table does not have goes by its stored kind.
+	old := watchedMinutes(60)
+	old[10].Objects = moving("lorry", "vehicle", "v1")
+	if got := Summarise(hour(old)); got.Class != store.FootageInteresting {
+		t.Errorf("an unknown label of kind vehicle: class %q, want interesting", got.Class)
+	}
+	odd := watchedMinutes(60)
+	odd[10].Objects = moving("gadget", "object", "g1")
+	if got := Summarise(hour(odd)); got.Class != store.FootageMotion {
+		t.Errorf("an unknown label of kind object: class %q, want motion", got.Class)
+	}
+
+	// A person and a chair in one minute: the minute is named after the
+	// person, and both are listed.
+	both := watchedMinutes(60)
+	both[10].Objects = map[string]store.FootageMinuteObject{
+		"chair":  {Kind: "object", IDs: []string{"c1", "c2"}},
+		"person": {Kind: "person", IDs: []string{"p1"}},
+	}
+	both[11].Objects = map[string]store.FootageMinuteObject{
+		"chair":    {Kind: "object", IDs: []string{"c1"}},
+		"backpack": {Kind: "object", IDs: []string{"b1"}},
+		"dog":      {Kind: "animal", IDs: []string{"d1"}},
+	}
+	got = Summarise(hour(both))
+	if got.Class != store.FootageInteresting {
+		t.Errorf("a person and a chair: class %q", got.Class)
+	}
+	for _, w := range []store.FootageCount{
+		{Label: "chair", Kind: "object", Count: 2},
+		{Label: "person", Kind: "person", Count: 1},
+		{Label: "backpack", Kind: "object", Count: 1},
+		{Label: "dog", Kind: "animal", Count: 1},
+	} {
+		if !hasCount(got.Objects, w) {
+			t.Errorf("a person and a chair: objects = %+v, want %+v among them", got.Objects, w)
+		}
+	}
+	if !sameStrings(got.Kinds, []string{"animal", "motion", "object", "person"}) {
+		t.Errorf("a person and a chair: kinds = %v", got.Kinds)
+	}
+	if m := momentsOf(got); len(got.Moments) != 2 || got.Moments[0].What != "person" || got.Moments[1].What != "animal" {
+		t.Errorf("a person and a chair: moments = %v, want person then animal", m)
+	}
+}
+
+func TestKindRank(t *testing.T) {
+	order := []string{"person", "vehicle", "animal", "object", "something else"}
+	for i, k := range order {
+		if got := kindRank(k); got != i {
+			t.Errorf("kindRank(%q) = %d, want %d", k, got, i)
+		}
+	}
+}

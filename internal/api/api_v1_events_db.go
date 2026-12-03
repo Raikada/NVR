@@ -18,6 +18,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/events"
 )
 
@@ -38,12 +39,34 @@ type eventDBWire struct {
 	SnapshotURL    string          `json:"snapshot_url,omitempty"`
 	ThumbnailURL   string          `json:"thumbnail_url,omitempty"`
 	// BestSnapshotURL is the best picture local detection kept of the
-	// object the event is about; only its own events have one.
+	// thing the event is about; an event local detection contributed to
+	// has one.
 	BestSnapshotURL string `json:"best_snapshot_url,omitempty"`
 	// AudioURL is what the operator said, on a `talk` event recorded
 	// while talk_record_audio was on.
 	AudioURL string `json:"audio_url,omitempty"`
 	ClipID   string `json:"clip_id,omitempty"`
+
+	// An event is one occurrence and may stand for several reports. After
+	// a report gave it a higher type (motion became person), type_id,
+	// source and payload are those of that report; the first report is
+	// steps[0]. id, occurred_at and received_at never change.
+
+	// Label is the specific thing, in the detector's word ("dog",
+	// "backpack"); absent when the type says it all.
+	Label string `json:"label,omitempty"`
+	// LastAt is when the latest report joined.
+	LastAt *time.Time `json:"last_at,omitempty"`
+	// Reports is how many reports the event stands for; present when
+	// more than one.
+	Reports int `json:"reports,omitempty"`
+	// Steps is the trail, oldest first; absent on events from before
+	// the trail existed.
+	Steps []defs.EventStep `json:"steps,omitempty"`
+	// Assistant is what the assistant made of the event.
+	Assistant *defs.EventAssistant `json:"assistant,omitempty"`
+	// UpdatedAt is when the event last changed after it was stored.
+	UpdatedAt *time.Time `json:"updated_at,omitempty"`
 }
 
 // eventDBWireFromRow converts + enriches one event.
@@ -58,6 +81,20 @@ func (a *API) eventDBWireFromRow(ctx *gin.Context, ev *events.Event) eventDBWire
 		Severity:       ev.Severity,
 		AcknowledgedBy: ev.AcknowledgedBy,
 		ExpiresAt:      ev.ExpiresAt,
+		Label:          ev.Label,
+		Steps:          ev.Steps,
+		Assistant:      ev.Assistant,
+	}
+	if ev.Reports > 1 {
+		w.Reports = ev.Reports
+	}
+	if !ev.LastAt.IsZero() {
+		t := ev.LastAt
+		w.LastAt = &t
+	}
+	if !ev.UpdatedAt.IsZero() {
+		t := ev.UpdatedAt
+		w.UpdatedAt = &t
 	}
 	if len(ev.PayloadJSON) > 0 && json.Valid(ev.PayloadJSON) {
 		w.Payload = ev.PayloadJSON
@@ -100,6 +137,11 @@ func (a *API) onV1EventsListDB(ctx *gin.Context) {
 	}
 	if v := ctx.Query("source"); v != "" {
 		filter.Sources = strings.Split(v, ",")
+	}
+	// label: exact labels in the detector's words, comma-separated
+	// ("dog,cat"). type_id finds an upgraded event by the type it has now.
+	if v := ctx.Query("label"); v != "" {
+		filter.Labels = strings.Split(v, ",")
 	}
 	if v := ctx.Query("from"); v != "" {
 		t, err := time.Parse(time.RFC3339, v)

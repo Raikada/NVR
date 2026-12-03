@@ -31,11 +31,10 @@ type aiPreset struct {
 	AddressExample string
 	// KeyOptional is true when a connection may have no key.
 	KeyOptional bool
-	// Models are candidates for the assistant's model, best first.
+	// Models are candidates for the model a new connection starts
+	// with, best first. It is the one model the recorder uses for
+	// everything until the person chooses another on the card.
 	Models []string
-	// TriageModels are candidates for the small model that scores
-	// incidents, best first.
-	TriageModels []string
 	// Hint is the sentence under the form.
 	Hint string
 }
@@ -66,9 +65,8 @@ func aiLocalHint(product, example string) string {
 var aiPresets = []aiPreset{
 	{
 		ID: "anthropic", Name: "Claude", ConnName: "Claude", Kind: ai.ProviderAnthropic,
-		Models:       []string{aiDefaultModel},
-		TriageModels: []string{autoTriageAnthropicModel},
-		Hint:         aiCloudHint("An", "Anthropic", "Anthropic"),
+		Models: []string{aiDefaultModel},
+		Hint:   aiCloudHint("An", "Anthropic", "Anthropic"),
 	},
 	{
 		ID: "openai", Name: "OpenAI", ConnName: "OpenAI", Kind: ai.ProviderOpenAICompatible,
@@ -76,15 +74,13 @@ var aiPresets = []aiPreset{
 		Models: []string{
 			"gpt-6.2-astra", "gpt-6-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5",
 		},
-		TriageModels: []string{"gpt-6-luna", "gpt-5.6-luna", "gpt-5.4-mini"},
-		Hint:         aiCloudHint("An", "OpenAI", "OpenAI"),
+		Hint: aiCloudHint("An", "OpenAI", "OpenAI"),
 	},
 	{
 		ID: "gemini", Name: "Google Gemini", ConnName: "Gemini", Kind: ai.ProviderOpenAICompatible,
-		BaseURL:      "https://generativelanguage.googleapis.com/v1beta/openai",
-		Models:       []string{"gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-3.6-flash"},
-		TriageModels: []string{"gemini-3.5-flash-lite", "gemini-3.1-flash-lite"},
-		Hint:         aiCloudHint("A", "Gemini", "Google"),
+		BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+		Models:  []string{"gemini-3.1-pro-preview", "gemini-3.8-flash", "gemini-3.6-flash"},
+		Hint:    aiCloudHint("A", "Gemini", "Google"),
 	},
 	{
 		ID: "deepseek", Name: "DeepSeek", ConnName: "DeepSeek", Kind: ai.ProviderOpenAICompatible,
@@ -94,9 +90,8 @@ var aiPresets = []aiPreset{
 	},
 	{
 		ID: "openrouter", Name: "OpenRouter", ConnName: "OpenRouter", Kind: ai.ProviderOpenAICompatible,
-		BaseURL:      "https://openrouter.ai/api/v1",
-		Models:       []string{"anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "google/gemini-3.1-pro-preview"},
-		TriageModels: []string{"anthropic/claude-haiku-5.5"},
+		BaseURL: "https://openrouter.ai/api/v1",
+		Models:  []string{"anthropic/claude-opus-5.5", "openai/gpt-6.2-astra", "google/gemini-3.1-pro-preview"},
 		Hint: "An OpenRouter API key. It is kept encrypted on this recorder. " +
 			"What the assistant looks at is sent to OpenRouter and on to the company whose model you choose.",
 	},

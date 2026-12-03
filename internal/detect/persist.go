@@ -43,7 +43,8 @@ type job struct {
 	picture    []byte
 }
 
-// kept is an event that was stored and may still get a better picture.
+// kept is an event local detection gave its best picture to and that
+// may still get a better one.
 type kept struct {
 	eventID string
 	path    string // where its best picture is, or would be
@@ -96,7 +97,14 @@ func (s *Service) persist(jobs <-chan job) {
 	}
 }
 
-// raise stores one event and its best picture so far.
+// raise reports one event to the event service, which makes it a new
+// event or adds it to the one already open at the camera (a camera's
+// own motion report, or an earlier report of the same thing). The best
+// picture so far is kept when the event is new or this is local
+// detection's first report on it. For any later report on the same
+// event nothing is stored and nil is returned, so a better picture that
+// follows is dropped: the picture the event has is never overwritten or
+// removed.
 func (s *Service) raise(j job) *kept {
 	e := j.event
 	payload, err := json.Marshal(defs.LocalDetectionPayload{
@@ -108,6 +116,7 @@ func (s *Service) raise(j job) *kept {
 		s.logf(logger.Warn, "camera %s: a %s event could not be written: %v", j.cameraName, e.Kind, err)
 		return nil
 	}
+	box := e.Object.Box
 	ev := &events.Event{
 		CameraID:    j.cameraID,
 		TypeID:      e.Kind,
@@ -115,11 +124,26 @@ func (s *Service) raise(j job) *kept {
 		OccurredAt:  e.At.UTC(),
 		Severity:    "info",
 		PayloadJSON: payload,
+		Label:       e.Object.Label,
+		Steps: []defs.EventStep{{
+			By:      defs.EventByLocalDetection,
+			Said:    e.Kind,
+			Label:   e.Object.Label,
+			Score:   e.Object.Score,
+			TrackID: e.Object.TrackID,
+			Box:     &box,
+			Model:   modellib.IDDetector,
+		}},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), s.t.eventInsert)
 	defer cancel()
 	if err := s.d.Events.Insert(ctx, ev); err != nil {
 		s.logf(logger.Warn, "camera %s: a %s event was not stored: %v", j.cameraName, e.Kind, err)
+		return nil
+	}
+	// ev is now the event as stored; its id is the event the report
+	// became part of.
+	if ev.Change != events.Created && !ev.FirstBy(defs.EventByLocalDetection) {
 		return nil
 	}
 	k := &kept{eventID: ev.ID, at: time.Now()}
@@ -143,6 +167,15 @@ func (s *Service) keep(ctx context.Context, cameraName string, k *kept, picture 
 	if err != nil {
 		s.logf(logger.Warn, "camera %s: the best picture of event %s is not a picture: %v", cameraName, k.eventID, err)
 		return
+	}
+	if !k.hasRow {
+		// A file that is there before this event's first picture was
+		// written is not ours to replace.
+		if _, err := os.Stat(k.path); err == nil {
+			s.logf(logger.Warn, "camera %s: event %s already has a best picture; it is left as it is", cameraName, k.eventID)
+			k.path = ""
+			return
+		}
 	}
 	if err := writeFile(k.path, picture); err != nil {
 		s.logf(logger.Warn, "camera %s: the best picture of event %s was not kept: %v", cameraName, k.eventID, err)

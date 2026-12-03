@@ -285,10 +285,9 @@ func (a *API) onV1AIConnectionsPost(ctx *gin.Context) {
 	c := &store.AIConnection{
 		ID: uuid.NewString(), Name: req.Name, Provider: preset.ID, BaseURL: baseURL,
 		KeyCiphertext: ct, KeyNonce: nonce, KeyLast4: last4(req.APIKey),
-		// The models are picked once, here, from what the provider says
-		// it has; the person changes the assistant's on the card.
+		// The model is picked once, here, from what the provider says
+		// it has; the person changes it on the card.
 		DefaultModel: aiPickModel(preset.Models, models),
-		TriageModel:  aiFirstListed(preset.TriageModels, models),
 	}
 	if err := a.Store.AIConnections.Insert(ctx.Request.Context(), c); err != nil {
 		a.writeError(ctx, http.StatusInternalServerError, err)
@@ -554,7 +553,7 @@ func (e *AIAssistantExtension) Info() extensions.Info {
 			"its light and sound its siren when you ask, and each such act is logged. It cannot delete anything or change a " +
 			"setting. Frames it looks at are sent to the provider you connect, under your own key. " +
 			"While it is on, the recorder also has it write a short description of recorded footage in which a person, a vehicle " +
-			"or an animal was seen, or a camera reported more than motion (a doorbell press, a line crossing, tampering), so " +
+			"or an animal, or a bag, a knife or a bat was seen, or a camera reported more than motion (a doorbell press, a line crossing, tampering), so " +
 			"footage can be searched by words; the frames it looks at for that are sent to the provider you connect. Footage " +
 			"in which something only moved, or nothing happened, is never sent.",
 		Schema: json.RawMessage(aiAssistantSchema),
@@ -694,8 +693,11 @@ type aiSession struct {
 	userID       string
 	connectionID string
 	model        string
-	conv         ai.Conversation
-	toolbox      *aiToolbox
+	// effort is how hard the model thinks in this conversation; like
+	// the model, it was fixed when the conversation was opened.
+	effort  string
+	conv    ai.Conversation
+	toolbox *aiToolbox
 
 	mu sync.Mutex // one question at a time
 	// usage is what the conversation consumed, for the audit entry
@@ -940,6 +942,7 @@ func (a *API) openAISession(
 		userID:       userID,
 		connectionID: conn.ID,
 		model:        settings.Model,
+		effort:       settings.Effort,
 		lastUsed:     time.Now(),
 		toolbox: &aiToolbox{
 			api:           a,
@@ -1070,8 +1073,16 @@ func aiSessionStale(sess *aiSession, call *aiChatCall) string {
 		// The assistant now uses another connection: what is asked and
 		// shown must not keep going to the old one.
 		return "connection_changed"
-	case sess.model != call.settings.Model:
-		return "model_changed"
+	default:
+		// The model and the effort of a conversation were fixed when it
+		// was opened, so a change to either on the card ends it.
+		model, effort := aiModelFor(aiPurposeChat, call.settings)
+		if sess.model != model {
+			return "model_changed"
+		}
+		if sess.effort != effort {
+			return "effort_changed"
+		}
 	}
 	return ""
 }
@@ -1092,7 +1103,7 @@ func (a *API) onV1AIChat(ctx *gin.Context) {
 		}
 	} else {
 		var err error
-		sess, err = a.openAISession(ctx.Request.Context(), call.settings, call.userID, call.role, aiSessionSpec{
+		sess, err = a.openAISession(ctx.Request.Context(), aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
 			sessions: a.aiSessions(), system: aiSystemPrompt, tools: aiTools, sourceIP: clientIP(ctx),
 		})
 		if err != nil {

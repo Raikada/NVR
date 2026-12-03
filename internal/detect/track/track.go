@@ -11,13 +11,17 @@ import (
 	"time"
 
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/labels"
 )
 
-// The event types local detection raises.
+// The kinds of thing local detection follows, which are also the types
+// of the events it raises. What each of the detector's labels counts as
+// is in package labels and nowhere else.
 const (
-	KindPerson  = "person"
-	KindVehicle = "vehicle"
-	KindAnimal  = "animal"
+	KindPerson  = labels.KindPerson
+	KindVehicle = labels.KindVehicle
+	KindAnimal  = labels.KindAnimal
+	KindObject  = labels.KindObject
 )
 
 // Fixed constants; none of them is a setting.
@@ -37,9 +41,9 @@ const (
 	sparseLostAfter     = 6 * time.Second
 	stationaryLostAfter = 35 * time.Second
 
-	// One object the model reports under two labels of one kind (a
+	// One object the model reports under two labels of one family (a
 	// pickup as both car and truck) is one detection: of two boxes
-	// with different labels of the same kind that overlap this much,
+	// with different labels of the same family that overlap this much,
 	// the one with the lower score is left out.
 	sameObjectIoU = 0.5
 	// All tracks of a camera are dropped when it has sent nothing for
@@ -75,7 +79,8 @@ const (
 	moveDiagonals   = 0.5
 	restBeforeSpell = 60 * time.Second
 
-	// At most one event per camera and kind in this time.
+	// At most one event per camera and family (labels.Family) in this
+	// time.
 	eventGap = 10 * time.Second
 
 	// A better picture replaces the event's once, when the track ends
@@ -86,25 +91,9 @@ const (
 	edgePenalty = 0.7
 )
 
-var kinds = map[string]string{
-	"person":     KindPerson,
-	"bicycle":    KindVehicle,
-	"car":        KindVehicle,
-	"motorcycle": KindVehicle,
-	"bus":        KindVehicle,
-	"truck":      KindVehicle,
-	"bird":       KindAnimal,
-	"cat":        KindAnimal,
-	"dog":        KindAnimal,
-	"horse":      KindAnimal,
-	"sheep":      KindAnimal,
-	"cow":        KindAnimal,
-	"bear":       KindAnimal,
-}
-
-// KindOf returns the event type a model's label counts as, or "" for a
-// label that is not followed.
-func KindOf(label string) string { return kinds[label] }
+// KindOf returns the kind a model's label counts as (person, vehicle,
+// animal or object), or "" for a label that is not followed.
+func KindOf(label string) string { return labels.KindOf(label) }
 
 // Detection is one thing the detector found in a picture.
 type Detection struct {
@@ -125,8 +114,10 @@ type Picture struct {
 // Event is an event that is due.
 type Event struct {
 	// Seq names the event in a later Better.
-	Seq     uint64
-	At      time.Time
+	Seq uint64
+	At  time.Time
+	// Kind is the event's type: person, vehicle, animal, or object for
+	// a bag, a knife or a bat (Object.Label says which).
 	Kind    string
 	Object  defs.DetectedObject
 	Others  []defs.DetectedObject // what else is followed at that moment
@@ -154,8 +145,14 @@ type scored struct {
 type point struct{ x, y float64 }
 
 type track struct {
-	id      string
-	kind    string
+	id   string
+	kind string
+	// family is what the track may be matched with (labels.Family) and
+	// raises whether it can raise an event at all. Both are fixed when
+	// the track is made.
+	family string
+	raises bool
+
 	box     [4]float64
 	score   float64
 	recent  []scored // the last scoreWindow matches
@@ -205,9 +202,9 @@ type track struct {
 }
 
 type dropped struct {
-	kind string
-	box  [4]float64
-	at   time.Time
+	family string
+	box    [4]float64
+	at     time.Time
 }
 
 // Camera follows the objects at one camera. It is not safe for
@@ -222,7 +219,7 @@ type Camera struct {
 
 	firstResult time.Time // zero: nothing received since it started or fell silent
 	lastResult  time.Time
-	lastEvent   map[string]time.Time
+	lastEvent   map[string]time.Time // by family
 	remembered  []dropped
 }
 
@@ -367,8 +364,11 @@ func (t *track) flush(out *Out) {
 
 func (c *Camera) drop(t *track, at time.Time, out *Out) {
 	t.flush(out)
-	if t.stationary && t.stoodFound {
-		c.remembered = append(c.remembered, dropped{kind: t.kind, box: t.box, at: at})
+	// Only a track that can raise is remembered: the memory serves the
+	// "initial" rule alone, and a noted thing never uses it, so chairs
+	// and plants that come and go must not push a parked car out.
+	if t.raises && t.stationary && t.stoodFound {
+		c.remembered = append(c.remembered, dropped{family: t.family, box: t.box, at: at})
 		if len(c.remembered) > maxRemembered {
 			c.remembered = c.remembered[len(c.remembered)-maxRemembered:]
 		}
@@ -385,9 +385,9 @@ func (c *Camera) forget(now time.Time) {
 	c.remembered = keep
 }
 
-func (c *Camera) refound(kind string, box [4]float64) bool {
+func (c *Camera) refound(family string, box [4]float64) bool {
 	for _, d := range c.remembered {
-		if d.kind == kind && iou(d.box, box) >= refoundIoU {
+		if d.family == family && iou(d.box, box) >= refoundIoU {
 			return true
 		}
 	}
@@ -500,26 +500,29 @@ type pair struct {
 
 type candidate struct {
 	Detection
-	kind string
+	kind   string
+	family string
+	raises bool
 }
 
 // followed returns the detections of a picture that are followed, each
 // object once. The model's own overlap filter works per label, so one
-// object can come under two labels of the same kind; the lower score
+// object can come under two labels of the same family; the lower score
 // of such a pair is left out. Boxes with the same label are the
-// model's own decision and are all kept.
+// model's own decision and are all kept. Things of different families
+// never hide each other: a cup on a table is a cup and a table.
 func followed(detections []Detection) []candidate {
 	var dets []candidate
 	for _, d := range detections {
-		if k := KindOf(d.Label); k != "" {
-			dets = append(dets, candidate{d, k})
+		if i, ok := labels.Of(d.Label); ok {
+			dets = append(dets, candidate{d, i.Kind, labels.Family(d.Label), i.Raises})
 		}
 	}
 	keep := dets[:0]
 	for i, d := range dets {
 		double := false
 		for j, o := range dets {
-			if i == j || o.kind != d.kind || o.Label == d.Label || iou(o.Box, d.Box) < sameObjectIoU {
+			if i == j || o.family != d.family || o.Label == d.Label || iou(o.Box, d.Box) < sameObjectIoU {
 				continue
 			}
 			if o.Score > d.Score || (o.Score == d.Score && j < i) {
@@ -541,7 +544,7 @@ func (c *Camera) match(p Picture, out *Out) {
 	var pairs []pair
 	for ti, t := range c.tracks {
 		for di, d := range dets {
-			if d.kind != t.kind {
+			if d.family != t.family {
 				continue
 			}
 			o := iou(t.box, d.Box)
@@ -577,12 +580,14 @@ func (c *Camera) match(p Picture, out *Out) {
 		t := &track{
 			id:          c.prefix + strconv.FormatUint(c.nextID, 10),
 			kind:        d.kind,
+			family:      d.family,
+			raises:      d.raises,
 			firstAt:     p.At,
 			firstPos:    pos,
 			firstDiag:   diagonal(d.Box),
 			anchor:      pos,
 			anchorSince: p.At,
-			initial:     p.At.Sub(c.firstResult) <= initialWindow || c.refound(d.kind, d.Box),
+			initial:     p.At.Sub(c.firstResult) <= initialWindow || c.refound(d.family, d.Box),
 		}
 		c.tracks = append(c.tracks, t)
 		c.update(t, d.Detection, p, out)
@@ -652,6 +657,12 @@ func (c *Camera) advance(t *track, at time.Time, out *Out, picture []byte, value
 		t.eventDone = false
 		t.best, t.bestValue = nil, 0
 	}
+	if !t.raises {
+		// A noted thing (a chair, a bottle) is followed and listed, but
+		// it never raises an event whatever it does, so it needs no
+		// picture either.
+		return
+	}
 	if len(picture) > 0 && value > t.bestValue {
 		t.best, t.bestValue = picture, value
 	}
@@ -663,12 +674,12 @@ func (c *Camera) advance(t *track, at time.Time, out *Out, picture []byte, value
 		return
 	}
 	t.eventDone = true
-	if last, ok := c.lastEvent[t.kind]; ok && at.Sub(last) < eventGap {
-		// Another event of this kind has just gone out for this
+	if last, ok := c.lastEvent[t.family]; ok && at.Sub(last) < eventGap {
+		// Another event of this family has just gone out for this
 		// camera; this object is one of its "others".
 		return
 	}
-	c.lastEvent[t.kind] = at
+	c.lastEvent[t.family] = at
 	c.nextSeq++
 	t.flush(out)
 	t.pending = true

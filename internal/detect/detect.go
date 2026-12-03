@@ -1,7 +1,11 @@
 // Package detect is local detection as the recorder sees it. It starts
 // the detection worker (`raikada worker detect`, the same binary),
 // feeds it every camera's video, follows what the worker finds (package
-// track) and raises person, vehicle and animal events.
+// track) and reports it as events: a person, a vehicle, an animal, or
+// one of the few things an event is raised for (a bag, a knife, a bat;
+// package labels has the list). Everything else the detector knows is
+// followed and listed, and never raises an event. A report joins the
+// event that is already open at the camera when there is one.
 //
 // Everything costly happens in the worker process: decoding, motion
 // gating, the detector. A fault there ends the worker, which this
@@ -22,13 +26,14 @@ import (
 	"github.com/bluenviron/mediamtx/internal/detect/proto"
 	"github.com/bluenviron/mediamtx/internal/detect/track"
 	"github.com/bluenviron/mediamtx/internal/events"
+	"github.com/bluenviron/mediamtx/internal/labels"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/modellib"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 const (
-	// EventSource is the source of the events local detection raises.
+	// EventSource is the source of the events local detection reports.
 	EventSource = "local_detection"
 	// SnapshotKindBest is the event_snapshots kind of the best picture
 	// kept of the object an event is about.
@@ -115,7 +120,8 @@ type Status struct {
 	DoneBytes   int64
 	TotalBytes  int64
 	// Cameras is how many cameras are being watched, Objects how many
-	// things are in view at them now.
+	// people, vehicles, animals and things an event is raised for are
+	// in view at them now. The furniture is not counted.
 	Cameras int
 	Objects int
 	// PictureMS is what the detector took per picture over the last
@@ -301,7 +307,11 @@ func (s *Service) Status() Status {
 	now := s.d.Now()
 	for _, c := range r.cams {
 		if last := c.tracker.LastResult(); !last.IsZero() && now.Sub(last) <= currentFor {
-			st.Objects += len(c.tracker.Objects())
+			for _, o := range c.tracker.Objects() {
+				if labels.Raises(o.Label) {
+					st.Objects++
+				}
+			}
 		}
 	}
 	st.PictureMS, st.Behind = r.stats.read(now)
@@ -323,8 +333,9 @@ func (s *Service) Status() Status {
 	return st
 }
 
-// Current returns what detection sees at a camera, as
-// defs.LocalDetections in JSON, when the camera's last result is at
+// Current returns everything detection is following at a camera, noted
+// things such as chairs and bottles included (the assistant sees what a
+// guard sees), as defs.LocalDetections in JSON, when the camera's last result is at
 // most 10 s older than at. Otherwise, and when detection is off, it
 // returns nil. It never blocks.
 func (s *Service) Current(cameraID string, at time.Time) json.RawMessage {

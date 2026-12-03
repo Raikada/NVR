@@ -23,7 +23,7 @@ type SMTPSettings struct {
 
 const emailTemplate = `<!DOCTYPE html>
 <html><body style="font-family: sans-serif">
-<h2>{{.Site.Name}} — {{.Event.TypeDisplayName}}</h2>
+<h2>{{.Site.Name}} — {{if .Event.Thing}}{{.Event.Thing}}{{else}}{{.Event.TypeDisplayName}}{{end}}</h2>
 <p><strong>Camera:</strong> {{.Event.Camera.DisplayName}}</p>
 <p><strong>Source:</strong> {{.Event.Source}}</p>
 <p><strong>When:</strong> {{.Event.OccurredAt}}</p>
@@ -41,7 +41,12 @@ func RenderEmail(p *Payload) (subject, htmlBody string, err error) {
 	if err := tmpl.Execute(&buf, p); err != nil {
 		return "", "", err
 	}
-	subject = fmt.Sprintf("[%s] %s — %s", p.Site.Name, p.Event.TypeDisplayName, p.Event.Camera.DisplayName)
+	// The thing itself when the event names one ("Backpack", not "Object").
+	what := p.Event.Thing
+	if what == "" {
+		what = p.Event.TypeDisplayName
+	}
+	subject = fmt.Sprintf("[%s] %s — %s", p.Site.Name, what, p.Event.Camera.DisplayName)
 	return subject, buf.String(), nil
 }
 

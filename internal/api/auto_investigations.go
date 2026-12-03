@@ -1,9 +1,9 @@
 // Package api: auto investigations, the second card in the AI
 // assistant section of the Extensions page.
 //
-// With it on, the recorder watches its own camera events, has a small
-// model score each incident (triage), and lets the assistant's model
-// open and build a case only for the ones that score high enough. A
+// With it on, the recorder watches its own camera events, has the
+// assistant's model score each incident (triage), and lets it open
+// and build a case only for the ones that score high enough. A
 // person then confirms or dismisses the case. Only events that report
 // more than motion start an incident, and a camera that keeps
 // reporting the same thing is scored once, not once for every event. This file is the card:
@@ -19,10 +19,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/extensions"
-	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 const (
@@ -51,9 +49,6 @@ const (
 	// autoHoldDays: a case nobody confirmed or dismissed is closed
 	// after this many days, which releases the footage it holds.
 	autoHoldDays = 14
-	// autoTriageAnthropicModel is the model that scores incidents on
-	// an Anthropic connection.
-	autoTriageAnthropicModel = "claude-haiku-5-5"
 )
 
 // autoEventKinds are the kinds of camera event that start or join an
@@ -66,20 +61,6 @@ const (
 // bookmarks must not be able to start another.
 var autoEventKinds = map[string]bool{
 	"person": true, "vehicle": true, "doorbell": true, "line_cross": true, "tamper": true,
-}
-
-// autoTriageModel is the model that scores incidents: the small, fast
-// one picked when the connection was added, where its provider had
-// one, otherwise the assistant's own model. A Claude connection added
-// before connections remembered models uses the small Claude model.
-func autoTriageModel(conn *store.AIConnection, assistantModel string) string {
-	if conn.TriageModel != "" {
-		return conn.TriageModel
-	}
-	if conn.Provider == string(ai.ProviderAnthropic) {
-		return autoTriageAnthropicModel
-	}
-	return assistantModel
 }
 
 // autoNoModel ends the sentence that says why an incident was not
@@ -151,7 +132,7 @@ func (e *AutoInvestigationsExtension) Info() extensions.Info {
 		ID:      autoExtensionID,
 		Section: defs.ExtensionSectionAIAssistant,
 		Name:    "Auto investigations",
-		Summary: "The recorder watches its own events, has a small model score each incident, and lets the assistant's model " +
+		Summary: "The recorder watches its own events, has the assistant score each incident, and lets it " +
 			"open and build an investigation only when the score says it matters. You then confirm or dismiss it. Most incidents " +
 			"stop at the score and are only logged. Only events that report more than motion start an incident: a person, a vehicle, " +
 			"a doorbell press, a line crossing or tampering. Plain motion never does, and a camera that keeps reporting the same " +

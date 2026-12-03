@@ -422,7 +422,7 @@ func TestFootageDescriptionWaitsWithoutAModel(t *testing.T) {
 	env := newFootageDescribeEnv(t)
 	ctx := context.Background()
 	env.assistantOn(t)
-	useConnectionWithoutModel(t, env.api, "")
+	useConnectionWithoutModel(t, env.api)
 	env.waiting(t)
 	env.reply(footageReply("Should never be asked.", false))
 
@@ -608,7 +608,44 @@ func (e *footageDescribeEnv) notElevated() map[string]store.FootageSegment {
 	bare.Kinds = []string{"talk"}
 	bare.Moments = []store.FootageMoment{{At: e.at(2), What: "talk"}}
 	bare.Class = store.FootageInteresting
-	return map[string]store.FootageSegment{"motion": motion, "unknown": unknown, "quiet": quiet, "interesting without cause": bare}
+	// The same, in which a chair was also moved: a thing local
+	// detection only notes is on the record and is no reason to send it.
+	noted := bare
+	noted.Objects = []store.FootageCount{{Label: "chair", Kind: "object", Count: 1}}
+	noted.Kinds = []string{"object", "talk"}
+	return map[string]store.FootageSegment{
+		"motion": motion, "unknown": unknown, "quiet": quiet, "interesting without cause": bare,
+		"interesting with only a noted thing": noted,
+	}
+}
+
+// A thing that is only noted does not stand in the way either: when a
+// camera reported more than motion in the same stretch, the footage is
+// described, whatever else is on its record.
+func TestFootageNotedThingDoesNotHideAnElevatedEvent(t *testing.T) {
+	env := newFootageDescribeEnv(t)
+	ctx := context.Background()
+	env.assistantOn(t)
+	env.event(t, "doorbell", "camera", env.at(2))
+	seg := env.notElevated()["interesting with only a noted thing"]
+	footageSeed(t, env.api.Store, seg, "")
+	env.reply(footageReply("Someone rings the bell at 14:00 and moves a chair aside.", false))
+
+	require.Equal(t, footageTestPause, env.d.step(ctx))
+	got := env.record(t)
+	require.Equal(t, store.FootageDescDone, got.DescState)
+	require.Equal(t, "Someone rings the bell at 14:00 and moves a chair aside.", got.Description)
+	require.Equal(t, 1, env.provider.steps)
+
+	// A bag is a thing an event is raised for: it passes by itself.
+	env2 := newFootageDescribeEnv(t)
+	env2.assistantOn(t)
+	bag := env2.notElevated()["interesting with only a noted thing"]
+	bag.Objects = append(bag.Objects, store.FootageCount{Label: "backpack", Kind: "object", Count: 1})
+	footageSeed(t, env2.api.Store, bag, "")
+	env2.reply(footageReply("A backpack is left by the door at 14:00.", false))
+	require.Equal(t, footageTestPause, env2.d.step(ctx))
+	require.Equal(t, store.FootageDescDone, env2.record(t).DescState)
 }
 
 // A record that is not more than motion never reaches the provider: it
@@ -811,7 +848,7 @@ func TestFootageBacklogOfMotionCostsNoCalls(t *testing.T) {
 func TestAIAssistantSummarySaysWhatFootageIsSent(t *testing.T) {
 	summary := (&AIAssistantExtension{}).Info().Summary
 	require.True(t, strings.HasSuffix(summary, "While it is on, the recorder also has it write a short description of recorded "+
-		"footage in which a person, a vehicle or an animal was seen, or a camera reported more than motion (a doorbell press, "+
+		"footage in which a person, a vehicle or an animal, or a bag, a knife or a bat was seen, or a camera reported more than motion (a doorbell press, "+
 		"a line crossing, tampering), so footage can be searched by words; the frames it looks at for that are sent to the "+
 		"provider you connect. Footage in which something only moved, or nothing happened, is never sent."), summary)
 	require.NotContains(t, summary, "had activity")

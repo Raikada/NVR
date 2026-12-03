@@ -266,7 +266,6 @@ func TestAIConnectOpenAI(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "openai", row.Provider)
 	require.Equal(t, "gpt-6-sol", row.DefaultModel)
-	require.Equal(t, "gpt-5.4-mini", row.TriageModel)
 	require.NotContains(t, string(row.KeyCiphertext), "sk-test")
 	key, err := env.api.Vault.Decrypt(row.KeyCiphertext, row.KeyNonce)
 	require.NoError(t, err)
@@ -345,7 +344,6 @@ func TestAIConnectOllama(t *testing.T) {
 
 	row, err := env.api.Store.AIConnections.Get(context.Background(), conn.ID)
 	require.NoError(t, err)
-	require.Empty(t, row.TriageModel, "a server's first model is not taken for a small one")
 	// The connection opens with no key.
 	p, err := env.api.aiProviderFor(row)
 	require.NoError(t, err)
@@ -541,9 +539,12 @@ func TestAIModelFollowsTheConnection(t *testing.T) {
 	started := auditActions(t)[auditActionAISessionStarted]
 	require.Equal(t, "gemini", started[len(started)-1].Attributes["provider"])
 	require.Equal(t, "gemini-3.6-flash", started[len(started)-1].Attributes["model"])
-	row, err := env.api.Store.AIConnections.Get(ctx, gem.ID)
-	require.NoError(t, err)
-	require.Equal(t, "gemini-3.1-flash-lite", autoTriageModel(row, settings.Model))
+	// One model for every job on this connection: the provider's
+	// smaller model is never picked for anything.
+	for _, purpose := range []aiPurpose{aiPurposeChat, aiPurposeTriage, aiPurposeInvestigation, aiPurposeNotification, aiPurposeFootage} {
+		model, _ := aiModelFor(purpose, settings)
+		require.Equal(t, "gemini-3.6-flash", model, purpose)
+	}
 
 	// A chosen model wins over the connection's, and choosing none
 	// goes back to it.

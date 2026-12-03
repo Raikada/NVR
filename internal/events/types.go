@@ -3,11 +3,19 @@
 // snapshot fetcher, clip linker, SSE stream, cloud_outbox enqueuer), and
 // the service that persists, materializes expires_at, and exposes
 // list/ack/delete-expired operations to the API and retention sweepers.
+//
+// An event is one occurrence at one camera. The first report of it
+// creates the row; later reports of the same occurrence (the camera's
+// own motion or person report, local detection's finding, the
+// assistant's judgement) update that row and are published on the same
+// bus, marked with what changed (Event.Change).
 package events
 
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/bluenviron/mediamtx/internal/defs"
 )
 
 // Event is the canonical in-memory shape used across the event pipeline.
@@ -26,6 +34,68 @@ type Event struct {
 	AcknowledgedAt time.Time
 	AcknowledgedBy string
 	ExpiresAt      time.Time
+
+	// Label is the specific thing the event is about, in the detector's
+	// word ("dog", "backpack"); empty when the type says it all.
+	Label string
+	// LastAt is when the latest report joined the event (the recorder's
+	// clock); zero while it stands for one report.
+	LastAt time.Time
+	// Reports is how many reports the event stands for.
+	Reports int
+	// Steps is the event's trail, oldest first: who said what about it.
+	// A caller of Insert may give exactly one step to describe its own
+	// report (local detection does); otherwise Insert writes it.
+	// Subscribers of the bus must not change it.
+	Steps []defs.EventStep
+	// Assistant is what the assistant made of the event; nil until it
+	// judged it.
+	Assistant *defs.EventAssistant
+	// UpdatedAt is zero when the event never changed after it was stored.
+	UpdatedAt time.Time
+	// Change says what this message on the bus, or the event Insert
+	// handed back, is about. It is not stored.
+	Change Change
+}
+
+// Change says what a message on the bus, or the event Insert hands back, is about.
+type Change string
+
+// The changes.
+const (
+	Created  Change = ""         // a new event (the zero value: old publishers and tests keep working)
+	Upgraded Change = "upgraded" // a report gave it a higher type (motion -> person)
+	Repeated Change = "repeated" // another report joined; the type did not change
+	Judged   Change = "judged"   // the assistant's judgement was attached
+)
+
+// FirstBy reports whether exactly one report in the trail is by `by`
+// (a defs.EventBy* value): the report just inserted was that reporter's first.
+func (e *Event) FirstBy(by string) bool {
+	n := 0
+	for _, s := range e.Steps {
+		if s.By != by {
+			continue
+		}
+		if s.Count > 1 {
+			n += s.Count
+		} else {
+			n++
+		}
+	}
+	return n == 1
+}
+
+// Judgement is what the assistant made of an event.
+type Judgement struct {
+	Task     string // defs.EventTaskNotification | defs.EventTaskTriage
+	Model    string
+	Title    string
+	Summary  string // required
+	Urgency  string
+	Score    *int
+	Category string
+	At       time.Time // zero: now
 }
 
 // ListFilter is the typed filter accepted by Service.List, mapped 1:1
@@ -34,6 +104,7 @@ type ListFilter struct {
 	CameraIDs []string
 	TypeIDs   []string
 	Sources   []string
+	Labels    []string // exact labels, such as "dog"; empty = any
 	From, To  time.Time
 	MinSev    string
 	OnlyUnack bool

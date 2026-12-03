@@ -33,6 +33,9 @@ type SmartDecision struct {
 	Action     SmartDecisionAction `json:"action"`
 	// Urgency is low, normal or high.
 	Urgency string `json:"urgency,omitempty"`
+	// Title and Summary are the assistant's words for the notification.
+	// When the assistant itself decided (Model is set), they are also
+	// stored on the event, as its "assistant" (EventAssistant).
 	Title   string `json:"title,omitempty"`
 	Summary string `json:"summary,omitempty"`
 	Reason  string `json:"reason,omitempty"`

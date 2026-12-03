@@ -19,10 +19,12 @@ func deliveredBody(t *testing.T, typ string, active bool) (string, *testEnv, *fa
 	e := newTestEnv(t)
 	gate := &fakeGate{active: active, take: true}
 	e.disp.SetSmartGate(gate)
+	// Local detection is on but has no recent picture of the camera, so
+	// a motion event does not wait for it either.
 	asked := 0
 	e.disp.SetDetectionSource(func(string, time.Time) json.RawMessage {
 		asked++
-		return json.RawMessage(`{}`)
+		return nil
 	})
 	srv, got := captureServer(t, http.StatusNoContent)
 	e.addWebhookTarget(t, "tgt-hook", srv.URL, "topsecret", true)
@@ -44,8 +46,14 @@ func deliveredBody(t *testing.T, typ string, active bool) (string, *testEnv, *fa
 	if len(gate.offered) != 0 {
 		t.Errorf("%s: the event was offered to the assistant", typ)
 	}
-	if asked != 0 {
-		t.Errorf("%s: local detection was asked about an event that is not offered", typ)
+	// Only a motion event asks whether local detection is watching the
+	// camera; nothing is asked on behalf of the assistant.
+	wantAsked := 0
+	if typ == "motion" {
+		wantAsked = 1
+	}
+	if asked != wantAsked {
+		t.Errorf("%s: local detection was asked %d times, want %d", typ, asked, wantAsked)
 	}
 
 	go e.disp.runOutbox(ctx)
@@ -152,11 +160,12 @@ func TestSmartGate_NotElevatedRecordsOnlyWhatWasQueued(t *testing.T) {
 	}
 
 	// What the assistant made itself is not shown to it, whatever its
-	// kind, and goes out as subscribed (two subscriptions match).
+	// kind, and goes out as subscribed (two subscriptions of the one
+	// target match: one row).
 	own := moreEvent(t, e, "ev-own", "person", at)
 	own.Source = store.EventSourceAI
 	e.disp.handleEvent(ctx, own)
-	if rows := rowsByState(t, e); len(rows["pending"]) != 4 || len(rows) != 1 || len(gate.offered) != 0 {
+	if rows := rowsByState(t, e); len(rows["pending"]) != 3 || len(rows) != 1 || len(gate.offered) != 0 {
 		t.Errorf("an event the assistant made was held or offered: %v", rows)
 	}
 
@@ -165,8 +174,8 @@ func TestSmartGate_NotElevatedRecordsOnlyWhatWasQueued(t *testing.T) {
 	before := decisions()
 	e.disp.handleEvent(ctx, moreEvent(t, e, "ev-person", "person", at))
 	rows := rowsByState(t, e)
-	if len(rows["held"]) != 2 || len(gate.offered) != 1 || gate.offered[0].Event.ID != "ev-person" {
-		t.Errorf("a person event must be held once per matching subscription and offered once: %v, offered %d", rows, len(gate.offered))
+	if len(rows["held"]) != 1 || len(gate.offered) != 1 || gate.offered[0].Event.ID != "ev-person" {
+		t.Errorf("a person event must be held once per target and offered once: %v, offered %d", rows, len(gate.offered))
 	}
 	if decisions() != before {
 		t.Errorf("the dispatcher recorded a decision about an event it offered")

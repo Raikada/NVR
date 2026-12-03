@@ -89,13 +89,13 @@ func TestAutoGroupsEventsIntoIncidentsAndScoresThem(t *testing.T) {
 	require.Equal(t, 30, *in.Score)
 	require.Equal(t, "person", in.Category)
 	require.Equal(t, "A resident walking to the door in daylight.", in.Reason)
-	require.Equal(t, "claude-haiku-5-5", in.TriageModel)
+	require.Equal(t, "claude-opus-5-5", in.TriageModel)
 	require.Equal(t, "Scored 30, below the threshold of 70.", in.Outcome)
 	require.Empty(t, in.CaseID)
 	scored := incidentAudit(t, in.ID)[auditActionAITriageScored]
 	require.Len(t, scored, 1)
 	require.Equal(t, defs.AuditActorKindAI, scored[0].ActorKind)
-	require.Equal(t, "triage:claude-haiku-5-5", scored[0].ActorID)
+	require.Equal(t, "triage:claude-opus-5-5", scored[0].ActorID)
 	require.Equal(t, auditResourceAIIncident, scored[0].ResourceKind)
 	require.Equal(t, in.ID, scored[0].ResourceID)
 	require.Equal(t, map[string]string{
@@ -514,7 +514,7 @@ func TestAutoRestartTakesUpRecentLeftoversAndCatchesUp(t *testing.T) {
 		// investigator with a score of 90 on another camera.
 		{
 			ID: "inc-scored", State: store.AIIncidentFailed, Outcome: autoStoppedOutcome, Score: &ninety, Category: "person",
-			Reason: "Someone forcing the back door.", TriageModel: "claude-haiku-5-5",
+			Reason: "Someone forcing the back door.", TriageModel: "claude-opus-5-5",
 			EventIDs: []string{"ev-scored"}, CameraIDs: []string{env.cam2},
 			StartedAt: now.Add(-7 * time.Minute), EndedAt: now.Add(-7 * time.Minute),
 		},

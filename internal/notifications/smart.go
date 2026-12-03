@@ -21,7 +21,8 @@ import (
 // Smart notifications, the dispatcher's side.
 //
 // With the switch on, the ordinary notifications of an event that
-// reports more than motion (elevate.Event) are stored held and the
+// reports more than motion (elevate.Event), new or upgraded from
+// motion, are stored held and the
 // event is offered to the assistant (the SmartGate), which decides:
 // send now, hold briefly so related events go out as one message, or
 // do not send. Plain motion and a camera going offline or coming back
@@ -169,6 +170,7 @@ func (d *Dispatcher) smartTick(ctx context.Context, now time.Time) {
 	if _, err := d.store.NotificationOutbox.ReleaseHeldDue(ctx, now); err != nil && ctx.Err() == nil {
 		d.logf(logger.Warn, "[notifications] release held notifications: %v", err)
 	}
+	d.writeDeferred(ctx, now)
 	d.flushSmart(ctx, now)
 	if now.Sub(d.lastSmartPrune) >= smartPruneEvery {
 		d.lastSmartPrune = now
@@ -292,6 +294,7 @@ func (d *Dispatcher) smartBody(ctx context.Context, n *store.SmartNotification) 
 		ev := events.Event{
 			ID: row.ID, CameraID: row.CameraID, TypeID: row.TypeID, Source: row.Source,
 			OccurredAt: row.OccurredAt.In(loc), ReceivedAt: row.ReceivedAt.In(loc), Severity: row.Severity,
+			Label: row.Label,
 		}
 		if row.PayloadJSON != "" {
 			ev.PayloadJSON = json.RawMessage(row.PayloadJSON)
@@ -498,7 +501,10 @@ func RenderSmartEmail(p *SmartPayload) (subject, htmlBody string, err error) {
 		if camera == "" {
 			camera = ev.Camera.Name
 		}
-		kind := ev.TypeDisplayName
+		kind := ev.Thing
+		if kind == "" {
+			kind = ev.TypeDisplayName
+		}
 		if kind == "" {
 			kind = ev.Type
 		}

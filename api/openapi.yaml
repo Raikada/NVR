@@ -393,6 +393,31 @@ tags:
       about a camera event. An email target gets the same title,
       summary, score, category and link as a message.
 
+      A notification target gets one message for an event, however
+      many of its subscriptions match and whatever is added to the
+      event later. An event that is upgraded (a `motion` event that
+      turns out to be a `person`) is sent, as the event it now is, to
+      every target that has not been told about it yet and has a
+      subscription matching its present type or `motion`; a target
+      that was already told "motion" gets nothing more. While local
+      detection is watching a camera (it has examined a picture of it
+      in the last 10 seconds), the notification of a plain `motion`
+      event at that camera waits up to 5 seconds, state `held`, so
+      that it can say what moved; if nothing says so in that time it
+      goes out as motion. With local detection off, or not seeing
+      that camera, nothing waits.
+
+      The webhook body of an event notification (schema
+      `raikada.event.v1`) has `schema`, `delivery_id`, `site`,
+      `event`, `snapshot_url` and `thumbnail_url`. `event` has `id`,
+      `type`, `type_display_name`, `camera`, `source`, `severity`,
+      `occurred_at`, `received_at`, `region` and `payload`, and, only
+      when the event names a specific thing, `label` (the detector's
+      word, such as `dog` or `backpack`) and `thing` (the same in
+      plain words: "Dog", "Backpack"). The email then names the
+      thing in place of the type. An event without a label is sent as
+      the same bytes as before these two fields existed.
+
       With the `smart_notifications` extension on, an event that
       matches a subscription and reports more than motion is not sent
       at once. Its notifications are stored with state `held` and the
@@ -403,7 +428,13 @@ tags:
       (source `ai`). Notifications for `motion`, `camera_online` and
       `camera_offline` are not held and not shown to the model: they
       are stored and sent exactly as with the extension off, and the
-      decision log gets a `passed` entry that says so.
+      decision log gets a `passed` entry that says so (for a motion
+      event that waited for local detection, when its wait ends). A
+      `motion` event that is upgraded is put to the model then, like
+      a new event of its new type, unless every target was already
+      told about it as motion. The model's title, summary and
+      urgency are stored on the event (`assistant` and a step of
+      `steps` on `StoredEvent`).
 
       The model answers `send_now`, `group` or `suppress`:
 
@@ -537,6 +568,24 @@ tags:
       jti-dedup; small follow-up) and storage.volume_full (sits deeper
       in the cleaner subsystem). An empty list response carries a
       top-level `notice` field describing this state.
+
+      A recorder with its event store serves `StoredEvent`. There an
+      event is one occurrence at one camera, not one report. The
+      first report creates it. Later reports of the same occurrence
+      (the camera's own motion or person report, what the recorder's
+      detector found, the assistant's judgement) change that same
+      event: its `type_id` can move up from `motion` to `person`,
+      `vehicle`, `animal` or `object`, never down, and each report is
+      added to its `steps`. Reports of `motion`, `person`, `vehicle`,
+      `animal` and `object` at one camera join while each comes less
+      than 3 minutes after the last, for 10 minutes at most; a named
+      report turns a `motion` event into its own type only when the
+      motion began less than 30 seconds before. A person and a
+      vehicle are two events. Every other type (a doorbell press, a
+      line crossing, tampering, a bookmark, a talk) is always an
+      event of its own. `id`, `occurred_at` and `received_at` never
+      change. Events stored by version 1.17.3 or older are as they
+      were: one per report, with no `steps`.
   - name: Audit
     description: |
       Tamper-evident AuditLogEntry chain per ADR 0006. Append-only;
@@ -2318,8 +2367,8 @@ components:
       required: [label, count]
       description: How many of one thing a stretch of footage has.
       properties:
-        label: { type: string, description: 'An object label such as `person` or `truck`, or an event type id such as `doorbell`.' }
-        kind: { type: string, description: 'Objects only: `person`, `vehicle` or `animal`.' }
+        label: { type: string, description: 'An object label such as `person`, `truck` or `chair`, or an event type id such as `doorbell`.' }
+        kind: { type: string, description: 'Objects only: `person`, `vehicle`, `animal` or `object` (everything else the detector knows; the label says what).' }
         count: { type: integer }
 
     FootageMoment:
@@ -2682,8 +2731,19 @@ components:
       required: [track_id, label, kind, score, box, stationary, seen_seconds]
       properties:
         track_id: { type: string }
-        label: { type: string, description: 'The model''s word: `person`, `truck`, `dog`.' }
-        kind: { type: string, enum: [person, vehicle, animal], description: 'The event type it counts as.' }
+        label: { type: string, description: 'The model''s word, one of its 80: `person`, `truck`, `dog`, `backpack`, `chair`.' }
+        kind:
+          type: string
+          enum: [person, vehicle, animal, object]
+          description: |
+            What sort of thing it is. `object` is everything that is
+            not a person, a vehicle or an animal. Local detection
+            follows all of them, but raises an event only for a
+            person, a vehicle, an animal and five objects (`backpack`,
+            `handbag`, `suitcase`, `knife`, `baseball bat`), whose
+            event type is their kind. The other objects (a chair, a
+            bottle, a TV) are only noted: listed while in view and,
+            when one is moved, on the footage record.
         score: { type: number, minimum: 0, maximum: 1 }
         box:
           type: array
@@ -2713,27 +2773,61 @@ components:
         `GET /v1/events` and `GET /v1/events/{id}`. The addresses of
         its pictures are signed and last 15 minutes; list again for
         new ones.
+
+        An event is one occurrence at one camera and may stand for
+        several reports (see the Events tag). It can change after it
+        was first listed: `type_id`, `source` and `payload` when a
+        report upgrades it, and `label`, `last_at`, `reports`,
+        `steps`, `assistant` and `updated_at` at any time. `id`,
+        `occurred_at` and `received_at` never change.
       required: [id, camera_id, type_id, source, occurred_at, received_at, severity, expires_at]
       properties:
         id: { type: string }
         camera_id: { type: string }
-        type_id: { type: string, description: 'For example `motion`, `person`, `vehicle`, `animal`, `talk`.' }
+        type_id:
+          type: string
+          description: |
+            For example `motion`, `person`, `vehicle`, `animal`,
+            `object`, `talk`. After an upgrade it is the type of the
+            report that gave the event its present type; what was
+            first reported is `steps[0].said`.
         source:
           type: string
           description: |
             Who raised it: the camera's own channel, or
             `local_detection` when the recorder's detector saw it, or
             `ai` on a `talk` event for words the assistant said
-            through the camera.
-        occurred_at: { type: string, format: date-time }
+            through the camera. After an upgrade it is the source of
+            the report that gave the event its present type, so an
+            event the detector upgraded reads like one the detector
+            raised.
+        occurred_at: { type: string, format: date-time, description: 'When the first report says it happened. It does not move when the event is upgraded.' }
         received_at: { type: string, format: date-time }
         severity: { type: string }
+        label:
+          type: string
+          description: |
+            The specific thing the event is about, in the detector's
+            word: `dog`, `car`, `backpack`. Absent when the type says
+            it all or nothing named a thing.
+        last_at: { type: string, format: date-time, description: 'When the latest report joined the event, by the recorder''s clock. Absent while it stands for one report.' }
+        reports: { type: integer, minimum: 2, description: 'How many reports the event stands for. Present when more than one.' }
+        steps:
+          type: array
+          description: |
+            The event's trail, oldest first: who said what about it.
+            The first entry is the first report. Absent on events
+            stored before the trail existed.
+          items: { $ref: '#/components/schemas/EventStep' }
+        assistant: { $ref: '#/components/schemas/EventAssistant' }
+        updated_at: { type: string, format: date-time, description: 'When the event last changed after it was stored. Absent when it never did.' }
         payload:
           description: |
             Depends on the source. With source `local_detection` it is
             a `LocalDetectionPayload`. On a `talk` event with source
             `ai` it is `{by: "assistant", actor, text, duration_ms,
-            audio}`.
+            audio}`. After an upgrade it is the payload of the report
+            that gave the event its present type.
           oneOf:
             - $ref: '#/components/schemas/LocalDetectionPayload'
             - { type: object, additionalProperties: true }
@@ -2748,10 +2842,104 @@ components:
             The best picture local detection got of the object the
             event is about (`.../best`, signed): the one where it was
             largest and clearest. It may be replaced once by a better
-            one within 30 seconds of the event. Absent when there is
-            none, which is every event not raised by local detection.
+            one within 30 seconds of local detection's first report.
+            Present on any event local detection reported into,
+            including one a camera raised first; absent otherwise.
         audio_url: { type: string, description: 'On a `talk` event recorded while `talk_record_audio` was on: what was said (`.../audio`, signed).' }
         clip_id: { type: string }
+
+    EventStep:
+      type: object
+      description: 'One entry of an event''s trail: who said what about it, and when.'
+      required: [at, by, said]
+      properties:
+        at: { type: string, format: date-time, description: 'The recorder''s clock.' }
+        by: { type: string, enum: [camera, local_detection, assistant, user, recorder] }
+        source: { type: string, description: 'For a camera: the channel it reported on, such as `amcrest` or `onvif`.' }
+        said:
+          type: string
+          description: |
+            The event type the reporter gave (`motion`, `person`). For
+            the assistant it is what it was doing: `notification` (it
+            decided about the event's notification) or `triage` (it
+            scored the incident the event is part of).
+        label: { type: string, description: 'Local detection: the model''s word.' }
+        score: { type: number, minimum: 0, maximum: 1, description: 'Local detection: how sure the model was.' }
+        track_id: { type: string, description: 'Local detection: the thing it was following.' }
+        box:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items: { type: number }
+          description: 'Local detection: x, y, width and height as fractions of the picture, from the top left.'
+        model: { type: string, description: 'The detector''s id in the model library (local detection) or the model''s id (assistant).' }
+        title: { type: string, description: 'The assistant: a few words.' }
+        text: { type: string, description: 'The assistant: what it said in a sentence or two. From triage it begins "Scored N of 100.".' }
+        urgency: { type: string, enum: [low, normal, high], description: 'The assistant, from a notification decision.' }
+        count: { type: integer, minimum: 2, description: 'How many reports the step stands for, when more than one: repeats of the same report are counted, not listed.' }
+        last_at: { type: string, format: date-time, description: 'When the latest of those reports came. Present with `count`.' }
+
+    EventAssistant:
+      type: object
+      description: |
+        What the assistant made of an event. It comes from a smart
+        notification decision about this event, or from the triage of
+        the incident the event is part of. A decision about this one
+        event is never replaced by an incident's score.
+      required: [task, summary, model, at]
+      properties:
+        task: { type: string, enum: [notification, triage] }
+        title: { type: string, description: 'A few words. From a notification decision.' }
+        summary: { type: string, description: 'A sentence or two.' }
+        urgency: { type: string, enum: [low, normal, high], description: 'From a notification decision.' }
+        score: { type: integer, minimum: 0, maximum: 100, description: 'From triage.' }
+        category: { type: string, description: 'From triage.' }
+        model: { type: string, description: 'The model that judged it: the one chosen on the AI assistant card.' }
+        at: { type: string, format: date-time }
+
+    EventStreamMessage:
+      type: object
+      description: |
+        One message of `GET /v1/events/stream`: an event as the
+        recorder holds it in memory. The field names are the ones
+        this stream has always used and are not those of
+        `StoredEvent`.
+      required: [ID, CameraID, TypeID, Source, OccurredAt, ReceivedAt, Severity, Change]
+      properties:
+        ID: { type: string }
+        CameraID: { type: string }
+        TypeID: { type: string, description: 'The event''s type at this moment.' }
+        Source: { type: string }
+        OccurredAt: { type: string, format: date-time }
+        ReceivedAt: { type: string, format: date-time }
+        Severity: { type: string }
+        PayloadJSON: { description: 'The event''s payload, or null.' }
+        RegionJSON: { description: 'The event''s region, or null.' }
+        AcknowledgedAt: { type: string, format: date-time, description: 'The zero time (`0001-01-01T00:00:00Z`) when not acknowledged.' }
+        AcknowledgedBy: { type: string }
+        ExpiresAt: { type: string, format: date-time }
+        Label: { type: string, description: 'As `label` on `StoredEvent`; empty when there is none.' }
+        LastAt: { type: string, format: date-time, description: 'The zero time while the event stands for one report.' }
+        Reports: { type: integer }
+        Steps:
+          type: array
+          nullable: true
+          items: { $ref: '#/components/schemas/EventStep' }
+        Assistant:
+          nullable: true
+          allOf:
+            - $ref: '#/components/schemas/EventAssistant'
+        UpdatedAt: { type: string, format: date-time, description: 'The zero time when the event never changed.' }
+        Change:
+          type: string
+          enum: ['', upgraded, repeated, judged]
+          description: |
+            What the message is about. Empty: a new event. `upgraded`:
+            a report gave an event a higher type (motion became
+            person). `repeated`: another report joined it and its
+            type did not change. `judged`: the assistant's judgement
+            was attached. The last three carry the `ID` of an event
+            sent before.
 
     ExtensionRequirement:
       type: object
@@ -2837,8 +3025,18 @@ components:
             is `needs_setup` meanwhile, with the reason; after five
             failures in ten minutes the status is `error` and it is
             tried every five minutes. It watches every enabled camera
-            and raises `person`, `vehicle` and `animal` events with
-            source `local_detection` (see `StoredEvent`).
+            and follows all 80 things its detector knows. It raises an
+            event when a person, a vehicle or an animal appears or
+            starts moving, and when a backpack, a handbag, a suitcase,
+            a knife or a baseball bat appears (event type `object`,
+            with the thing in `label`). Everything else (chairs,
+            bottles, TVs, plants) never raises an event; when one is
+            moved it is noted on the recorded footage, where it can be
+            searched for. Its reports have source `local_detection`.
+            When a camera has already reported motion, what local
+            detection finds is added to that same event instead of
+            making a second one (see `StoredEvent`). "In view now"
+            counts only things that raise an event.
         requirements:
           type: array
           items: { $ref: '#/components/schemas/ExtensionRequirement' }
@@ -3078,7 +3276,7 @@ components:
         score: { type: integer, minimum: 0, maximum: 100, description: 'Absent until triage has run.' }
         category: { type: string, enum: [person, vehicle, delivery, animal, tamper, access, system, other] }
         reason: { type: string, description: 'One sentence from triage saying what it saw and why it gave this score.' }
-        triage_model: { type: string }
+        triage_model: { type: string, description: 'The model that scored it. Always the assistant''s model: the recorder uses one model for everything. Incidents scored by version 1.17.3 or older may name a smaller one.' }
         outcome: { type: string, description: 'One plain sentence saying what happened after triage and why.' }
         case_id: { type: string, description: 'The case this incident opened or was added to.' }
         created_at: { type: string, format: date-time }
@@ -3318,6 +3516,8 @@ components:
                   id: { type: string }
                   type: { type: string }
                   type_display_name: { type: string }
+                  label: { type: string, description: 'The specific thing, in the detector''s word (`dog`, `backpack`). Absent when the type says it all.' }
+                  thing: { type: string, description: 'The label in plain words ("Dog", "Backpack"). Absent when there is no label.' }
                   camera:
                     type: object
                     required: [id, name]
@@ -5643,12 +5843,25 @@ paths:
         A recorder with its event store (every recorder in normal
         use) answers with `items` of `StoredEvent`, `item_count` and
         `next_cursor`, and takes `camera_id`, `type_id`, `source`,
-        `from`, `to`, `min_severity`, `unacknowledged`, `cursor` and
-        `items_per_page`. `source=local_detection` lists what the
-        recorder's own detector raised.
+        `from`, `to`, `min_severity`, `unacknowledged`, `label`,
+        `cursor` and `items_per_page`. `source=local_detection` lists
+        the events whose present type the recorder's own detector
+        gave. `type_id=person` also finds events that began as
+        motion and were upgraded, because an event's type is its
+        present one.
       parameters:
         - $ref: '#/components/parameters/Page'
         - $ref: '#/components/parameters/ItemsPerPage'
+        - name: label
+          in: query
+          required: false
+          description: |
+            Only events about this thing, by its exact label in the
+            detector's word, such as `dog` or `backpack`. Several are
+            given separated by commas; an event with any of them
+            matches. Only a recorder with its event store takes it.
+          schema:
+            type: string
         - name: camera_id
           in: query
           required: false
@@ -5714,6 +5927,61 @@ paths:
                       next_cursor: { type: string }
         '400':
           description: Bad request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/events/stream:
+    get:
+      tags: [Events]
+      summary: Follow events as they happen.
+      description: |
+        Stays open and sends a message for every new event and for
+        every later change of an event that is already there. Needs
+        `event.stream`. Only a recorder with its event store has it;
+        otherwise the answer is 503.
+
+        The answer is `text/event-stream`. Each message is one
+        `data:` line holding an `EventStreamMessage`, with no
+        `event:` line, so an `EventSource`'s `onmessage` gets every
+        one. `Change` says what the message is about: empty for a new
+        event, `upgraded`, `repeated` or `judged` for a change of an
+        event sent before, which carries the same `ID`. A client can
+        treat any message as "this event is new or has changed" and
+        read it again with `GET /v1/events/{id}`. Lines that begin
+        with `:` are comments that keep the connection open (one at
+        the start and one every 5 seconds).
+
+        A slow reader can miss messages; the stream does not send
+        them again. List `GET /v1/events` after connecting, and again
+        after a reconnect.
+      parameters:
+        - name: camera_id
+          in: query
+          required: false
+          description: Only events of this camera.
+          schema:
+            type: string
+        - name: type
+          in: query
+          required: false
+          description: |
+            Only events whose type is, at that moment, this id. An
+            event that began as `motion` and became `person` is sent
+            to a reader that asked for `person` from the upgrade on,
+            and its first message is then the `upgraded` one.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The events, as they happen.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/EventStreamMessage'
+        '503':
+          description: This recorder has no event store.
           content:
             application/json:
               schema:
@@ -5875,7 +6143,10 @@ paths:
           required: false
           description: |
             Only segments with this in them: `person`, `vehicle`,
-            `animal`, `motion` or an event type id such as `doorbell`.
+            `animal`, `object` (any other thing local detection
+            follows, noted ones such as a chair included), `motion`
+            or an event type id such as `doorbell`. A specific thing
+            is found with `q`, for example `q=chair`.
             Repeat for several; a segment with any of them matches. At
             most 20 different kinds; more is a 400.
           schema: { type: array, maxItems: 20, items: { type: string, pattern: '^[a-z0-9_.-]{1,40}$' } }

@@ -14,14 +14,14 @@ import (
 // useConnectionWithoutModel points the assistant at a connection whose
 // server listed no model for it, as a local server with no model list
 // leaves it, and clears the model chosen before.
-func useConnectionWithoutModel(t *testing.T, a *API, triageModel string) {
+func useConnectionWithoutModel(t *testing.T, a *API) {
 	t.Helper()
 	ctx := context.Background()
 	ct, nonce, err := a.Vault.Encrypt([]byte("local-test-key"))
 	require.NoError(t, err)
 	require.NoError(t, a.Store.AIConnections.Insert(ctx, &store.AIConnection{
 		ID: "no-model", Name: "Local", Provider: string(ai.ProviderOpenAICompatible),
-		BaseURL: "http://127.0.0.1:11434/v1", KeyCiphertext: ct, KeyNonce: nonce, TriageModel: triageModel,
+		BaseURL: "http://127.0.0.1:11434/v1", KeyCiphertext: ct, KeyNonce: nonce,
 	}))
 	_, _, err = a.Extensions.Update(ctx, aiExtensionID,
 		defs.ExtensionUpdate{Settings: map[string]any{"connection_id": "no-model", "model": nil}})
@@ -38,7 +38,7 @@ func useConnectionWithoutModel(t *testing.T, a *API, triageModel string) {
 func TestAutoTriageWithoutAModel(t *testing.T) {
 	env := newAutoEnv(t)
 	ctx := context.Background()
-	useConnectionWithoutModel(t, env.api, "")
+	useConnectionWithoutModel(t, env.api)
 	env.enable(t, nil)
 
 	id := env.event(t, env.cam1, "person")
@@ -66,20 +66,23 @@ func TestAutoTriageWithoutAModel(t *testing.T) {
 	require.ErrorIs(t, err, errAINoModel)
 }
 
-// With a model for triage but none for the assistant, a scored
-// incident is not investigated: no case is opened and nobody is
-// notified.
+// When the assistant loses its model between the score and the
+// investigation (the owner moved it to a connection that has none), a
+// scored incident is not investigated: no case is opened and nobody
+// is notified. No other model is used in its place.
 func TestAutoInvestigationWithoutAModel(t *testing.T) {
 	env := newAutoEnv(t)
-	useConnectionWithoutModel(t, env.api, "small-model")
-	env.model.triage = func(int, string) ai.Turn { return triageReply(90, "person", "Someone at the window.") }
+	env.model.triage = func(int, string) ai.Turn {
+		useConnectionWithoutModel(t, env.api)
+		return triageReply(90, "person", "Someone at the window.")
+	}
 	env.enable(t, nil)
 
 	env.incidentWith(t, env.cam1, "person")
 	in := env.settled(t, 1)[0]
 	require.Equal(t, store.AIIncidentFailed, in.State, in.Outcome)
 	require.Equal(t, "Scored 90, but no model is chosen for the AI assistant. Choose one on the Extensions page.", in.Outcome)
-	require.Equal(t, "small-model", in.TriageModel)
+	require.Equal(t, "claude-opus-5-5", in.TriageModel)
 	require.Empty(t, in.CaseID)
 	triaged, investigated, _, _ := env.model.counts()
 	require.Equal(t, 1, triaged)

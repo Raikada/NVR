@@ -28,7 +28,7 @@ const (
 var searchFootageTool = aiTool{
 	def: ai.ToolDef{
 		Name: "search_footage",
-		Description: "Search the notes the recorder keeps about recorded footage. Each result is one stretch of one camera's recording with how much movement it had, the objects local detection saw (people, vehicles, animals), the events that fell in it, moments worth looking at, and a short written description when there is one. " +
+		Description: "Search the notes the recorder keeps about recorded footage. Each result is one stretch of one camera's recording with how much movement it had, the objects local detection saw (people, vehicles, animals and things such as a bag or a chair), the events that fell in it, moments worth looking at, and a short written description when there is one. " +
 			"Use it to find when something happened by what it looked like (\"red van\", \"parcel\"), or to list the stretches with people or movement in a range, before looking at frames. Newest first. " +
 			"A stretch with no description has not been described; that does not mean nothing happened.",
 		Properties: map[string]any{
@@ -36,7 +36,7 @@ var searchFootageTool = aiTool{
 			"from":       prop("string", descFrom+" Leave out to search back as far as the notes go."),
 			"to":         prop("string", descTo+" Leave out for up to now."),
 			"words":      prop("string", "Words to find in the descriptions and in what was seen, such as \"white van\". All must match."),
-			"kind":       prop("string", "Only stretches with this in them: person, vehicle, animal, motion, or an event type id such as doorbell."),
+			"kind":       prop("string", "Only stretches with this in them: person, vehicle, animal, object, motion, or an event type id such as doorbell."),
 			"min_motion": prop("integer", "Only stretches with movement in at least this percent of the time, 0 to 100."),
 		},
 	},
@@ -98,7 +98,7 @@ func toolSearchFootage(ctx context.Context, t *aiToolbox, in json.RawMessage) (a
 		attrs["words"] = string(words)
 	}
 	if args.Kind != "" && !footageKindPattern.MatchString(args.Kind) {
-		return ai.ToolResult{}, attrs, errors.New("kind must be person, vehicle, animal, motion or an event type id such as doorbell")
+		return ai.ToolResult{}, attrs, errors.New("kind must be person, vehicle, animal, object, motion or an event type id such as doorbell")
 	}
 	if args.MinMotion < 0 || args.MinMotion > 100 {
 		return ai.ToolResult{}, attrs, errors.New("min_motion must be a whole number from 0 to 100")

@@ -66,7 +66,10 @@ func TestKindOf(t *testing.T) {
 		"person": "person", "bicycle": "vehicle", "car": "vehicle", "motorcycle": "vehicle",
 		"bus": "vehicle", "truck": "vehicle", "bird": "animal", "cat": "animal", "dog": "animal",
 		"horse": "animal", "sheep": "animal", "cow": "animal", "bear": "animal",
-		"chair": "", "boat": "", "": "", "Person": "",
+		"boat": "vehicle", "train": "vehicle", "airplane": "vehicle",
+		"elephant": "animal", "zebra": "animal", "giraffe": "animal",
+		"backpack": "object", "knife": "object", "chair": "object", "potted plant": "object",
+		"unicorn": "", "": "", "Person": "",
 	} {
 		if got := KindOf(label); got != want {
 			t.Errorf("KindOf(%q) = %q, want %q", label, got, want)
@@ -301,19 +304,19 @@ func TestLabelFlickerStaysOneVehicle(t *testing.T) {
 	}
 }
 
-// Low scores never confirm a track, and labels that are not followed
-// make none.
+// Low scores never confirm a track, and a word the table of labels
+// does not have makes none.
 func TestLowScoresAndOtherLabels(t *testing.T) {
 	s := newSim(false)
 	s.empty(30)
 	for i := 0; i < 50; i++ {
 		s.seen(ms200, nil,
 			det("person", 0.45, 0.1+0.01*float64(i), 0.3, 0.1, 0.4),
-			det("chair", 0.95, 0.6, 0.6, 0.1, 0.1),
+			det("unicorn", 0.95, 0.6, 0.6, 0.1, 0.1),
 		)
 	}
 	if n := len(s.c.tracks); n != 1 {
-		t.Fatalf("%d tracks, want 1 (the chair is not followed)", n)
+		t.Fatalf("%d tracks, want 1 (a unicorn is not followed)", n)
 	}
 	if len(s.events) != 0 || len(s.c.Objects()) != 0 {
 		t.Fatalf("events %v, objects %+v; want none", kindsOf(s.events), s.c.Objects())
@@ -640,7 +643,7 @@ func TestTwoLabelsOnOneBoxAreOneObject(t *testing.T) {
 }
 
 // What is left out is the lower score of two different labels of one
-// kind on one place; nothing else.
+// family on one place; nothing else.
 func TestFollowedKeepsEverythingElse(t *testing.T) {
 	labels := func(dets []candidate) []string {
 		out := []string{}
@@ -660,7 +663,10 @@ func TestFollowedKeepsEverythingElse(t *testing.T) {
 		{"two cars apart", []Detection{det("car", 0.9, 0.1, 0.4, 0.3, 0.2), det("truck", 0.7, 0.6, 0.4, 0.3, 0.2)}, []string{"car", "truck"}},
 		{"the same label twice is the model's decision", []Detection{det("person", 0.9, 0.4, 0.3, 0.1, 0.4), det("person", 0.7, 0.41, 0.3, 0.1, 0.4)}, []string{"person", "person"}},
 		{"different kinds on one place", []Detection{det("person", 0.9, 0.4, 0.3, 0.1, 0.4), det("dog", 0.7, 0.4, 0.3, 0.1, 0.4)}, []string{"person", "dog"}},
-		{"labels that are not followed", []Detection{det("chair", 0.9, 0.4, 0.3, 0.1, 0.4)}, []string{}},
+		{"a word the table does not have", []Detection{det("unicorn", 0.9, 0.4, 0.3, 0.1, 0.4)}, []string{}},
+		{"a noted thing is followed", []Detection{det("chair", 0.9, 0.4, 0.3, 0.1, 0.4)}, []string{"chair"}},
+		{"a cup on a table", []Detection{det("dining table", 0.9, 0.2, 0.4, 0.5, 0.4), det("cup", 0.7, 0.4, 0.45, 0.05, 0.08)}, []string{"dining table", "cup"}},
+		{"two things on one place", []Detection{det("cup", 0.9, 0.4, 0.4, 0.1, 0.1), det("bowl", 0.7, 0.4, 0.4, 0.1, 0.1)}, []string{"cup", "bowl"}},
 	} {
 		if got := labels(followed(tc.in)); !reflect.DeepEqual(got, tc.want) {
 			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
@@ -767,5 +773,249 @@ func TestStandingTrackLostIsRemembered(t *testing.T) {
 	}
 	if len(s.events) != 1 {
 		t.Fatalf("events = %v, want only the first", kindsOf(s.events))
+	}
+}
+
+// eventLabels lists the events as kind:label.
+func eventLabels(evs []Event) []string {
+	out := []string{}
+	for _, e := range evs {
+		out = append(out, e.Kind+":"+e.Object.Label)
+	}
+	return out
+}
+
+func objectLabels(objs []defs.DetectedObject) []string {
+	out := []string{}
+	for _, o := range objs {
+		out = append(out, o.Kind+":"+o.Label)
+	}
+	return out
+}
+
+// A chair that appears, is confirmed, flickers away and is found again
+// eleven minutes later (past what the tracker remembers) raises
+// nothing: a noted thing never does.
+func TestNotedThingNeverRaises(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	chair := det("chair", 0.9, 0.6, 0.6, 0.1, 0.15)
+	for i := 0; i < 100; i++ { // 20 s: confirmed, then stationary
+		s.seen(ms200, nil, chair)
+	}
+	objs := s.c.Objects()
+	if len(objs) != 1 || objs[0].Label != "chair" || objs[0].Kind != KindObject || !objs[0].Stationary {
+		t.Fatalf("objects = %+v, want one stationary chair of kind object", objs)
+	}
+	for i := 0; i < 11*60; i++ { // 11 min: the detector does not find it
+		s.seen(time.Second, nil)
+	}
+	if n := len(s.c.Objects()); n != 0 {
+		t.Fatalf("%d objects while the chair is not found, want 0", n)
+	}
+	for i := 0; i < 50; i++ { // it is found again, as a new track
+		s.seen(ms200, nil, chair)
+	}
+	if got := objectLabels(s.c.Objects()); !reflect.DeepEqual(got, []string{"object:chair"}) {
+		t.Fatalf("objects = %v, want the chair again", got)
+	}
+	if len(s.events) != 0 || len(s.better) != 0 {
+		t.Fatalf("events %v, better %d; a chair raises nothing", eventLabels(s.events), len(s.better))
+	}
+}
+
+// A potted plant carried across the picture is followed and raises
+// nothing, also after it has stood for a long time first.
+func TestNotedThingThatMovesRaisesNothing(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	for i := 0; i < 25; i++ {
+		s.seen(ms200, []byte("jpeg"), det("potted plant", 0.9, 0.05+0.03*float64(i), 0.5, 0.1, 0.2))
+	}
+	for i := 0; i < 80; i++ { // it stands for 80 s
+		s.seen(time.Second, []byte("jpeg"), det("potted plant", 0.9, 0.8, 0.5, 0.1, 0.2))
+	}
+	for i := 0; i < 25; i++ { // and is carried back
+		s.seen(ms200, []byte("jpeg"), det("potted plant", 0.9, 0.8-0.03*float64(i), 0.5, 0.1, 0.2))
+	}
+	if got := objectLabels(s.c.Objects()); !reflect.DeepEqual(got, []string{"object:potted plant"}) {
+		t.Fatalf("objects = %v, want the plant", got)
+	}
+	if len(s.events) != 0 || len(s.better) != 0 {
+		t.Fatalf("events %v, better %d; a plant raises nothing", eventLabels(s.events), len(s.better))
+	}
+	for _, tr := range s.c.tracks {
+		if tr.eventDone || len(tr.best) != 0 {
+			t.Fatalf("a noted track has eventDone %v and a picture of %d bytes", tr.eventDone, len(tr.best))
+		}
+	}
+}
+
+// A backpack that appears raises one object event that names it.
+func TestBackpackAppearingRaisesOneObjectEvent(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	for i := 0; i < 100; i++ {
+		s.seen(ms200, []byte("jpeg"), det("backpack", 0.8, 0.5, 0.6, 0.1, 0.15))
+	}
+	if got := eventLabels(s.events); !reflect.DeepEqual(got, []string{"object:backpack"}) {
+		t.Fatalf("events = %v, want one object event for a backpack", got)
+	}
+	e := s.events[0]
+	if e.Kind != KindObject || e.Object.Kind != KindObject || string(e.Picture) != "jpeg" {
+		t.Fatalf("event = %+v", e)
+	}
+}
+
+// A backpack that is there when detection starts raises nothing until
+// it is moved.
+func TestBackpackAlreadyThereRaisesWhenMoved(t *testing.T) {
+	s := newSim(false)
+	for i := 0; i < 150; i++ { // 30 s lying there
+		s.seen(ms200, nil, det("backpack", 0.8, 0.2, 0.6, 0.1, 0.15))
+	}
+	if len(s.events) != 0 {
+		t.Fatalf("events = %v, want none while it lies there", eventLabels(s.events))
+	}
+	for i := 1; i <= 20; i++ { // someone carries it off
+		s.seen(ms200, nil, det("backpack", 0.8, 0.2+0.03*float64(i), 0.6, 0.1, 0.15))
+	}
+	if got := eventLabels(s.events); !reflect.DeepEqual(got, []string{"object:backpack"}) {
+		t.Fatalf("events = %v, want one once it moved", got)
+	}
+}
+
+// The gap between events is per family: a knife and a backpack three
+// seconds apart are two events, two backpacks are one.
+func TestKnifeAndBackpackBothRaise(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	knife := det("knife", 0.8, 0.2, 0.3, 0.05, 0.1)
+	for i := 0; i < 15; i++ { // 3 s: the knife alone
+		s.seen(ms200, nil, knife)
+	}
+	for i := 0; i < 15; i++ {
+		s.seen(ms200, nil, knife, det("backpack", 0.8, 0.6, 0.6, 0.1, 0.15))
+	}
+	for i := 0; i < 15; i++ { // a second backpack, inside the gap
+		s.seen(ms200, nil, knife, det("backpack", 0.8, 0.6, 0.6, 0.1, 0.15), det("backpack", 0.8, 0.1, 0.7, 0.1, 0.15))
+	}
+	if got := eventLabels(s.events); !reflect.DeepEqual(got, []string{"object:knife", "object:backpack"}) {
+		t.Fatalf("events = %v, want a knife and one backpack", got)
+	}
+	if n := len(s.c.Objects()); n != 3 {
+		t.Fatalf("%d objects, want 3", n)
+	}
+	if d := s.events[1].At.Sub(s.events[0].At); d >= eventGap {
+		t.Fatalf("the two events are %v apart; the test means them to be inside the gap", d)
+	}
+}
+
+// A cup on a dining table: the boxes overlap and both are followed.
+// Neither raises anything.
+func TestCupOnATableAreBothFollowed(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	for i := 0; i < 30; i++ {
+		s.seen(ms200, nil,
+			det("dining table", 0.9, 0.2, 0.4, 0.5, 0.4),
+			det("cup", 0.8, 0.4, 0.42, 0.06, 0.1),
+			// two things the model puts on one place: both stay
+			det("bowl", 0.7, 0.6, 0.45, 0.08, 0.08),
+			det("vase", 0.75, 0.6, 0.45, 0.08, 0.08),
+		)
+	}
+	want := []string{"object:dining table", "object:cup", "object:bowl", "object:vase"}
+	if got := objectLabels(s.c.Objects()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("objects = %v, want %v", got, want)
+	}
+	if n := len(s.c.tracks); n != 4 {
+		t.Fatalf("%d tracks, want 4", n)
+	}
+	if len(s.events) != 0 {
+		t.Fatalf("events = %v, want none", eventLabels(s.events))
+	}
+}
+
+// The labels local detection did not follow before v1.18 count as the
+// kind they are.
+func TestNewVehiclesAndAnimalsRaise(t *testing.T) {
+	for label, kind := range map[string]string{
+		"boat": KindVehicle, "train": KindVehicle, "airplane": KindVehicle,
+		"elephant": KindAnimal, "zebra": KindAnimal, "giraffe": KindAnimal,
+		"handbag": KindObject, "suitcase": KindObject, "baseball bat": KindObject,
+	} {
+		s := newSim(false)
+		s.empty(30)
+		for i := 0; i < 10; i++ {
+			s.seen(ms200, nil, det(label, 0.8, 0.1+0.03*float64(i), 0.4, 0.3, 0.2))
+		}
+		if got := eventLabels(s.events); !reflect.DeepEqual(got, []string{kind + ":" + label}) {
+			t.Errorf("%s: events = %v, want one %s", label, got, kind)
+		}
+	}
+}
+
+// A person carrying a backpack: the person and the bag are two events
+// of two kinds, and each lists the other.
+func TestPersonWithABackpack(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	for i := 0; i < 15; i++ {
+		x := 0.1 + 0.02*float64(i)
+		s.seen(ms200, nil, det("person", 0.9, x, 0.2, 0.15, 0.6), det("backpack", 0.8, x+0.02, 0.3, 0.08, 0.15))
+	}
+	if got := eventLabels(s.events); !reflect.DeepEqual(got, []string{"person:person", "object:backpack"}) {
+		t.Fatalf("events = %v, want a person and a backpack", got)
+	}
+	if o := s.events[1].Others; len(o) != 1 || o[0].Label != "person" {
+		t.Fatalf("the backpack event's others = %+v, want the person", o)
+	}
+}
+
+// Noted things that stand and are lost do not use up the memory of
+// parked things: a parked car lost at dusk, then seventy chairs that
+// come and go, and the car found again still raises nothing more.
+func TestNotedThingsDoNotPushOutAParkedCar(t *testing.T) {
+	s := newSim(false)
+	s.empty(30)
+	car := det("car", 0.9, 0.4, 0.4, 0.3, 0.2)
+	for i := 0; i < 60; i++ { // 12 s: found standing
+		s.seen(ms200, nil, car)
+	}
+	s.seen(time.Second, nil)
+	for i := 0; i < 41; i++ { // lost and dropped
+		s.still(time.Second)
+	}
+	if len(s.c.Objects()) != 0 {
+		t.Fatalf("the lost car is still followed: %+v", s.c.Objects())
+	}
+	chairs := []Detection{}
+	for i := 0; i < 10; i++ {
+		for j := 0; j < 7; j++ {
+			chairs = append(chairs, det("chair", 0.9, 0.02+0.095*float64(i), 0.02+0.13*float64(j), 0.05, 0.08))
+		}
+	}
+	for i := 0; i < 60; i++ { // 12 s: seventy chairs found standing
+		s.seen(ms200, nil, chairs...)
+	}
+	if n := len(s.c.Objects()); n != len(chairs) {
+		t.Fatalf("%d objects, want %d chairs", n, len(chairs))
+	}
+	s.seen(time.Second, nil)
+	for i := 0; i < 41; i++ { // all lost and dropped
+		s.still(time.Second)
+	}
+	if n := len(s.c.Objects()); n != 0 {
+		t.Fatalf("%d objects after the chairs were lost, want 0", n)
+	}
+	if n := len(s.c.remembered); n != 1 {
+		t.Fatalf("%d dropped tracks remembered, want only the car", n)
+	}
+	for i := 0; i < 10; i++ {
+		s.seen(ms200, nil, car)
+	}
+	if got := eventLabels(s.events); len(got) != 1 {
+		t.Fatalf("events = %v, want only the car's first", got)
 	}
 }

@@ -128,11 +128,14 @@ var aiReadTools = []aiTool{
 	},
 	{
 		def: ai.ToolDef{
-			Name:        "search_events",
-			Description: "Search events the cameras raised (motion, person, doorbell press, camera offline and so on) in a time range, newest first. Use it to find when something happened before looking at footage.",
+			Name: "search_events",
+			Description: "Search events the cameras raised (motion, person, doorbell press, camera offline and so on) in a time range, newest first. Use it to find when something happened before looking at footage. " +
+				"An event is one occurrence and may stand for several reports: the camera's own report and what the recorder's detector found are one event (\"reports\" says how many, \"until\" when the last one came). " +
+				"\"thing\" is what it was in the detector's word, and \"title\" is what the assistant called it when it judged it.",
 			Properties: map[string]any{
 				"camera": prop("string", descCamera+" Leave out for all cameras."),
-				"kind":   prop("string", "Event type id to match, such as motion or person. Leave out for all kinds."),
+				"kind":   prop("string", "Event type id to match, such as motion, person, vehicle, animal or object. Leave out for all kinds."),
+				"thing":  prop("string", "Only events about this thing, in the detector's word, such as dog, car or backpack. Leave out for all."),
 				"from":   prop("string", descFrom),
 				"to":     prop("string", descTo),
 			},
@@ -145,8 +148,9 @@ var aiReadTools = []aiTool{
 	searchFootageTool,
 	{
 		def: ai.ToolDef{
-			Name:        "get_event",
-			Description: "Get one event by its id (from search_events): its details and, when the camera sent one with the event, its snapshot as an image.",
+			Name: "get_event",
+			Description: "Get one event by its id (from search_events): its details and, when there is one, its picture as an image. " +
+				"An event is one occurrence and may stand for several reports: \"reported_by\" lists who said what about it, oldest first (the camera, the recorder's detector, the assistant), and \"assistant\" is what the assistant made of it earlier.",
 			Properties: map[string]any{
 				"event_id": prop("string", "Event id, from search_events."),
 			},
@@ -457,7 +461,7 @@ func toolListCameras(ctx context.Context, t *aiToolbox, _ json.RawMessage) (ai.T
 
 func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
 	var args struct {
-		Camera, Kind, From, To string
+		Camera, Kind, Thing, From, To string
 	}
 	if err := decodeToolInput(in, &args); err != nil {
 		return ai.ToolResult{}, nil, err
@@ -470,6 +474,11 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 	if args.Kind != "" {
 		attrs["kind"] = args.Kind
 	}
+	// The detector's words are lower case ("dog", "potted plant").
+	thing := strings.ToLower(strings.TrimSpace(args.Thing))
+	if thing != "" {
+		attrs["thing"] = autoCut(thing, aiToolAuditWords)
+	}
 	if t.api.Store == nil {
 		return ai.ToolResult{}, attrs, errors.New("events are not available")
 	}
@@ -480,21 +489,44 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 	if args.Kind != "" {
 		f.TypeIDs = []string{args.Kind}
 	}
+	if thing != "" {
+		f.Labels = []string{thing}
+	}
 	events, next, err := t.api.Store.Events.List(ctx, f)
 	if err != nil {
 		return ai.ToolResult{}, attrs, err
 	}
 	type row struct {
-		ID       string          `json:"id"`
-		Camera   string          `json:"camera"`
-		Kind     string          `json:"kind"`
-		At       string          `json:"at"`
-		Severity string          `json:"severity,omitempty"`
-		Details  json.RawMessage `json:"details,omitempty"`
+		ID       string `json:"id"`
+		Camera   string `json:"camera"`
+		Kind     string `json:"kind"`
+		At       string `json:"at"`
+		Severity string `json:"severity,omitempty"`
+		// Thing is the detector's word for what it was ("dog"), Title
+		// what the assistant called the event when it judged it.
+		// Reports and Until are there when the event stands for more
+		// than one report: how many, and when the last one came.
+		Thing   string          `json:"thing,omitempty"`
+		Title   string          `json:"title,omitempty"`
+		Reports int             `json:"reports,omitempty"`
+		Until   string          `json:"until,omitempty"`
+		Details json.RawMessage `json:"details,omitempty"`
 	}
 	rows := make([]row, 0, len(events))
 	for _, e := range events {
-		r := row{ID: e.ID, Camera: e.CameraID, Kind: e.TypeID, At: e.OccurredAt.Local().Format(time.RFC3339), Severity: e.Severity}
+		r := row{
+			ID: e.ID, Camera: e.CameraID, Kind: e.TypeID, At: e.OccurredAt.Local().Format(time.RFC3339),
+			Severity: e.Severity, Thing: e.Label,
+		}
+		if j := eventJudgement(e); j != nil {
+			r.Title = j.Title
+		}
+		if e.Reports > 1 {
+			r.Reports = e.Reports
+			if !e.LastAt.IsZero() {
+				r.Until = e.LastAt.Local().Format(time.RFC3339)
+			}
+		}
 		if len(e.PayloadJSON) > 2 && len(e.PayloadJSON) <= 600 && json.Valid([]byte(e.PayloadJSON)) {
 			r.Details = json.RawMessage(e.PayloadJSON)
 		}

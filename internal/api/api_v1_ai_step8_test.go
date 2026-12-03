@@ -89,6 +89,48 @@ func TestAIModelSettingTakesTheLongestListedID(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, res.StatusCode, string(body))
 }
 
+// A conversation keeps the effort it was opened with, so changing the
+// effort on the card ends an open conversation; the next one is opened
+// with the new effort.
+func TestAIChatEndsWhenTheEffortChanges(t *testing.T) {
+	env := newAITestEnv(t)
+	env.provider.models = []ai.ModelInfo{{ID: "same-model"}}
+	env.provider.script = func(int, []ai.ToolResult) ai.Turn {
+		return ai.Turn{Text: "Hello.", Stop: ai.StopEnd}
+	}
+	code, conn, msg := env.connect(t, defs.AIConnectionCreate{Provider: "openai", APIKey: env.provider.goodKey})
+	require.Equal(t, http.StatusCreated, code, msg)
+	on := true
+	res, body := env.do(t, http.MethodPatch, "/v1/extensions/"+aiExtensionID, defs.ExtensionUpdate{
+		Enabled: &on, Settings: map[string]any{"connection_id": conn.ID, "model": "same-model", "effort": "high"},
+	})
+	require.Equal(t, http.StatusOK, res.StatusCode, string(body))
+
+	code, events, msg := env.chat(t, defs.AIChatRequest{Message: "hello"})
+	require.Equal(t, http.StatusOK, code, msg)
+	id := events[0].SessionID
+	require.Equal(t, "high", env.provider.cfg.Effort)
+	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "and again"})
+	require.Equal(t, http.StatusOK, code, msg)
+
+	res, body = env.do(t, http.MethodPatch, "/v1/extensions/"+aiExtensionID,
+		defs.ExtensionUpdate{Settings: map[string]any{"effort": "low"}})
+	require.Equal(t, http.StatusOK, res.StatusCode, string(body))
+	steps := env.provider.steps
+	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+	require.Equal(t, http.StatusNotFound, code)
+	require.Contains(t, msg, "conversation has ended")
+	require.Equal(t, steps, env.provider.steps, "the model must not be asked")
+	require.Equal(t, 0, env.api.aiSessions().count())
+	ended := auditActions(t)[auditActionAISessionEnded]
+	require.Len(t, ended, 1)
+	require.Equal(t, "effort_changed", ended[0].Attributes["reason"])
+
+	code, _, msg = env.chat(t, defs.AIChatRequest{Message: "hello"})
+	require.Equal(t, http.StatusOK, code, msg)
+	require.Equal(t, "low", env.provider.cfg.Effort)
+}
+
 // A conversation goes on only with the connection the assistant uses
 // now. When that changes and the model's name does not, the open
 // conversation ends rather than keep sending to the old connection.

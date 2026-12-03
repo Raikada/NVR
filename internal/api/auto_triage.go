@@ -1,6 +1,7 @@
 // Package api: triage, the first model call of auto investigations.
 //
-// One call per incident to a small model: here are the events, a few
+// One call per incident, to the assistant's model like every other
+// call (see aiModelFor): here are the events, a few
 // snapshots and what the owner made of earlier incidents; how much
 // does this one deserve a person's attention? Plain motion never gets
 // here, and the repeats of an event that already started an incident
@@ -23,6 +24,8 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/detect"
+	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
 
@@ -50,7 +53,7 @@ var autoTriageCategories = []string{"person", "vehicle", "delivery", "animal", "
 // it a repeat is an event less than elevate.Quiet after the last one.
 const autoTriageSystemPrompt = `You are the triage step of Raikada, a network video recorder for a home or small site. The recorder groups camera events that happen close together into one incident, and sometimes raises an incident from something unusual in its own audit log. You are shown one incident. Decide how much it deserves a person's attention.
 
-You do not investigate and you take no action. A score of 70 or more makes a more capable model look at the footage and open a case for the owner to review. Every case takes the owner's attention, and most incidents at a home are ordinary: scoring an ordinary one high is as much a mistake as scoring a real one low.
+You do not investigate and you take no action. A score of 70 or more starts an investigation: the footage is looked at and a case is opened for the owner to review. Every case takes the owner's attention, and most incidents at a home are ordinary: scoring an ordinary one high is as much a mistake as scoring a real one low.
 
 What you are given: the recorder's local time; the incident's events, each with its type, camera name and local time; up to six snapshots the cameras took at those events, in the order they are listed (there may be none); for an audit incident, what the recorder flagged in its audit log; and sometimes earlier incidents with what the owner decided about them.
 
@@ -241,7 +244,7 @@ func (r *autoRun) hasSnapshot(eventID string) bool {
 		return false
 	}
 	for _, row := range rows {
-		if row.Kind == "full" || row.Kind == "thumb" {
+		if row.Kind == detect.SnapshotKindBest || row.Kind == "full" || row.Kind == "thumb" {
 			return true
 		}
 	}
@@ -417,7 +420,7 @@ func (r *autoRun) failIncident(in *store.AIIncident, outcome string) {
 // about them, so the camera's next event must not pass as a repeat of
 // something already looked at.
 func (r *autoRun) failTriage(in *store.AIIncident, outcome string) {
-	r.debounce.Forget(in.EventIDs...)
+	r.forget(in.EventIDs...)
 	r.failIncident(in, outcome)
 }
 
@@ -440,7 +443,7 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 		r.failTriage(in, "Not triaged: "+sentenceOf(err))
 		return
 	}
-	model := autoTriageModel(conn, assistant.Model)
+	model, effort := aiModelFor(aiPurposeTriage, assistant)
 	if model == "" {
 		// Before any snapshot is taken: nothing would be sent.
 		r.failTriage(in, "Not triaged: "+autoNoModel)
@@ -465,7 +468,7 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 	}
 
 	res, err := p.api.runAIStructured(ctx, aiStructuredSpec{
-		Task: aiTaskTriage, ConnectionID: conn.ID, Model: model,
+		Task: aiTaskTriage, ConnectionID: conn.ID, Model: model, Effort: effort,
 		OnBehalfOf: autoOnBehalfOf, CorrelationID: in.ID, ExtraAudit: map[string]string{"incident": in.ID},
 		System: autoTriageSystemPrompt, Text: autoTriageText(p.now(), loc, in, evs, pictures, examples),
 		Images: images, Schema: autoTriageSchema, Timeout: autoTriageTimeout,
@@ -492,6 +495,16 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 		return
 	}
 	in.Score, in.Category, in.Reason, in.TriageModel = &t.Score, t.Category, t.Reason, res.Model
+	// The score is also written on each event of the incident, so the
+	// event itself shows what the assistant made of it. A judgement
+	// from a notification decision, which is about that one event, is
+	// kept (events.Service.Judge). Triage does not depend on this.
+	for _, id := range in.EventIDs {
+		score := t.Score
+		p.api.judgeEvent(ctx, p.judge, id, events.Judgement{
+			Task: defs.EventTaskTriage, Model: res.Model, Summary: t.Reason, Score: &score, Category: t.Category,
+		})
+	}
 	p.api.emitAudit(defs.AuditLogEntryInput{
 		ActorKind:     defs.AuditActorKindAI,
 		ActorID:       res.ActorID,

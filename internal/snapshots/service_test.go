@@ -187,3 +187,50 @@ func TestFetchFailureIsNonFatal(t *testing.T) {
 	_, err := h.st.EventSnapshots.Get(context.Background(), "ev-fail", "full")
 	require.Error(t, err)
 }
+
+// The bus also carries changes of an event that is already there. Only a
+// new event is captured: an upgrade, a repeat and the assistant's
+// judgement fetch nothing and write nothing, and the picture the event
+// already has is left alone.
+func TestOnlyANewEventIsCaptured(t *testing.T) {
+	h := newHarness(t, plainResolver(CameraInfo{ID: "cam-1", Name: "front"}))
+	ctx := context.Background()
+
+	created := h.ev(t, "ev-one", "motion")
+	h.svc.handle(ctx, created)
+	require.EqualValues(t, 1, h.grabs.Load())
+	full := filepath.Join(h.root, "front", "2026-07-02", "ev-one-full.jpg")
+	before, err := os.Stat(full)
+	require.NoError(t, err)
+
+	// Long after the burst window, so a capture would fetch again.
+	h.now = h.now.Add(time.Hour)
+	for _, change := range []events.Change{events.Upgraded, events.Repeated, events.Judged} {
+		ev := created
+		ev.TypeID = "person" // a type that captures
+		ev.Change = change
+		h.svc.handle(ctx, ev)
+	}
+	require.EqualValues(t, 1, h.grabs.Load(), "a change of an event fetched a picture")
+	rows, err := h.st.EventSnapshots.ListByEvent(ctx, "ev-one")
+	require.NoError(t, err)
+	require.Len(t, rows, 2) // full and thumb, from when it was created
+	after, err := os.Stat(full)
+	require.NoError(t, err)
+	require.Equal(t, before.ModTime(), after.ModTime())
+	require.NoFileExists(t, filepath.Join(h.root, "front", "2026-07-03", "ev-one-full.jpg"))
+
+	// A change for an event that has no picture yet captures nothing either.
+	late := h.ev(t, "ev-two", "person")
+	late.Change = events.Upgraded
+	h.svc.handle(ctx, late)
+	require.EqualValues(t, 1, h.grabs.Load())
+	_, err = h.st.EventSnapshots.Get(ctx, "ev-two", "full")
+	require.Error(t, err)
+
+	// And the zero value still means a new event.
+	fresh := h.ev(t, "ev-three", "person")
+	require.Equal(t, events.Created, fresh.Change)
+	h.svc.handle(ctx, fresh)
+	require.EqualValues(t, 2, h.grabs.Load())
+}

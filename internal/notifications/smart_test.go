@@ -153,8 +153,9 @@ func TestSmartGate_HoldsAndOffersOncePerEvent(t *testing.T) {
 	e.disp.handleEvent(ctx, ev)
 
 	rows := rowsByState(t, e)
-	if len(rows["held"]) != 3 || len(rows) != 1 {
-		t.Fatalf("want three held rows, got %v", rows)
+	// One row per target: the second subscription of tgt-a adds none.
+	if len(rows["held"]) != 2 || len(rows) != 1 {
+		t.Fatalf("want two held rows, one per target, got %v", rows)
 	}
 	if len(gate.offered) != 1 {
 		t.Fatalf("offered %d times, want once", len(gate.offered))

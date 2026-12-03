@@ -104,10 +104,12 @@ func TestAutoTriageGetsSnapshotsAndReviewedExamples(t *testing.T) {
 	env.enable(t, nil)
 
 	// Nine events, seven with a snapshot already: six are sent, spread
-	// over the incident, without waiting for more.
+	// over the incident, without waiting for more. They are line
+	// crossings: each of those is its own event, where nine reports of
+	// a person at one camera would be one.
 	var ids []string
 	for i := 0; i < 9; i++ {
-		ids = append(ids, env.event(t, env.cam1, "person"))
+		ids = append(ids, env.event(t, env.cam1, "line_cross"))
 		env.clock.Advance(time.Second)
 	}
 	for _, id := range ids[:7] {
@@ -134,7 +136,7 @@ func TestAutoTriageGetsSnapshotsAndReviewedExamples(t *testing.T) {
 	// is waited for; one that never comes holds triage up only until
 	// the wait is over.
 	late := env.event(t, env.cam2, "person")
-	env.event(t, env.cam2, "person")
+	env.event(t, env.cam2, "vehicle")
 	row := env.snapshotRow(t, late)
 	inserted := make(chan error, 1)
 	go func() {
@@ -153,15 +155,15 @@ func TestAutoTriageGetsSnapshotsAndReviewedExamples(t *testing.T) {
 	// Looking at a snapshot is in the viewing log, as the triage actor.
 	views := 0
 	for _, e := range auditActions(t)[auditActionFramesAccessed] {
-		if e.CorrelationID == in.ID && e.ActorKind == defs.AuditActorKindAI && e.ActorID == "triage:claude-haiku-5-5" {
+		if e.CorrelationID == in.ID && e.ActorKind == defs.AuditActorKindAI && e.ActorID == "triage:claude-opus-5-5" {
 			views++
 		}
 	}
 	require.Positive(t, views)
 }
 
-// Both jobs use the assistant's connection. The investigation uses its
-// model and effort; triage uses the small model of the same provider.
+// Both jobs use the assistant's connection, model and effort: triage
+// is scored by the model chosen on the card, never by another one.
 func TestAutoUsesTheAssistantsConnectionModelAndEffort(t *testing.T) {
 	env := newAutoEnv(t)
 	_, _, err := env.api.Extensions.Update(context.Background(), aiExtensionID,
@@ -173,10 +175,12 @@ func TestAutoUsesTheAssistantsConnectionModelAndEffort(t *testing.T) {
 	env.incidentWith(t, env.cam1, "person")
 	in := env.settled(t, 1)[0]
 	require.Equal(t, store.AIIncidentCaseOpened, in.State, in.Outcome)
-	require.Equal(t, "claude-haiku-5-5", in.TriageModel)
+	require.Equal(t, "claude-sonnet-5", in.TriageModel)
 	env.model.mu.Lock()
-	cfg := env.model.invConfigs[0]
+	cfg, scored := env.model.invConfigs[0], env.model.triageConfigs[0]
 	env.model.mu.Unlock()
+	require.Equal(t, "claude-sonnet-5", scored.Model)
+	require.Equal(t, "low", scored.Effort)
 	require.Equal(t, "claude-sonnet-5", cfg.Model)
 	require.Equal(t, "low", cfg.Effort)
 	require.Equal(t, "investigation:claude-sonnet-5", env.detail(t, in.CaseID).OpenedBy.ID)

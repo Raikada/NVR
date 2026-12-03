@@ -45,8 +45,9 @@ func (c *autoClock) Advance(d time.Duration) time.Time {
 	return c.t
 }
 
-// autoModel stands in for both models. A conversation that asks for
-// structured output is triage; one with tools is an investigation.
+// autoModel stands in for the assistant's model. A conversation that
+// asks for structured output is triage; one with tools is an
+// investigation.
 type autoModel struct {
 	mu sync.Mutex
 	// triage answers a triage call; n counts them from 0.
@@ -63,6 +64,7 @@ type autoModel struct {
 	triageTexts   []string
 	triageImages  [][][]byte
 	triageSystems []string
+	triageConfigs []ai.ConversationConfig
 	briefs        []string
 	invConfigs    []ai.ConversationConfig
 	invResults    [][][]ai.ToolResult
@@ -71,7 +73,7 @@ type autoModel struct {
 }
 
 func (m *autoModel) ListModels(context.Context) ([]ai.ModelInfo, error) {
-	return []ai.ModelInfo{{ID: "claude-opus-5-5"}, {ID: "claude-haiku-5-5"}}, nil
+	return []ai.ModelInfo{{ID: "claude-opus-5-5"}}, nil
 }
 
 func (m *autoModel) NewConversation(cfg ai.ConversationConfig) ai.Conversation {
@@ -93,6 +95,7 @@ func (c *autoConv) first(ctx context.Context, text string, images [][]byte, onTe
 		m.triageTexts = append(m.triageTexts, text)
 		m.triageImages = append(m.triageImages, images)
 		m.triageSystems = append(m.triageSystems, c.cfg.System)
+		m.triageConfigs = append(m.triageConfigs, c.cfg)
 		hold, script := m.triageHold, m.triage
 		m.mu.Unlock()
 		if hold != nil {

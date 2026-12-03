@@ -1118,3 +1118,237 @@ func TestFootage_ElevatedEventsByReceivedTime(t *testing.T) {
 		}
 	}
 }
+
+// One event may stand for a stretch of time: reports that joined it
+// after its first. Such an event belongs to every span the stretch
+// touches, so footage that held a report of it is never classed lower
+// than when every report was an event of its own.
+func TestFootage_EventsThatLast(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	cam := newCamera("lasting-cam")
+	mustInsertCamera(t, s, cam)
+	at := func(min int) time.Time { return footageT0.Add(time.Duration(min) * time.Minute) }
+	join := func(id string, min int) {
+		t.Helper()
+		if _, err := s.Events.Join(ctx, EventJoin{ID: id, At: at(min), StepsJSON: `[]`}); err != nil {
+			t.Fatalf("join %s: %v", id, err)
+		}
+	}
+
+	// A person event that began at minute 55 and whose latest report came
+	// at minute 63: it reaches into the hour that starts at minute 60.
+	person := newEvent(cam.ID, "person", at(55))
+	person.Source = "local_detection"
+	mustInsertEvent(t, s, person)
+	join(person.ID, 63)
+	// A motion event over the same stretch.
+	motion := newEvent(cam.ID, "motion", at(56))
+	mustInsertEvent(t, s, motion)
+	join(motion.ID, 62)
+	// The assistant's own event, lasting too (never elevated).
+	talk := newEvent(cam.ID, "talk", at(57))
+	talk.Source = EventSourceAI
+	mustInsertEvent(t, s, talk)
+	join(talk.ID, 61)
+	// A bookmark is placed by the moment it marks only, whatever last_at says.
+	bm := newEvent(cam.ID, "bookmark", at(20))
+	bm.ReceivedAt = at(50)
+	mustInsertEvent(t, s, bm)
+	join(bm.ID, 200)
+	// An event with one report in the first hour: exactly as before.
+	single := newEvent(cam.ID, "vehicle", at(30))
+	mustInsertEvent(t, s, single)
+
+	// The hour that starts at minute 60: the three lasting events, at the
+	// span's start, because they began earlier and were still going.
+	evs, err := s.Footage.EventsIn(ctx, cam.ID, at(60), at(120))
+	if err != nil {
+		t.Fatalf("events in: %v", err)
+	}
+	got := map[string]time.Time{}
+	for _, e := range evs {
+		got[e.TypeID+"/"+e.Source] = e.OccurredAt
+	}
+	if len(evs) != 3 || !got["person/local_detection"].Equal(at(60)) || !got["motion/internal"].Equal(at(60)) ||
+		!got["talk/ai"].Equal(at(60)) {
+		t.Fatalf("events in the second hour: %+v", evs)
+	}
+	// In the hour they began in they are at their own time.
+	evs, err = s.Footage.EventsIn(ctx, cam.ID, at(0), at(60))
+	if err != nil {
+		t.Fatalf("events in: %v", err)
+	}
+	got = map[string]time.Time{}
+	for i, e := range evs {
+		got[e.TypeID] = e.OccurredAt
+		if i > 0 && e.OccurredAt.Before(evs[i-1].OccurredAt) {
+			t.Fatalf("not oldest first: %+v", evs)
+		}
+	}
+	if len(evs) != 5 || !got["person"].Equal(at(55)) || !got["motion"].Equal(at(56)) || !got["talk"].Equal(at(57)) ||
+		!got["bookmark"].Equal(at(20)) || !got["vehicle"].Equal(at(30)) {
+		t.Fatalf("events in the first hour: %+v", evs)
+	}
+	// A span inside the stretch, touching neither end of it.
+	if evs, _ := s.Footage.EventsIn(ctx, cam.ID, at(58), at(59)); len(evs) != 3 {
+		t.Fatalf("events in a span inside the stretch: %+v", evs)
+	}
+	// After the latest report, and before the first: nothing.
+	if evs, _ := s.Footage.EventsIn(ctx, cam.ID, at(64), at(120)); len(evs) != 0 {
+		t.Fatalf("events after the stretch: %+v", evs)
+	}
+	if evs, _ := s.Footage.EventsIn(ctx, cam.ID, at(31), at(50)); len(evs) != 0 {
+		t.Fatalf("events before the stretch: %+v", evs)
+	}
+	// The bookmark's last_at does not place it.
+	if evs, _ := s.Footage.EventsIn(ctx, cam.ID, at(100), at(180)); len(evs) != 0 {
+		t.Fatalf("events where only the bookmark's last_at is: %+v", evs)
+	}
+
+	for _, c := range []struct {
+		from, to              int
+		elevated, interesting int
+	}{
+		{60, 120, 1, 2}, // person; and the assistant's talk is interesting but not elevated
+		{58, 59, 1, 2},  // inside the stretch
+		{63, 70, 1, 1},  // the person's latest report is at the span's start
+		{64, 120, 0, 0}, // after everything
+		{31, 54, 0, 0},  // before everything (the bookmark was saved at 50, which does not count)
+		{0, 54, 2, 2},   // the vehicle and the bookmark, as before
+		{55, 55, 1, 1},  // the person's first report at both ends
+		{100, 180, 0, 0},
+	} {
+		n, err := s.Footage.CountElevatedEvents(ctx, cam.ID, at(c.from), at(c.to))
+		if err != nil || n != c.elevated {
+			t.Errorf("elevated in [%d,%d]: n=%d err=%v, want %d", c.from, c.to, n, err, c.elevated)
+		}
+		n, err = s.Footage.CountInterestingEvents(ctx, cam.ID, at(c.from), at(c.to))
+		if err != nil || n != c.interesting {
+			t.Errorf("interesting in [%d,%d]: n=%d err=%v, want %d", c.from, c.to, n, err, c.interesting)
+		}
+	}
+}
+
+// Ranks leaves out a record whose span an interesting event reaches
+// into, although the event began before the record did.
+func TestFootage_RanksLeaveOutEventsThatLast(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	cam := newCamera("lasting-ranks")
+	mustInsertCamera(t, s, cam)
+
+	first := footageSeg(cam.ID, 0)
+	first.Class = FootageMotion
+	first.Final = true
+	mustUpsertFootage(t, s, first, true)
+	second := footageSeg(cam.ID, 1)
+	second.Class = FootageMotion
+	second.Final = true
+	mustUpsertFootage(t, s, second, true)
+	third := footageSeg(cam.ID, 2)
+	third.Class = FootageMotion
+	third.Final = true
+	mustUpsertFootage(t, s, third, true)
+
+	ranks, err := s.Footage.Ranks(ctx, footageT0.Add(24*time.Hour))
+	if err != nil || len(ranks) != 3 {
+		t.Fatalf("ranks before any event: %v err %v", ranks, err)
+	}
+
+	// A person event that began five minutes before the second record
+	// and was still being reported three minutes into it.
+	e := newEvent(cam.ID, "person", second.StartedAt.Add(-5*time.Minute))
+	mustInsertEvent(t, s, e)
+	if _, err := s.Events.Join(ctx, EventJoin{ID: e.ID, At: second.StartedAt.Add(3 * time.Minute), StepsJSON: `[]`}); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	ranks, err = s.Footage.Ranks(ctx, footageT0.Add(24*time.Hour))
+	if err != nil {
+		t.Fatalf("ranks: %v", err)
+	}
+	if _, in := ranks[first.Path]; in {
+		t.Errorf("the record the event began in is still ranked: %v", ranks)
+	}
+	if _, in := ranks[second.Path]; in {
+		t.Errorf("the record the event reached into is still ranked: %v", ranks)
+	}
+	if _, in := ranks[third.Path]; !in {
+		t.Errorf("the record after the event is not ranked: %v", ranks)
+	}
+}
+
+// Local detection's report is about a picture taken a moment before the
+// report was stored. When it joins an event that was received after a
+// segment's end, the segment the picture is from still holds the event.
+func TestFootage_JoinedReportKeepsItsPictureTime(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	cam := newCamera("boundary-cam")
+	mustInsertCamera(t, s, cam)
+	before := footageSeg(cam.ID, 0)
+	before.Class = FootageMotion
+	mustUpsertFootage(t, s, before, true)
+	after := footageSeg(cam.ID, 1)
+	after.Class = FootageMotion
+	mustUpsertFootage(t, s, after, true)
+	edge := after.StartedAt
+
+	// The camera's motion report arrives 0.1 s into the second hour.
+	e := newEvent(cam.ID, "motion", edge.Add(100*time.Millisecond))
+	mustInsertEvent(t, s, e)
+	// Detection's vehicle report, stored at 0.4 s, is about a picture
+	// from 0.4 s before the hour ended.
+	picture := edge.Add(-400 * time.Millisecond)
+	if _, err := s.Events.Join(ctx, EventJoin{
+		ID: e.ID, At: edge.Add(400 * time.Millisecond), From: picture, StepsJSON: `[]`,
+		Label: "car", TypeID: "vehicle", Source: "local_detection",
+	}); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	evs, err := s.Footage.EventsIn(ctx, cam.ID, before.StartedAt, before.EndedAt)
+	if err != nil || len(evs) != 1 || evs[0].TypeID != "vehicle" || !evs[0].OccurredAt.Equal(picture) {
+		t.Fatalf("events of the hour the picture is from: %+v err %v", evs, err)
+	}
+	if n, err := s.Footage.CountInterestingEvents(ctx, cam.ID, before.StartedAt, before.EndedAt.Add(-time.Millisecond)); err != nil || n != 1 {
+		t.Fatalf("interesting events of that hour: %d err %v", n, err)
+	}
+	if n, err := s.Footage.CountElevatedEvents(ctx, cam.ID, before.StartedAt, before.EndedAt.Add(-time.Millisecond)); err != nil || n != 1 {
+		t.Fatalf("elevated events of that hour: %d err %v", n, err)
+	}
+	evs, err = s.Footage.EventsIn(ctx, cam.ID, after.StartedAt, after.EndedAt)
+	if err != nil || len(evs) != 1 || !evs[0].OccurredAt.Equal(e.OccurredAt) {
+		t.Fatalf("events of the hour it was received in: %+v err %v", evs, err)
+	}
+	ranks, err := s.Footage.Ranks(ctx, footageT0.Add(24*time.Hour))
+	if err != nil || len(ranks) != 0 {
+		t.Fatalf("both hours hold the vehicle event and must not be ranked: %v err %v", ranks, err)
+	}
+
+	// A later time does not move the start of the stretch, and neither
+	// does a join without one.
+	if _, err := s.Events.Join(ctx, EventJoin{ID: e.ID, At: edge.Add(time.Second), From: edge.Add(900 * time.Millisecond), StepsJSON: `[]`}); err != nil {
+		t.Fatalf("second join: %v", err)
+	}
+	if _, err := s.Events.Join(ctx, EventJoin{ID: e.ID, At: edge.Add(2 * time.Second), StepsJSON: `[]`}); err != nil {
+		t.Fatalf("third join: %v", err)
+	}
+	evs, err = s.Footage.EventsIn(ctx, cam.ID, before.StartedAt, before.EndedAt)
+	if err != nil || len(evs) != 1 || !evs[0].OccurredAt.Equal(picture) {
+		t.Fatalf("after later joins: %+v err %v", evs, err)
+	}
+
+	// An event that only repeats, with no picture time, still belongs to
+	// the hour it was received in alone.
+	cam2 := newCamera("boundary-cam-2")
+	mustInsertCamera(t, s, cam2)
+	p := newEvent(cam2.ID, "person", edge.Add(100*time.Millisecond))
+	mustInsertEvent(t, s, p)
+	if _, err := s.Events.Join(ctx, EventJoin{ID: p.ID, At: edge.Add(time.Second), StepsJSON: `[]`}); err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	if evs, err := s.Footage.EventsIn(ctx, cam2.ID, before.StartedAt, before.EndedAt); err != nil || len(evs) != 0 {
+		t.Fatalf("an event received after the hour without a picture time: %+v err %v", evs, err)
+	}
+}

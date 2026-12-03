@@ -4,8 +4,8 @@ import "time"
 
 // FootageCount is how many of one thing a stretch of footage has.
 type FootageCount struct {
-	Label string `json:"label"`          // "person", "truck", or an event type id such as "doorbell"
-	Kind  string `json:"kind,omitempty"` // objects only: person | vehicle | animal
+	Label string `json:"label"`          // "person", "truck", "chair", or an event type id such as "doorbell"
+	Kind  string `json:"kind,omitempty"` // objects only: person | vehicle | animal | object
 	Count int    `json:"count"`
 }
 

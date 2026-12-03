@@ -75,7 +75,7 @@ func TestMigrations_SeedRows(t *testing.T) {
 	}{
 		{"SELECT COUNT(*) FROM roles", 5, "roles seeded with five tiers (Phase A B2)"},
 		{"SELECT COUNT(*) FROM recording_policies WHERE id='policy_default'", 1, "default policy seeded"},
-		{"SELECT COUNT(*) FROM event_types", 14, "event types seeded (incl. bookmark, Phase A B3, and talk)"},
+		{"SELECT COUNT(*) FROM event_types", 15, "event types seeded (incl. bookmark, Phase A B3, talk, and object)"},
 		{"SELECT COUNT(*) FROM event_retention WHERE type_id='__default__'", 1, "default retention seeded"},
 		{"SELECT COUNT(*) FROM system_settings WHERE key='lockout_threshold'", 1, "system_settings seeded"},
 	}
@@ -292,12 +292,12 @@ func TestMigrations_AIConnectionModelsUpAndDown(t *testing.T) {
 		t.Fatalf("the connection did not survive 0037: %v", err)
 	}
 	if got.Name != "Claude" || got.Provider != "anthropic" || got.KeyLast4 != "wxyz" ||
-		got.DefaultModel != "" || got.TriageModel != "" {
+		got.DefaultModel != "" {
 		t.Fatalf("after 0037: %+v", got)
 	}
 	if err := s.AIConnections.Insert(ctx, &AIConnection{
 		ID: "new", Name: "OpenAI", Provider: "openai", KeyCiphertext: []byte{1}, KeyNonce: []byte{2},
-		DefaultModel: "big", TriageModel: "small",
+		DefaultModel: "big",
 	}); err != nil {
 		t.Fatalf("insert on 0037: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestMigrations_AIConnectionModelsUpAndDown(t *testing.T) {
 		t.Fatalf("apply 0037 again: %v", err)
 	}
 	got, err = s.AIConnections.Get(ctx, "new")
-	if err != nil || got.Provider != "openai" || got.DefaultModel != "" || got.TriageModel != "" {
+	if err != nil || got.Provider != "openai" || got.DefaultModel != "" {
 		t.Fatalf("after reapplying: %+v err %v", got, err)
 	}
 }

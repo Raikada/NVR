@@ -66,12 +66,17 @@ func seedCameraAndEvents(t *testing.T, st *store.Store, evs *events.Service, cam
 		ID: camID, Name: "cam_" + strings.ReplaceAll(camID, "-", "_"), SourceType: "rtsp",
 		SourceURL: "rtsp://192.0.2.1/s", Enabled: true,
 	}))
-	base := time.Now().UTC().Add(-time.Hour)
+	// Fifteen minutes apart on the recorder's clock: motion reports
+	// closer together than that at one camera are one event.
+	base := time.Now().UTC().Add(-2 * time.Hour)
 	for i := 0; i < n; i++ {
-		require.NoError(t, evs.Insert(ctxpkg.Background(), &events.Event{
+		at := base.Add(time.Duration(i) * 15 * time.Minute)
+		ev := &events.Event{
 			CameraID: camID, TypeID: "motion", Source: "test",
-			OccurredAt: base.Add(time.Duration(i) * time.Minute), Severity: "info",
-		}))
+			OccurredAt: at, ReceivedAt: at, Severity: "info",
+		}
+		require.NoError(t, evs.Insert(ctxpkg.Background(), ev))
+		require.Equal(t, events.Created, ev.Change)
 	}
 }
 

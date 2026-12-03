@@ -69,11 +69,20 @@ func (a *API) onV1EventAcknowledge(ctx *gin.Context) {
 
 // onV1EventsStream serves Server-Sent Events. The connection stays open
 // until the client disconnects or the server is shutting down. Each
-// canonical event is encoded as `data: <json>\n\n`.
+// message is an events.Event encoded as `data: <json>\n\n`, with the
+// field names it has always had ("ID", "CameraID", "TypeID", ...).
+//
+// A message is sent for a new event and for every later change of an
+// event that is already there. "Change" says which: "" a new event,
+// "upgraded" a report gave it a higher type (motion became person),
+// "repeated" another report joined it, "judged" the assistant's
+// judgement was attached. A change carries the same "ID" as the event
+// it is about. All are plain data messages with no `event:` line, so an
+// EventSource's onmessage gets every one.
 //
 // Optional query filters:
 //   - camera_id: only emit events for this camera
-//   - type:      only emit events of this type id
+//   - type:      only emit events whose type is, at that moment, this id
 func (a *API) onV1EventsStream(ctx *gin.Context) {
 	if a.EventsService == nil {
 		a.writeError(ctx, http.StatusServiceUnavailable, errors.New("events service not wired"))
@@ -325,4 +334,3 @@ func (a *API) onV1EventRetentionPut(ctx *gin.Context) {
 		TypeID: typeID, KeepDurationSeconds: req.KeepDurationSeconds,
 	})
 }
-

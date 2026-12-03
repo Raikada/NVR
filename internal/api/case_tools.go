@@ -26,8 +26,10 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/detect"
 	"github.com/bluenviron/mediamtx/internal/frames"
 	"github.com/bluenviron/mediamtx/internal/rbac"
+	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 // aiCaseActorName is the name a case shows for what the assistant
@@ -604,19 +606,24 @@ func scaleDownJPEG(data []byte, width int) ([]byte, error) {
 	return frames.JPEG(dst, 0)
 }
 
-// eventSnapshotJPEG returns the picture a camera sent with an event,
-// no wider than the frames the model is otherwise shown: a camera's
-// own snapshot can be megabytes, and a picture given to the model is
-// sent again with every later message. kind says which stored picture
-// it came from, "full" or "thumb" (the fallback when the full one is
-// too big or cannot be read), and is empty with a nil picture when
-// the event has none that can be read. stored says whether the event
-// has a picture on record at all.
+// eventSnapshotKinds are an event's stored pictures in the order the
+// assistant is shown them: the first that can be read is used.
+var eventSnapshotKinds = []string{detect.SnapshotKindBest, "full", "thumb"}
+
+// eventSnapshotJPEG returns the picture kept with an event, no wider
+// than the frames the model is otherwise shown: a camera's own
+// snapshot can be megabytes, and a picture given to the model is sent
+// again with every later message. kind says which stored picture it
+// came from: "best" (the one local detection kept, which has the
+// thing in it), then "full" (the camera's), then "thumb" (the
+// fallback when the others are too big or cannot be read). It is
+// empty with a nil picture when the event has none that can be read.
+// stored says whether the event has a picture on record at all.
 func (t *aiToolbox) eventSnapshotJPEG(ctx context.Context, eventID string) (jpg []byte, kind string, stored bool) {
 	if t.api.Store == nil {
 		return nil, "", false
 	}
-	for _, k := range []string{"full", "thumb"} {
+	for _, k := range eventSnapshotKinds {
 		row, err := t.api.Store.EventSnapshots.Get(ctx, eventID, k)
 		if err != nil || row == nil {
 			continue
@@ -635,6 +642,32 @@ func (t *aiToolbox) eventSnapshotJPEG(ctx context.Context, eventID string) (jpg 
 		}
 	}
 	return nil, "", stored
+}
+
+// eventTrail is a stored event's trail, oldest first; nil for an event
+// from before events kept one, or when it cannot be read.
+func eventTrail(ev *store.Event) []defs.EventStep {
+	if ev.StepsJSON == "" {
+		return nil
+	}
+	var steps []defs.EventStep
+	if json.Unmarshal([]byte(ev.StepsJSON), &steps) != nil {
+		return nil
+	}
+	return steps
+}
+
+// eventJudgement is what the assistant made of a stored event; nil
+// when it has not judged it.
+func eventJudgement(ev *store.Event) *defs.EventAssistant {
+	if ev.AssistantJSON == "" {
+		return nil
+	}
+	var j defs.EventAssistant
+	if json.Unmarshal([]byte(ev.AssistantJSON), &j) != nil || j.Summary == "" {
+		return nil
+	}
+	return &j
 }
 
 func toolGetEvent(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
@@ -659,7 +692,15 @@ func toolGetEvent(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 		Message    string            `json:"message,omitempty"`
 		Details    json.RawMessage   `json:"details,omitempty"`
 		Attributes map[string]string `json:"attributes,omitempty"`
-		Snapshot   string            `json:"snapshot"`
+		// Thing, Reports and Until are as in search_events. ReportedBy
+		// is the event's trail, oldest first: who said what about it.
+		// Assistant is what the assistant made of it earlier.
+		Thing      string               `json:"thing,omitempty"`
+		Reports    int                  `json:"reports,omitempty"`
+		Until      string               `json:"until,omitempty"`
+		ReportedBy []defs.EventStep     `json:"reported_by,omitempty"`
+		Assistant  *defs.EventAssistant `json:"assistant,omitempty"`
+		Snapshot   string               `json:"snapshot"`
 	}
 	var out row
 	var at time.Time
@@ -672,6 +713,14 @@ func toolGetEvent(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 			if len(ev.PayloadJSON) > 2 && len(ev.PayloadJSON) <= 4000 && json.Valid([]byte(ev.PayloadJSON)) {
 				out.Details = json.RawMessage(ev.PayloadJSON)
 			}
+			out.Thing = ev.Label
+			if ev.Reports > 1 {
+				out.Reports = ev.Reports
+				if !ev.LastAt.IsZero() {
+					out.Until = ev.LastAt.Local().Format(time.RFC3339)
+				}
+			}
+			out.ReportedBy, out.Assistant = eventTrail(ev), eventJudgement(ev)
 		}
 	}
 	if !found {
@@ -702,6 +751,9 @@ func toolGetEvent(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 	switch {
 	case jpg != nil:
 		out.Snapshot = fmt.Sprintf("The image that follows is the picture the camera sent with this event, at most %d pixels wide.", aiFrameWidth)
+		if kind == detect.SnapshotKindBest {
+			out.Snapshot = fmt.Sprintf("The image that follows is the picture local detection kept of this event, the one in which it saw the thing best, at most %d pixels wide.", aiFrameWidth)
+		}
 		if kind == "thumb" {
 			out.Snapshot = "The full picture the camera sent with this event is too large or could not be read, so the image that follows is only its small thumbnail. Use get_frames around the event's time for a better look."
 		}

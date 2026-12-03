@@ -73,9 +73,9 @@ type Service struct {
 	mu     sync.Mutex
 	bursts map[string]burstEntry // camera id → last fetch
 
-	flagsMu  sync.Mutex
-	flags    map[string]bool
-	flagsAt  time.Time
+	flagsMu sync.Mutex
+	flags   map[string]bool
+	flagsAt time.Time
 }
 
 // New wires a Service. source may be nil when the caller drives handle
@@ -141,7 +141,15 @@ func (s *Service) Run(ctx context.Context) {
 
 // handle captures the snapshot pair for one event. Failures log and
 // return: no snapshot ≠ no event.
+//
+// Only a new event is captured. The bus also carries later changes of
+// an event that is already there (another report joined it, its type
+// moved up, the assistant judged it); the event has its picture from
+// when it began, so those capture nothing.
 func (s *Service) handle(ctx context.Context, ev events.Event) {
+	if ev.Change != events.Created {
+		return
+	}
 	if ev.CameraID == "" || !s.shouldCapture(ctx, ev.TypeID) {
 		return
 	}

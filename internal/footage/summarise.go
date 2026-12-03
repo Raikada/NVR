@@ -4,6 +4,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/bluenviron/mediamtx/internal/labels"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
 
@@ -33,6 +34,33 @@ func minuteMoving(m *store.FootageMinute) bool {
 	return false
 }
 
+// objectRaises reports whether an object on a minute's row is a thing
+// an event is raised for (labels.Raises). A row may hold a label the
+// table does not have; it then goes by the kind stored with it: a
+// person, a vehicle or an animal is.
+func objectRaises(label, kind string) bool {
+	if _, known := labels.Of(label); known {
+		return labels.Raises(label)
+	}
+	switch kind {
+	case labels.KindPerson, labels.KindVehicle, labels.KindAnimal:
+		return true
+	}
+	return false
+}
+
+// minuteRaising reports whether a moving object that an event is raised
+// for was followed in a minute. Only such a minute makes footage
+// interesting: a chair that was moved is noted, and no more.
+func minuteRaising(m *store.FootageMinute) bool {
+	for label, o := range m.Objects {
+		if len(o.IDs) > 0 && objectRaises(label, o.Kind) {
+			return true
+		}
+	}
+	return false
+}
+
 // minuteActive reports whether a watched minute had movement: a moving
 // object, two pictures with motion, or one picture with motion at a
 // camera watched by keyframes only. One stray picture among many is
@@ -48,24 +76,27 @@ func minuteActive(m *store.FootageMinute) bool {
 }
 
 // kindRank orders the kinds of one minute: a person says more than a
-// vehicle, a vehicle more than an animal.
+// vehicle, a vehicle more than an animal, an animal more than a thing.
 func kindRank(kind string) int {
 	switch kind {
-	case "person":
+	case labels.KindPerson:
 		return 0
-	case "vehicle":
+	case labels.KindVehicle:
 		return 1
-	case "animal":
+	case labels.KindAnimal:
 		return 2
+	case labels.KindObject:
+		return 3
 	}
-	return 3
+	return 4
 }
 
-// minuteKind is the kind a minute with moving objects is named after.
+// minuteKind is the kind a minute is named after: the highest kind
+// among its moving objects that an event is raised for.
 func minuteKind(m *store.FootageMinute) string {
 	best := ""
-	for _, o := range m.Objects {
-		if len(o.IDs) == 0 || o.Kind == "" {
+	for label, o := range m.Objects {
+		if len(o.IDs) == 0 || o.Kind == "" || !objectRaises(label, o.Kind) {
 			continue
 		}
 		if best == "" || kindRank(o.Kind) < kindRank(best) ||
@@ -135,7 +166,7 @@ func Summarise(in SummaryInput) store.FootageSegment {
 
 	var (
 		watched, active int
-		moving          bool
+		moving          bool                           // a moving thing an event is raised for
 		ids             = map[string]map[string]bool{} // label -> track ids
 		labelKind       = map[string]string{}
 		kinds           = map[string]bool{}
@@ -158,12 +189,15 @@ func Summarise(in SummaryInput) store.FootageSegment {
 		if at.Before(in.Start) {
 			at = in.Start
 		}
-		if !minuteMoving(m) {
+		if minuteRaising(m) {
+			moving = true
+			objectMoments = append(objectMoments, store.FootageMoment{At: at, What: minuteKind(m)})
+		} else {
+			// Movement without an object, or only of noted things.
 			motionMoments = append(motionMoments, store.FootageMoment{At: at, What: store.FootageMotionEventType})
-			continue
 		}
-		moving = true
-		objectMoments = append(objectMoments, store.FootageMoment{At: at, What: minuteKind(m)})
+		// Every moving thing is listed, noted ones too: that is what
+		// makes "chair" searchable.
 		for label, o := range m.Objects {
 			if len(o.IDs) == 0 {
 				continue

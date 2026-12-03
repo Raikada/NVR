@@ -35,7 +35,9 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/detect"
 	"github.com/bluenviron/mediamtx/internal/elevate"
+	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/extensions"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/notifications"
@@ -97,13 +99,13 @@ const (
 )
 
 const smartNotificationsSummary = "The assistant looks at each event that would send a notification and reports more than motion " +
-	"(a person, a vehicle or an animal, a doorbell press, a line crossing, tampering), with its " +
+	"(a person, a vehicle or an animal, or a bag, a knife or a bat, a doorbell press, a line crossing, tampering), with its " +
 	"snapshot and what else has just happened, and decides: send it now, hold it for a few seconds so " +
 	"related events go out as one message, or not send it. Notifications for plain motion, and for a " +
 	"camera going offline or coming back, are not shown to it: they are sent as usual. When a camera " +
 	"reports the same kind of event again within three minutes, the assistant is not asked again and " +
 	"the repeat follows its last decision, for up to ten minutes; a doorbell press is always put to " +
-	"it. Every decision and its reason is kept in the triage log. If the assistant has not answered " +
+	"it. Its title and summary are stored on the event, so the event list shows them. Every decision and its reason is kept in the triage log. If the assistant has not answered " +
 	"within 15 seconds, or is off, the notification is sent as usual, so an alert is never lost. " +
 	"Snapshots it looks at are sent to the provider you connect. Notifications about cases are not " +
 	"affected."
@@ -207,6 +209,9 @@ type smartWorker struct {
 	// tools returns the tools of the turn after an urgent
 	// notification.
 	tools func() []aiTool
+	// judge writes a decision onto its event; nil uses the API's
+	// events service.
+	judge func(ctx context.Context, eventID string, j events.Judgement) (*events.Event, error)
 
 	// ready is what Active answers: the switch is on, the assistant is
 	// on and a connection exists.
@@ -467,23 +472,29 @@ func (w *smartWorker) auditSent(n notifications.SmartSent, correlationID string)
 	})
 }
 
-// snapshot waits a moment for the camera's picture of the event and
-// returns it scaled down, or nil when there is none in time.
-func (w *smartWorker) snapshot(ctx context.Context, e *notifications.SmartEvent, actorID string) []byte {
-	if e.Type != nil && !e.Type.CaptureSnapshot {
+// snapshot waits a moment for the picture of the event and returns it
+// scaled down, or nil when there is none in time. wantBest says local
+// detection reported into this event: it then keeps the picture in
+// which it saw the thing best, a few milliseconds after the event is
+// published, so the wait goes on for that one and the camera's own
+// picture is used only when it has not come by the end of the wait.
+func (w *smartWorker) snapshot(ctx context.Context, e *notifications.SmartEvent, actorID string, wantBest bool) []byte {
+	if e.Type != nil && !e.Type.CaptureSnapshot && !wantBest {
 		return nil
 	}
 	box := &aiToolbox{api: w.api, actorID: actorID, onBehalfOf: autoOnBehalfOf, correlationID: e.Event.ID}
 	poll := min(100*time.Millisecond, max(w.snapshotWait/8, 5*time.Millisecond))
 	deadline := time.Now().Add(w.snapshotWait)
 	for {
-		if jpg, _, _ := box.eventSnapshotJPEG(ctx, e.Event.ID); jpg != nil {
+		jpg, kind, _ := box.eventSnapshotJPEG(ctx, e.Event.ID)
+		late := !time.Now().Before(deadline)
+		if jpg != nil && (late || !wantBest || kind == detect.SnapshotKindBest) {
 			// A snapshot shown to a model is footage looked at, and
 			// goes in the viewing log like any other.
 			box.observeFrames("ai_event_snapshot", e.Event.CameraID, e.Event.OccurredAt, e.Event.OccurredAt, 1)
 			return jpg
 		}
-		if !time.Now().Before(deadline) {
+		if late {
 			return nil
 		}
 		select {
@@ -494,17 +505,47 @@ func (w *smartWorker) snapshot(ctx context.Context, e *notifications.SmartEvent,
 	}
 }
 
+// eventAsStored is the event's label and trail as the events table has
+// them now, which may be more than the message that brought the event
+// here carried; that message's own when the row cannot be read.
+func (w *smartWorker) eventAsStored(ctx context.Context, e *notifications.SmartEvent) (label string, steps []defs.EventStep) {
+	label, steps = e.Event.Label, e.Event.Steps
+	if row, err := w.api.Store.Events.GetByID(ctx, e.Event.ID); err == nil && row != nil {
+		if row.Label != "" {
+			label = row.Label
+		}
+		if trail := eventTrail(row); len(trail) > 0 {
+			steps = trail
+		}
+	}
+	return label, steps
+}
+
+// smartByLocalDetection says whether local detection is among those
+// who reported an event.
+func smartByLocalDetection(steps []defs.EventStep) bool {
+	for _, s := range steps {
+		if s.By == defs.EventByLocalDetection {
+			return true
+		}
+	}
+	return false
+}
+
 // textInput gathers what the model is told about one event: the event,
 // what else has just happened, and what was sent or not. known is the
 // notifications it may name, id to state.
-func (w *smartWorker) textInput(ctx context.Context, e *notifications.SmartEvent, now time.Time, snapshot bool) (smartTextInput, map[string]string) {
+func (w *smartWorker) textInput(
+	ctx context.Context, e *notifications.SmartEvent, label string, steps []defs.EventStep, now time.Time, snapshot bool,
+) (smartTextInput, map[string]string) {
 	st := w.api.Store
 	in := smartTextInput{
 		Now: now, Loc: w.location(ctx),
 		Event: smartEventLine{
 			ID: e.Event.ID, At: e.Event.OccurredAt, Camera: smartCameraName(e.Camera, e.Event.CameraID),
-			Kind: smartEventKind(e), Severity: e.Event.Severity,
+			Kind: smartEventKind(e), Label: label, Severity: e.Event.Severity,
 		},
+		Steps:       steps,
 		Detections:  e.Detections,
 		Snapshot:    snapshot,
 		CameraNames: map[string]string{},
@@ -557,7 +598,7 @@ func (w *smartWorker) textInput(ctx context.Context, e *notifications.SmartEvent
 			types[row.TypeID] = kind
 		}
 		in.Recent = append(in.Recent, smartEventLine{
-			ID: row.ID, At: row.OccurredAt, Camera: name(row.CameraID), Kind: kind, Severity: row.Severity,
+			ID: row.ID, At: row.OccurredAt, Camera: name(row.CameraID), Kind: kind, Label: row.Label, Severity: row.Severity,
 		})
 	}
 
@@ -610,7 +651,7 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 		w.pass(r, e, "", smartPassedOff)
 		return
 	}
-	model := assistant.Model
+	model, effort := aiModelFor(aiPurposeNotification, assistant)
 	if model == "" {
 		w.pass(r, e, "", "Sent as usual: no model is chosen for the AI assistant.")
 		return
@@ -631,8 +672,9 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 		return
 	}
 
-	jpg := w.snapshot(ctx, &e, smartActorID(model))
-	in, known := w.textInput(ctx, &e, w.now(), jpg != nil)
+	label, steps := w.eventAsStored(ctx, &e)
+	jpg := w.snapshot(ctx, &e, smartActorID(model), smartByLocalDetection(steps))
+	in, known := w.textInput(ctx, &e, label, steps, w.now(), jpg != nil)
 	var images [][]byte
 	if jpg != nil {
 		images = [][]byte{jpg}
@@ -647,7 +689,7 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 		return
 	}
 	res, err := a.runAIStructured(ctx, aiStructuredSpec{
-		Task: aiTaskNotifications, ConnectionID: assistant.ConnectionID, Model: model, Effort: assistant.Effort,
+		Task: aiTaskNotifications, ConnectionID: assistant.ConnectionID, Model: model, Effort: effort,
 		OnBehalfOf: autoOnBehalfOf, CorrelationID: e.Event.ID, ExtraAudit: map[string]string{"event": e.Event.ID},
 		System: smartDecisionPrompt, Text: smartDecisionText(in), Images: images,
 		Schema: smartDecisionSchema, Timeout: timeout,
@@ -698,6 +740,20 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 	// leads an occurrence. Nothing that ended in a pass starts one, so
 	// after a failure the next event asks again.
 	r.debounce.Start(e.Event.CameraID, e.Event.TypeID, e.Event.ID, at)
+
+	// What the model made of the event is written on the event itself,
+	// so the event list shows it. This is a note on a decision already
+	// carried out: when it fails, that is logged and nothing about the
+	// notification changes.
+	summary := dec.Summary
+	if summary == "" {
+		summary = dec.Reason
+	}
+	judgeCtx, cancelJudge := r.writeCtx()
+	a.judgeEvent(judgeCtx, w.judge, e.Event.ID, events.Judgement{
+		Task: defs.EventTaskNotification, Model: model, Title: dec.Title, Summary: summary, Urgency: dec.Urgency,
+	})
+	cancelJudge()
 
 	actorID := res.ActorID
 	base := defs.AuditLogEntryInput{
@@ -821,8 +877,9 @@ func (w *smartWorker) guardTurn(
 ) {
 	var mu sync.Mutex
 	var did []string
+	model, effort := aiModelFor(aiPurposeNotification, assistant)
 	_, err := w.api.runAITask(r.ctx, aiTaskSpec{
-		Task: aiTaskNotifications, ConnectionID: assistant.ConnectionID, Model: assistant.Model, Effort: assistant.Effort,
+		Task: aiTaskNotifications, ConnectionID: assistant.ConnectionID, Model: model, Effort: effort,
 		System: smartGuardPrompt, Brief: smartGuardBrief(line, e.Event.CameraID, loc, dec),
 		Tools: w.tools(), OnBehalfOf: autoOnBehalfOf, CorrelationID: e.Event.ID,
 		Timeout:    w.guardTimeout,

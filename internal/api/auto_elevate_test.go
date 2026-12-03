@@ -1,6 +1,7 @@
 // Tests of what reaches triage at all: only events that report more
 // than motion, and one incident for a camera that keeps reporting the
-// same kind of event, not one for every event.
+// same kind of thing. Such reports are one event (the events service
+// joins them), so the worker hears of the event once.
 package api //nolint:revive
 
 import (
@@ -63,11 +64,12 @@ func TestAutoRepeatsOfOneOccurrenceAreTriagedOnce(t *testing.T) {
 
 	first := env.event(t, env.cam1, "person") // 0 s: leads
 	env.clock.Advance(60 * time.Second)
-	second := env.event(t, env.cam1, "person") // 60 s: joins the incident being collected
+	second := env.event(t, env.cam1, "person") // 60 s: another report of the same event
+	require.Equal(t, first, second)
 	env.clock.Advance(61 * time.Second)
 	env.tick(t) // 121 s: the window is over
 	list := env.settled(t, 1)
-	require.Equal(t, []string{first, second}, list[0].EventIDs)
+	require.Equal(t, []string{first}, list[0].EventIDs)
 
 	env.clock.Advance(29 * time.Second)
 	env.event(t, env.cam1, "person") // 150 s: a repeat with no incident open
@@ -78,10 +80,11 @@ func TestAutoRepeatsOfOneOccurrenceAreTriagedOnce(t *testing.T) {
 	env.closeWindow(t)               // 361 s
 	require.Len(t, env.settled(t, 1), 1)
 	require.Equal(t, 1, env.triaged())
-	// The repeats are in the events table all the same.
+	// The four reports are one event in the events table.
 	rows, _, err := env.api.Store.Events.List(context.Background(), store.ListEventsFilter{CameraIDs: []string{env.cam1}, Limit: 10})
 	require.NoError(t, err)
-	require.Len(t, rows, 4)
+	require.Len(t, rows, 1)
+	require.Equal(t, 4, rows[0].Reports)
 
 	// One second short of the quiet period after the last event (240 s)
 	// it is still the same occurrence; that event moves the end on.
@@ -113,11 +116,16 @@ func TestAutoOccurrenceEndsAtTheCap(t *testing.T) {
 			env.clock.Advance(time.Minute)
 		}
 	}
-	// The event at the cap leads a new occurrence and a new incident.
+	// The report at the cap is a new event, a new occurrence and a new
+	// incident; every report before it was the first event.
 	require.NotNil(t, env.run(t).group)
 	env.closeWindow(t)
 	list := env.settled(t, 2)
-	require.Equal(t, []string{ids[0], ids[1]}, list[0].EventIDs)
+	for _, id := range ids[:minutes] {
+		require.Equal(t, ids[0], id)
+	}
+	require.NotEqual(t, ids[0], ids[minutes])
+	require.Equal(t, []string{ids[0]}, list[0].EventIDs)
 	require.Equal(t, []string{ids[minutes]}, list[1].EventIDs)
 	require.Equal(t, 2, env.triaged())
 }
@@ -138,12 +146,13 @@ func TestAutoDoorbellPressIsNeverARepeat(t *testing.T) {
 	env.tick(t)
 	require.NotNil(t, env.run(t).group, "the press started no incident")
 	env.clock.Advance(10 * time.Second)
-	repeat := env.event(t, env.cam1, "person") // a repeat joins what the press opened
+	repeat := env.event(t, env.cam1, "person") // another report of the person event: nothing new
+	require.Equal(t, person, repeat)
 	bell2 := env.event(t, env.cam1, "doorbell")
 	env.closeWindow(t)
 	list := env.settled(t, 2)
 	require.Equal(t, []string{person}, list[0].EventIDs)
-	require.ElementsMatch(t, []string{bell, repeat, bell2}, list[1].EventIDs)
+	require.ElementsMatch(t, []string{bell, bell2}, list[1].EventIDs)
 
 	// A press right after two others starts the next incident.
 	bell3 := env.incidentWith(t, env.cam1, "doorbell")
@@ -160,22 +169,23 @@ func TestAutoDoorbellPressIsNeverARepeat(t *testing.T) {
 }
 
 // An occurrence belongs to one camera: the same kind of event on
-// another camera leads there. A repeat joins the incident the other
-// camera opened, and starts none once that is closed.
+// another camera leads there. A further report on the first camera is
+// still its first event, and starts nothing.
 func TestAutoOccurrenceIsPerCamera(t *testing.T) {
 	env := newAutoEnv(t)
 	env.enable(t, nil)
 
-	env.incidentWith(t, env.cam1, "person") // 0 s, closed at 121 s
+	first := env.incidentWith(t, env.cam1, "person") // 0 s, closed at 121 s
 	require.Len(t, env.settled(t, 1), 1)
 
 	other := env.event(t, env.cam2, "person") // 121 s: not a repeat
 	env.clock.Advance(10 * time.Second)
-	repeat := env.event(t, env.cam1, "person") // 131 s: a repeat on the first camera
-	env.closeWindow(t)                         // 252 s
+	repeat := env.event(t, env.cam1, "person") // 131 s: the first camera's event again
+	require.Equal(t, first, repeat)
+	env.closeWindow(t) // 252 s
 	list := env.settled(t, 2)
-	require.Equal(t, []string{other, repeat}, list[1].EventIDs)
-	require.Equal(t, []string{env.cam2, env.cam1}, list[1].CameraIDs)
+	require.Equal(t, []string{other}, list[1].EventIDs)
+	require.Equal(t, []string{env.cam2}, list[1].CameraIDs)
 
 	// Both cameras again, each within the quiet period of its last
 	// event: nothing new. Another kind on the first camera leads.
@@ -225,12 +235,10 @@ func TestAutoStoredEventPrimesItsOccurrenceAfterARestart(t *testing.T) {
 		}
 	}
 	require.NotNil(t, caught)
-	// The live repeat joined the incident the other camera opened; the
-	// one that arrived while the recorder was down, with no incident
-	// open, is in none.
-	require.Len(t, caught.EventIDs, 2)
-	require.Equal(t, "ev-other", caught.EventIDs[0])
-	require.NotContains(t, caught.EventIDs, "ev-repeat")
+	// The live report joined an event that was already there, so it is
+	// nothing new; the one that arrived while the recorder was down,
+	// with no incident open, is in no incident either.
+	require.Equal(t, []string{"ev-other"}, caught.EventIDs)
 	require.Equal(t, 1, env.triaged())
 
 	// With that incident closed, one more on the first camera starts
@@ -344,15 +352,19 @@ func TestAutoUnscoredIncidentPrimesNoOccurrence(t *testing.T) {
 	env.enable(t, nil)
 	env.tick(t)
 	require.Nil(t, env.run(t).group, "the event of the failed incident was taken up again")
+	// The camera's next report joins that same event (it is one
+	// occurrence), and this time it is asked about.
 	next := env.incidentWith(t, env.cam1, "person")
+	require.Equal(t, "ev-failed", next)
 	list := env.settled(t, 2)
 	require.Equal(t, []string{next}, list[1].EventIDs)
 	require.Equal(t, 1, env.triaged())
 }
 
 // When the triage call for an occurrence's first incident fails, the
-// occurrence is forgotten: the camera's next event starts a new
-// incident and a new call instead of passing as a repeat.
+// occurrence is forgotten: the camera's next report, which joins the
+// same event, starts a new incident and a new call instead of passing
+// as a repeat.
 func TestAutoFailedTriageDoesNotSilenceTheCamera(t *testing.T) {
 	env := newAutoEnv(t)
 	env.model.triage = func(n int, _ string) ai.Turn {
@@ -372,6 +384,7 @@ func TestAutoFailedTriageDoesNotSilenceTheCamera(t *testing.T) {
 	// Ten seconds after the window: well inside the quiet period.
 	env.clock.Advance(10 * time.Second)
 	second := env.incidentWith(t, env.cam1, "person")
+	require.Equal(t, first, second, "the second report is the same event")
 	list = env.settled(t, 2)
 	require.Equal(t, []string{second}, list[1].EventIDs)
 	require.Equal(t, store.AIIncidentTriaged, list[1].State)
