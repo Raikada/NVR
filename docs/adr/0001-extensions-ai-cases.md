@@ -3651,6 +3651,15 @@ message or a retry. A turn a person stopped has none. Why those
 turns failed on the owner's recorder was not found: nothing had
 recorded it.
 
+The cause, found the same day: the HTTP server ends a response it has
+not written to for `writeTimeout` (10 s), and over HTTP/2, which a
+browser uses, the stream is reset when that passes even though no
+write is waiting. A model that thought for more than ten seconds
+without a word lost its stream, and the turn was closed as stopped.
+The chat stream now writes a comment line (`: waiting`) every three
+seconds while it has nothing else to send. A turn ended this way is
+recorded as stopped, so it still has no `error`.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is

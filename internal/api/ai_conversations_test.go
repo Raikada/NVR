@@ -760,3 +760,20 @@ func TestConversationReadBackSaysWhyATurnFailed(t *testing.T) {
 		require.Empty(t, m.Error)
 	}
 }
+
+// While the assistant thinks, the stream is still written to, so the
+// server's write timeout does not end it.
+func TestChatStreamIsKeptAliveWhileTheModelThinks(t *testing.T) {
+	env, p := newJournalEnv(t)
+	old := aiStreamKeepAlive
+	aiStreamKeepAlive = 20 * time.Millisecond
+	t.Cleanup(func() { aiStreamKeepAlive = old })
+	p.script = func(int, []ai.ToolResult) (ai.Turn, error) {
+		time.Sleep(150 * time.Millisecond)
+		return ai.Turn{Text: "Hello.", Stop: ai.StopEnd}, nil
+	}
+	res, body := env.do(t, http.MethodPost, "/v1/ai/chat", defs.AIChatRequest{Message: "think about it"})
+	require.Equal(t, http.StatusOK, res.StatusCode, string(body))
+	require.Contains(t, string(body), ": waiting\n\n")
+	require.Contains(t, string(body), "Hello.")
+}

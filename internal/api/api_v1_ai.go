@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1609,15 +1610,50 @@ func (a *API) runAITurn(ctx *gin.Context, t aiTurn) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no")
 	ctx.Status(http.StatusOK)
+	// The server ends a response it has not written to for its write
+	// timeout (10 seconds by default; over HTTP/2 the stream is reset
+	// when that passes, whether or not a write is waiting). The model
+	// can think for longer than that without a word, so a comment line,
+	// which a reader of server-sent events ignores, is written while
+	// nothing else is.
+	var mu sync.Mutex
+	done := make(chan struct{})
+	var beat sync.WaitGroup
+	beat.Add(1)
+	go func() {
+		defer beat.Done()
+		tick := time.NewTicker(aiStreamKeepAlive)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-tick.C:
+				mu.Lock()
+				_, _ = io.WriteString(ctx.Writer, ": waiting\n\n")
+				ctx.Writer.Flush()
+				mu.Unlock()
+			}
+		}
+	}()
 	a.runAITurnCore(ctx.Request.Context(), t, func(e defs.AIChatEvent) {
 		data, merr := json.Marshal(e)
 		if merr != nil {
 			return
 		}
+		mu.Lock()
 		_, _ = fmt.Fprintf(ctx.Writer, "data: %s\n\n", data)
 		ctx.Writer.Flush()
+		mu.Unlock()
 	})
+	close(done)
+	beat.Wait()
 }
+
+// aiStreamKeepAlive is how often a chat's stream is written to while
+// the assistant has nothing to say. It is well under the server's
+// write timeout. Tests shorten it.
+var aiStreamKeepAlive = 3 * time.Second
 
 // runAITurnCore answers one question: it runs the model and its tools
 // until it answers, the time limit passes or it has taken too many
