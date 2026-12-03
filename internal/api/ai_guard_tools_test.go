@@ -329,15 +329,16 @@ func oneAudit(t *testing.T, correlationID, action string) defs.AuditLogEntry {
 func TestGuardToolsAreTheLastFiveTools(t *testing.T) {
 	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, toolNames(aiToolDefsOf(guardTools, rbac.RoleAdmin)))
 	all := toolNames(aiToolDefs(rbac.RoleAdmin))
-	require.Equal(t, []string{"list_models", "install_model", "remove_model"}, all[len(all)-3:])
-	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, all[len(all)-9:len(all)-3])
+	require.Equal(t, []string{"list_models", "install_model", "remove_model", "get_camera_settings", "set_camera_settings", "get_retention", "set_retention"}, all[len(all)-7:])
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, all[len(all)-13:len(all)-7])
 	// The case chat and the jobs get them through the same list.
 	require.Subset(t, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"})
 	// The read tools were not changed by joining the lists.
 	require.Equal(t, "list_cameras", aiTools[0].def.Name)
 	// The memory tools and then delegate stand between the tools that
 	// read and the guard tools.
-	require.Len(t, aiTools, len(aiReadTools)+len(memoryTools)+1+len(guardTools)+len(modelTools))
+	require.Len(t, aiTools, len(aiReadTools)+len(memoryTools)+1+len(guardTools)+len(modelTools)+len(settingsTools))
+	require.Len(t, aiJobTools, len(aiTools)-len(settingsTools))
 	require.Equal(t, "remember", aiTools[len(aiReadTools)].def.Name)
 	require.Equal(t, aiDelegateToolName, aiTools[len(aiReadTools)+len(memoryTools)].def.Name)
 

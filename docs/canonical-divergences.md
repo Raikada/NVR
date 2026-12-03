@@ -1786,6 +1786,11 @@ a profile, and a sighting count.
   and `ai.tool.called`: `list_models`, `install_model`,
   `remove_model`, `merge_profiles`, and `ask_owner` (never in a
   chat).
+- `AIApproval.action` gains `set_retention` (ADR 0001 decision 24):
+  the assistant asks to keep a recording policy's footage for fewer
+  days. `model.name` carries the whole question and `model.effects`
+  what is deleted. New tool names: `get_camera_settings`,
+  `set_camera_settings`, `get_retention`, `set_retention`.
 - **Questions.** `AIQuestion` with `AIAbout`: something the
   assistant asked the owner while working on its own. `GET
   /v1/ai/inbox` (`AIInboxStatus`) and `POST

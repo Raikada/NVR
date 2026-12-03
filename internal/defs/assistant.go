@@ -37,6 +37,9 @@ const (
 const (
 	AIApprovalInstallModel = "install_model"
 	AIApprovalRemoveModel  = "remove_model"
+	// AIApprovalSetRetention: keep a recording rule's footage for fewer
+	// days. AIApproval.Model.Name is then the whole question.
+	AIApprovalSetRetention = "set_retention"
 
 	AIApprovalPending  = "pending"
 	AIApprovalDeclined = "declined"

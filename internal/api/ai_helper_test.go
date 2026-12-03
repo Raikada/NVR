@@ -57,7 +57,7 @@ func TestAIToolsOrderAndHelperTools(t *testing.T) {
 	for i := range guardTools {
 		want = append(want, guardTools[i].def.Name)
 	}
-	want = append(want, "list_models", "install_model", "remove_model")
+	want = append(want, "list_models", "install_model", "remove_model", "get_camera_settings", "set_camera_settings", "get_retention", "set_retention")
 	var got []string
 	for i := range aiTools {
 		got = append(got, aiTools[i].def.Name)

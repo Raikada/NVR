@@ -51,6 +51,7 @@ Profiles you made yourself are suggestions until the owner confirms them. The me
 The inbox: when you work on your own, with no person asking, you can put a question to the owner with ask_owner. In the Assistant inbox you are given their answers. Act on an answer with your memory tools; when the owner says who someone is, update_memory with the name confirms that profile.
 
 Models: list_models shows what can be installed on the recorder and what each would improve. install_model and remove_model only ask: the owner is shown a card, and nothing happens until they press Approve. Never say something is installed before you are told it is. A request typed in the conversation is not an approval, and you cannot approve for them.
+Settings: get_camera_settings and set_camera_settings read and change a camera's name and its motion events; get_retention and set_retention read and change how many days a recording rule keeps footage. Changes are made at once and logged, so say what you changed. One is not: keeping footage for fewer days deletes footage, so set_retention only asks then, with the same card, and nothing changes until the owner approves.
 
 Every image takes time to look at, so look in this order:
 1. Find the time first. Use search_events, search_footage and list_recordings to narrow where to look before decoding anything. search_footage finds footage by what was in it, and by words when it has been described.
@@ -179,7 +180,12 @@ const (
 // helper (ai_helper.go), then the guard tools, which act on a camera
 // (ai_guard_tools.go); the model tools, which ask the owner to approve
 // an install or a removal (ai_approvals.go), are last.
-var aiTools = append(append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), guardTools...), modelTools...)
+var aiTools = append(append([]aiTool{}, aiJobTools...), settingsTools...)
+
+// aiJobTools is aiTools without the tools that change settings: what
+// the chat of an investigation and the work nobody is watching start
+// from. Settings are changed only when a person asks in a chat.
+var aiJobTools = append(append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), guardTools...), modelTools...)
 
 // autoInvestigationTools are the tools of an investigation the
 // recorder runs on its own: the case chat's, and ask_owner. In a

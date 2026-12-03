@@ -346,7 +346,7 @@ func init() { aiProposeModel = (*API).approvalPropose }
 // remove_model call made, for the card the stream shows; nil when the
 // call made none.
 func (a *API) aiApprovalOfResult(ctx context.Context, tool string, res ai.ToolResult) *defs.AIApproval {
-	if (tool != "install_model" && tool != "remove_model") || res.IsError || a.Store == nil {
+	if (tool != "install_model" && tool != "remove_model" && tool != "set_retention") || res.IsError || a.Store == nil {
 		return nil
 	}
 	var got struct {
@@ -371,8 +371,8 @@ func (a *API) aiApprovalOfResult(ctx context.Context, tool string, res ai.ToolRe
 // approvalProposal is a request for the owner's approval.
 type approvalProposal struct {
 	ID             string // "" makes one up
-	Action         string // store.AIApprovalInstall | store.AIApprovalRemove
-	ModelID        string
+	Action         string // store.AIApprovalInstall | AIApprovalRemove | AIApprovalRetention
+	ModelID        string // for AIApprovalRetention, "<rule id>|<days>|<days now>"
 	Reason         string // oneLine, cut to aiApprovalReasonRunes (300); required
 	ConversationID string // the chat it is asked in; "" means the inbox
 	ActorID        string // "<task>:<model>"
@@ -396,8 +396,9 @@ func (a *API) approvalPropose(ctx context.Context, p approvalProposal) (*store.A
 	if a.Store == nil {
 		return nil, errAINoStore
 	}
-	if p.Action != store.AIApprovalInstall && p.Action != store.AIApprovalRemove {
-		return nil, inboxRefuse("A request is to install or to remove a model.")
+	retention := p.Action == store.AIApprovalRetention
+	if p.Action != store.AIApprovalInstall && p.Action != store.AIApprovalRemove && !retention {
+		return nil, inboxRefuse("A request is to install or remove a model, or to keep recordings for fewer days.")
 	}
 	reason := cutRunes(oneLine(p.Reason), aiApprovalReasonRunes)
 	if reason == "" {
@@ -416,16 +417,24 @@ func (a *API) approvalPropose(ctx context.Context, p approvalProposal) (*store.A
 		}
 	}
 	// The rules, in this order.
-	lib := a.modelLib()
-	if lib == nil {
-		return nil, inboxRefuse(aiModelsUnavailable)
-	}
-	m, ok := lib.Get(p.ModelID)
-	if !ok {
-		return nil, inboxRefuse("There is no model with that id. list_models shows what can be installed.")
-	}
 	install := p.Action == store.AIApprovalInstall
+	var m defs.Model
+	if retention {
+		if _, _, _, ok := retentionRequest(p.ModelID); !ok {
+			return nil, inboxRefuse("The request could not be read.")
+		}
+	} else {
+		lib := a.modelLib()
+		if lib == nil {
+			return nil, inboxRefuse(aiModelsUnavailable)
+		}
+		var ok bool
+		if m, ok = lib.Get(p.ModelID); !ok {
+			return nil, inboxRefuse("There is no model with that id. list_models shows what can be installed.")
+		}
+	}
 	switch {
+	case retention:
 	case install && !m.Supported:
 		return nil, inboxRefuse("%s", errModelUnsupported.Error())
 	case install && m.State == defs.ModelStateInstalled:
@@ -514,13 +523,16 @@ func (a *API) approvalPropose(ctx context.Context, p approvalProposal) (*store.A
 		Attributes:    map[string]string{"action": p.Action, "model": p.ModelID, "conversation": conversationID},
 	})
 	if background {
-		verb := "Install"
-		if !install {
-			verb = "Remove"
+		ask := "Install " + m.Name
+		switch {
+		case retention:
+			ask, _ = a.retentionQuestion(p.ModelID)
+		case !install:
+			ask = "Remove " + m.Name
 		}
 		a.inboxNotify(ctx, notifications.MessageNotice{
 			Title:   "The assistant asks for your approval",
-			Summary: verb + " " + m.Name + "? " + reason,
+			Summary: ask + "? " + reason,
 			Urgency: "low",
 		})
 	}
@@ -568,6 +580,11 @@ func (a *API) aiApprovalOut(ctx context.Context, ap *store.AIApproval) defs.AIAp
 	if !ap.FinishedAt.IsZero() {
 		at := ap.FinishedAt
 		out.FinishedAt = &at
+	}
+	if ap.Action == store.AIApprovalRetention {
+		// The name is the whole question; what approving does follows.
+		out.Model.Name, out.Model.Effects = a.retentionQuestion(ap.ModelID)
+		return out
 	}
 	setUp := modelSetUpOf(ap.ModelID)
 	lib := a.modelLib()
@@ -751,7 +768,15 @@ func (a *API) approvalsExpire(ctx context.Context, now time.Time) {
 
 // aiApprovalRun does what an approved request asks and returns one
 // plain sentence. Tests replace it.
-var aiApprovalRun = (*API).modelSetUp
+var aiApprovalRun = (*API).approvalDo
+
+// approvalDo carries out an approved request of either kind.
+func (a *API) approvalDo(ctx context.Context, ap *store.AIApproval, by modellib.Actor) (string, error) {
+	if ap.Action == store.AIApprovalRetention {
+		return a.retentionApproved(ap)
+	}
+	return a.modelSetUp(ctx, ap, by)
+}
 
 // approvalStart starts the work of an approved request, once per
 // process.
@@ -1018,8 +1043,12 @@ func (a *API) aiOutcomeLines(ctx context.Context, convID string) aiInboxTold {
 	var b strings.Builder
 	for _, ap := range untold {
 		what := "install " + a.modelName(ap.ModelID)
-		if ap.Action == store.AIApprovalRemove {
+		switch ap.Action {
+		case store.AIApprovalRemove:
 			what = "remove " + a.modelName(ap.ModelID)
+		case store.AIApprovalRetention:
+			q, _ := a.retentionQuestion(ap.ModelID)
+			what = strings.ToLower(q[:1]) + q[1:]
 		}
 		var line string
 		switch ap.State {

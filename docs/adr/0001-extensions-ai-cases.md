@@ -3579,6 +3579,50 @@ Not yet shown by any test or real run, said plainly:
   page as a user who is not an administrator. The client was never
   run against a real recorder with this change, only its demo data.
 
+### 24. The assistant changes camera and retention settings (owner, 2026-12-03)
+
+The owner asked for the assistant to have camera settings and
+retention settings. An administrator's or the owner's assistant gets
+four tools (`internal/api/ai_settings_tools.go`), in the chat and the
+inbox only (`aiTools`); the chat of an investigation, the jobs and
+the work on an event start from `aiJobTools`, which has none of
+them. In a turn nobody wrote (the inbox telling an outcome) the two
+that change something refuse:
+
+- `get_camera_settings` / `set_camera_settings`: the name people see,
+  whether the camera's motion events are used, and the quiet time
+  after one. The name is written to the camera's row (the stream's
+  own name never changes, so recording is not touched); motion goes
+  through the handler of `PATCH .../motion-config`.
+- `get_retention` / `set_retention`: how many days each recording
+  policy keeps footage, through the handler of
+  `PATCH /v1/recording-policies/{id}`.
+
+Changes are made at once and each call is in the audit log
+(`ai.tool.called`, plus the handler's own entry). **One is not:**
+keeping footage for fewer days deletes footage and cannot be undone,
+so `set_retention` then only leaves a request, with the same card,
+inbox rules, expiry and audit entries as a model install (decision
+23). This is the one approval added beyond model installs; the owner
+agreed to it. `ai_approvals.action` gains `set_retention` (migration
+0044 rebuilds the table for the CHECK); `model_id` then holds
+`<policy id>|<days>|<days when asked>`. When approved, a policy that
+meanwhile keeps that few days or fewer is left as it is.
+
+Left out, and why:
+
+- Motion sensitivity: the recorder stores it and does not send it to
+  the camera, so changing it would do nothing.
+- Moving a camera to another recording policy, schedules and
+  regions, and creating or deleting policies: not asked for; the
+  first can shorten a camera's retention and would need the same
+  approval.
+- The demo data of the client has no retention request.
+
+Not tested: a cut `set_camera_settings` call (it answers "unknown");
+a retention request made by work nobody is watching; the client card
+for `set_retention` was type-checked only.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is

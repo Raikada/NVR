@@ -189,7 +189,7 @@ var caseTools = []aiTool{
 
 // caseChatTools is every tool of a chat inside an investigation: the
 // read-only tools, then the case tools.
-var caseChatTools = append(append([]aiTool{}, aiTools...), caseTools...)
+var caseChatTools = append(append([]aiTool{}, aiJobTools...), caseTools...)
 
 // caseCaller is the assistant as a case sees it: the AI actor,
 // working for the person asking, with that person's role. When ctx

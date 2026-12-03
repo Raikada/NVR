@@ -682,8 +682,8 @@ func TestSpeakIsTheFifthGuardTool(t *testing.T) {
 	}
 	require.Equal(t, five, toolNames(aiToolDefsOf(guardTools, rbac.RoleAdmin)))
 	chat := toolNames(aiToolDefs(rbac.RoleAdmin))
-	require.Equal(t, []string{"list_models", "install_model", "remove_model"}, last(chat)[3:], "only the tools about models follow them")
-	require.Equal(t, five, last(chat[:len(chat)-3]), "chat")
+	require.Equal(t, []string{"list_models", "install_model", "remove_model", "get_camera_settings", "set_camera_settings", "get_retention", "set_retention"}, chat[len(chat)-7:], "only the tools about models and settings follow them")
+	require.Equal(t, five, last(chat[:len(chat)-7]), "chat")
 	caseTools := toolNames(aiToolDefsOf(caseChatTools, rbac.RoleAdmin))
 	at := -1
 	for i, name := range caseTools {

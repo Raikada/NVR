@@ -306,11 +306,11 @@ func TestListModelsTool(t *testing.T) {
 	}
 
 	admin := toolNames(env.p.cfgs[0].Tools)
-	require.Equal(t, []string{"list_models", "install_model", "remove_model"}, admin[len(admin)-3:])
+	require.Equal(t, []string{"list_models", "install_model", "remove_model", "get_camera_settings", "set_camera_settings", "get_retention", "set_retention"}, admin[len(admin)-7:])
 	require.Contains(t, env.p.cfgs[0].System, "install_model and remove_model only ask")
 	for _, role := range []rbac.Role{rbac.RoleOperator, rbac.RoleViewer} {
 		names := toolNames(aiToolDefs(role))
-		for _, name := range []string{"list_models", "install_model", "remove_model"} {
+		for _, name := range []string{"list_models", "install_model", "remove_model", "get_camera_settings", "set_camera_settings", "get_retention", "set_retention"} {
 			require.NotContains(t, names, name, role)
 		}
 	}
@@ -680,7 +680,7 @@ func TestBackgroundInstallRequestGoesToTheInbox(t *testing.T) {
 	install := func(model string) error { return propose(store.AIApprovalInstall, model) }
 
 	// What cannot be asked for at all.
-	require.Equal(t, "A request is to install or to remove a model.", refusal(t, propose("upgrade", modellib.IDDetector)))
+	require.Equal(t, "A request is to install or remove a model, or to keep recordings for fewer days.", refusal(t, propose("upgrade", modellib.IDDetector)))
 	_, err = env.api.approvalPropose(ctx, approvalProposal{Action: store.AIApprovalInstall, ModelID: modellib.IDVoice, Reason: " \n "})
 	require.Contains(t, refusal(t, err), "Give the reason")
 	require.Contains(t, refusal(t, install("no-such-model")), "There is no model with that id.")

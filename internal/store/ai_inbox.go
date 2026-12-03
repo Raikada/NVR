@@ -23,6 +23,9 @@ const (
 
 	AIApprovalInstall = "install_model"
 	AIApprovalRemove  = "remove_model"
+	// AIApprovalRetention asks to shorten how long a recording rule
+	// keeps footage. Its ModelID is "<rule id>|<days>".
+	AIApprovalRetention = "set_retention"
 
 	AIApprovalPending  = "pending"
 	AIApprovalDeclined = "declined"

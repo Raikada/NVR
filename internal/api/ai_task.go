@@ -235,7 +235,7 @@ func (a *API) runAITask(ctx context.Context, spec aiTaskSpec) (*aiTaskResult, er
 		}
 	}
 	if tools == nil {
-		tools = aiTools
+		tools = aiJobTools
 		if spec.CaseID != "" {
 			tools = caseChatTools
 		}

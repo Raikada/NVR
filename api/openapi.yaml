@@ -380,6 +380,15 @@ tags:
       `ai.owner.asked`, `ai.owner.answered` (by the user; the answer
       itself is not in the log) and `ai.owner.question_closed`.
 
+      An administrator's or the owner's assistant can read and change
+      a camera's display name and motion events
+      (`get_camera_settings`, `set_camera_settings`) and how many days
+      a recording policy keeps footage (`get_retention`,
+      `set_retention`). Changes are made at once, except keeping
+      footage for fewer days: that leaves a request (`AIApproval`
+      with action `set_retention`) and nothing changes until it is
+      approved.
+
       The assistant can ask to install or remove an entry of the
       model library (tools `list_models`, `install_model`,
       `remove_model`; an administrator's or the owner's assistant
@@ -3704,7 +3713,7 @@ components:
           required: [id, name, state]
           properties:
             id: { type: string }
-            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the six that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`, `talk_with`. `tell_owner` is a tool of the voice at the door only and is never in a chat. An administrator''s or the owner''s chat also has the memory tools (`remember`, `update_memory`, `forget`, `recall`, `merge_profiles`, `instruction_done`) and `list_models`, `install_model` and `remove_model`, which only ask for approval. `ask_owner` is given to work the assistant does on its own, never to a chat.' }
+            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the six that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`, `talk_with`. `tell_owner` is a tool of the voice at the door only and is never in a chat. An administrator''s or the owner''s chat also has the memory tools (`remember`, `update_memory`, `forget`, `recall`, `merge_profiles`, `instruction_done`) and `list_models`, `install_model` and `remove_model`, which only ask for approval, and the settings tools `get_camera_settings`, `set_camera_settings`, `get_retention` and `set_retention` (keeping footage for fewer days only asks for approval; every other change is made at once). `ask_owner` is given to work the assistant does on its own, never to a chat.' }
             state: { type: string, enum: [started, finished] }
             summary: { type: string, description: 'What it did, in a few words, such as "Switched the light on at Loading dock for 60 s" or "Loading dock has no siren".' }
             failed: { type: boolean, description: 'Not set when a camera simply lacks the ability asked for.' }
@@ -4135,7 +4144,7 @@ components:
       required: [id, action, state, reason, model, conversation_id, asked_at, expires_at]
       properties:
         id: { type: string }
-        action: { type: string, enum: [install_model, remove_model] }
+        action: { type: string, enum: [install_model, remove_model, set_retention], description: '`set_retention` asks to keep the recordings of one recording policy for fewer days. `model.name` is then the whole question, `model.effects` says what is deleted, and the other fields of `model` are empty.' }
         state: { type: string, enum: [pending, declined, expired, working, done, failed] }
         reason: { type: string, maxLength: 300, description: 'The assistant''s reason, in a sentence.' }
         model: { $ref: '#/components/schemas/AIApprovalModel' }
