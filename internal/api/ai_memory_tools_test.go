@@ -1151,3 +1151,45 @@ func TestSearchEventsWhoDoesNotListTheMemoryToANonAdmin(t *testing.T) {
 	require.True(t, res.IsError)
 	require.Contains(t, res.Text, "Makayla (person:"+makayla.ID+")")
 }
+
+// A frame the assistant chooses from recorded footage is kept as a
+// picture of a person or a vehicle: with remember, and added later with
+// update_memory, whole or cut to a region.
+func TestMemoryKeepsAFrameFromFootage(t *testing.T) {
+	env := newMemoryEnv(t)
+	box := env.box(rbac.RoleAdmin, "user-1", "corr-frame")
+	at := env.base.Add(2 * time.Second).Format(time.RFC3339)
+
+	out := memJSON(t, memCall(box, "remember", map[string]any{
+		"kind": "vehicle", "name": "Blue van", "frame": map[string]any{"camera": env.cam1, "at": at},
+	}))
+	require.Equal(t, true, out["saved"])
+	require.Contains(t, out["said"], "The frame was kept")
+	_, id, err := memoryParseID(out["id"].(string))
+	require.NoError(t, err)
+	pics, err := env.api.Store.AIProfiles.Pictures(context.Background(), id)
+	require.NoError(t, err)
+	require.Len(t, pics, 1)
+	require.Equal(t, memoryPictureFootage, pics[0].Source)
+	whole := pics[0]
+
+	out = memJSON(t, memCall(box, "update_memory", map[string]any{
+		"id": out["id"], "frame": map[string]any{"camera": env.cam1, "at": at, "crop": []float64{0.25, 0.25, 0.5, 0.5}},
+	}))
+	require.Contains(t, out["said"], "The frame was kept")
+	pics, err = env.api.Store.AIProfiles.Pictures(context.Background(), id)
+	require.NoError(t, err)
+	require.Len(t, pics, 2)
+
+	// A moment with no footage keeps the profile and says so.
+	out = memJSON(t, memCall(box, "remember", map[string]any{
+		"kind": "person", "name": "Sam", "frame": map[string]any{"camera": env.cam1, "at": env.base.Add(-48 * time.Hour).Format(time.RFC3339)},
+	}))
+	require.Equal(t, true, out["saved"])
+	require.Contains(t, out["said"], "The frame was not kept")
+	_ = whole
+
+	// A note has no frame.
+	res := memCall(box, "remember", map[string]any{"kind": "note", "text": "x", "frame": map[string]any{"camera": env.cam1, "at": at}})
+	require.True(t, res.IsError)
+}

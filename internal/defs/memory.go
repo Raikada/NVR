@@ -61,7 +61,7 @@ type AIProfilePicture struct {
 	ProfileID string    `json:"profile_id"`
 	Width     int       `json:"width"`
 	Height    int       `json:"height"`
-	Source    string    `json:"source"` // upload | event
+	Source    string    `json:"source"` // upload | event | footage
 	EventID   string    `json:"event_id,omitempty"`
 	Face      string    `json:"face"` // "" (a vehicle) | ok | no_face | pending
 	CreatedAt time.Time `json:"created_at"`

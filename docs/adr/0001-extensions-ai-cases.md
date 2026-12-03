@@ -3623,6 +3623,21 @@ Not tested: a cut `set_camera_settings` call (it answers "unknown");
 a retention request made by work nobody is watching; the client card
 for `set_retention` was type-checked only.
 
+### 25. Memory keeps a frame the assistant chooses (owner, 2026-12-03)
+
+The assistant told the owner it could keep only the one picture an
+event was saved with. The owner: it should be able to take frames
+from the video at will. `remember` and `update_memory` gain `frame`
+(`camera`, `at`, optional `crop`): the recorder decodes that frame of
+the recorded footage at full width, cuts it when asked, and keeps it
+as a picture of the person or vehicle, under the rules every picture
+has (ten a profile, the size limit, on its own only on a profile it
+suggested). A person's frame is kept whether or not face recognition
+finds a face in it; the result says which. The picture's `source` is
+`footage` (migration 0045 rebuilds `ai_profile_pictures` for the
+CHECK). A live picture (`look_live`) cannot be kept this way; the
+same moment is in the footage a few seconds later.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is

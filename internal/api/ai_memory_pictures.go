@@ -62,6 +62,9 @@ const (
 const (
 	memoryPictureUpload = "upload"
 	memoryPictureEvent  = "event"
+	// memoryPictureFootage is a frame the assistant chose from recorded
+	// footage.
+	memoryPictureFootage = "footage"
 )
 
 var errMemoryNoFolder = &memoryError{
@@ -540,6 +543,36 @@ func (a *API) memoryEventPicture(ctx context.Context, by memoryBy, profileID, id
 		img = cropPicture(img, *box, memoryFaceGrow)
 	}
 	return a.memoryStorePicture(ctx, by, profile, id, img, memoryPictureEvent, eventID, false)
+}
+
+// memoryFootagePicture keeps one frame of a camera's recorded footage
+// as a picture of a profile: the frame at `at`, cut to crop when it is
+// given. A person's picture is kept whether or not a face is found in
+// it: the assistant chose the frame for what it shows.
+func (a *API) memoryFootagePicture(
+	ctx context.Context, by memoryBy, profileID, id, cameraID string, at time.Time, crop *frames.Rect,
+) (*store.AIProfilePicture, error) {
+	if a.Store == nil {
+		return nil, errMemoryUnavailable
+	}
+	profile, err := a.Store.AIProfiles.Get(ctx, profileID)
+	if err != nil {
+		return nil, memoryNotFound(err, "profile")
+	}
+	if by.onItsOwn() && profile.Trust != defs.AITrustSuggested {
+		return nil, errMemoryOnlyAPerson
+	}
+	got, err := a.cameraFrames(ctx, cameraID, frames.Request{
+		From: at, To: at.Add(time.Second), Times: []time.Time{at}, Mode: frames.ModeExact, Max: 1,
+		Width: frames.MaxWidth, Crop: crop,
+	})
+	if err != nil {
+		return nil, memErrf(http.StatusNotFound, "The frame could not be read: %s", err.Error())
+	}
+	if len(got) == 0 || got[0].Image == nil {
+		return nil, memErrf(http.StatusNotFound, "No footage was recorded on that camera at that moment.")
+	}
+	return a.memoryStorePicture(ctx, by, profile, id, got[0].Image, memoryPictureFootage, "", true)
 }
 
 func (a *API) memoryDeletePicture(ctx context.Context, by memoryBy, id string) error {

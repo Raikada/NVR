@@ -30,6 +30,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/frames"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
@@ -58,6 +59,19 @@ func memoryWriteProps() map[string]any {
 		"owner":       prop("string", "A vehicle: the person it belongs to, by id or name."),
 		"plate":       prop("string", "A vehicle: its plate. Only a plate the owner told you, or one read with certainty."),
 		"event_id":    prop("string", "A person or vehicle: keep this event's picture as a picture of them."),
+		"frame": map[string]any{
+			"type":        "object",
+			"description": "A person or vehicle: keep a frame you choose from recorded footage as a picture of them. Look at it first with get_frames, then give the same camera, the frame's time and, to cut it to them, the crop.",
+			"properties": map[string]any{
+				"camera": prop("string", descCamera),
+				"at":     prop("string", "The frame's time, RFC 3339 with offset, as get_frames captioned it."),
+				"crop": map[string]any{
+					"type": "array", "items": map[string]any{"type": "number"},
+					"description": "Region to keep as [x, y, width, height] in fractions of the picture from its top left. Leave out for the whole frame.",
+				},
+			},
+			"required": []string{"camera", "at"},
+		},
 		"repeat": map[string]any{
 			"type": "string", "enum": []string{defs.AIRepeatEachTime, defs.AIRepeatHourly, defs.AIRepeatDaily, defs.AIRepeatOnce},
 			"description": "An instruction: how often it may be carried out.",
@@ -100,7 +114,7 @@ var memoryTools = []aiTool{
 	{
 		def: ai.ToolDef{
 			Name: "update_memory",
-			Description: "Change something in the recorder's memory. Give its id and only the fields to change; event_id adds a picture to a person or vehicle. " +
+			Description: "Change something in the recorder's memory. Give its id and only the fields to change; event_id adds an event's picture to a person or vehicle, and frame adds a frame you choose from the footage. " +
 				"When the owner tells you who a suggested person or vehicle is, give its id and the name: that also confirms it.",
 			Properties: withProps(memoryWriteProps(), map[string]any{
 				"id":      prop("string", descMemoryID),
@@ -190,19 +204,24 @@ func memoryTool(name string) aiTool {
 // memoryToolArgs is the input of remember and update_memory. A field
 // that was not given is nil.
 type memoryToolArgs struct {
-	ID          string    `json:"id"`
-	Kind        string    `json:"kind"`
-	Text        *string   `json:"text"`
-	Camera      *string   `json:"camera"`
-	Name        *string   `json:"name"`
-	Description *string   `json:"description"`
-	Owner       *string   `json:"owner"`
-	Plate       *string   `json:"plate"`
-	EventID     *string   `json:"event_id"`
-	Repeat      *string   `json:"repeat"`
-	Profiles    *[]string `json:"profiles"`
-	Cameras     *[]string `json:"cameras"`
-	Confirm     *bool     `json:"confirm"`
+	ID          string  `json:"id"`
+	Kind        string  `json:"kind"`
+	Text        *string `json:"text"`
+	Camera      *string `json:"camera"`
+	Name        *string `json:"name"`
+	Description *string `json:"description"`
+	Owner       *string `json:"owner"`
+	Plate       *string `json:"plate"`
+	EventID     *string `json:"event_id"`
+	Frame       *struct {
+		Camera string    `json:"camera"`
+		At     string    `json:"at"`
+		Crop   []float64 `json:"crop"`
+	} `json:"frame"`
+	Repeat   *string   `json:"repeat"`
+	Profiles *[]string `json:"profiles"`
+	Cameras  *[]string `json:"cameras"`
+	Confirm  *bool     `json:"confirm"`
 }
 
 func str(p *string) string {
@@ -216,7 +235,7 @@ func str(p *string) string {
 func (m *memoryToolArgs) given(names ...string) []string {
 	has := map[string]bool{
 		"text": m.Text != nil, "camera": m.Camera != nil, "name": m.Name != nil, "description": m.Description != nil,
-		"owner": m.Owner != nil, "plate": m.Plate != nil, "event_id": m.EventID != nil, "repeat": m.Repeat != nil,
+		"owner": m.Owner != nil, "plate": m.Plate != nil, "event_id": m.EventID != nil, "frame": m.Frame != nil, "repeat": m.Repeat != nil,
 		"profiles": m.Profiles != nil, "cameras": m.Cameras != nil, "confirm": m.Confirm != nil,
 	}
 	var out []string
@@ -234,7 +253,7 @@ func (m *memoryToolArgs) fits(kind string) error {
 	what := "A note"
 	switch kind {
 	case defs.AIMemoryNote:
-		wrong = m.given("name", "description", "owner", "plate", "event_id", "repeat", "profiles", "cameras", "confirm")
+		wrong = m.given("name", "description", "owner", "plate", "event_id", "frame", "repeat", "profiles", "cameras", "confirm")
 	case defs.AIMemoryPerson:
 		what = "A person"
 		wrong = m.given("camera", "owner", "plate", "repeat", "profiles", "cameras")
@@ -243,7 +262,7 @@ func (m *memoryToolArgs) fits(kind string) error {
 		wrong = m.given("camera", "repeat", "profiles", "cameras")
 	case defs.AIMemoryInstruction:
 		what = "A standing instruction"
-		wrong = m.given("camera", "name", "description", "owner", "plate", "event_id", "confirm")
+		wrong = m.given("camera", "name", "description", "owner", "plate", "event_id", "frame", "confirm")
 	}
 	if len(wrong) > 0 {
 		return fmt.Errorf("%s has no %s. Leave it out.", what, strings.Join(wrong, ", ")) //nolint:revive,staticcheck
@@ -438,6 +457,47 @@ func (t *aiToolbox) memoryEventPictureFor(ctx context.Context, p *store.AIProfil
 	return "", " The event's picture was not kept: " + sentenceOf(err)
 }
 
+// memoryFramePictureFor keeps the frame args.Frame names as a picture
+// of a profile and says, in a sentence for the tool result, how that
+// went. Nothing is said when no frame was given.
+func (t *aiToolbox) memoryFramePictureFor(ctx context.Context, p *store.AIProfile, pictureID string, args *memoryToolArgs, attrs map[string]string) (face, said string) {
+	if args.Frame == nil {
+		return "", ""
+	}
+	f := args.Frame
+	attrs["frame_camera"], attrs["frame_at"] = f.Camera, f.At
+	at, err := parseAtTimestamp(f.At)
+	if err != nil {
+		return "", " The frame was not kept: " + sentenceOf(err)
+	}
+	if _, _, err := t.guardCameraRow(ctx, f.Camera); err != nil {
+		return "", " The frame was not kept: " + sentenceOf(err)
+	}
+	var crop *frames.Rect
+	if len(f.Crop) > 0 {
+		if len(f.Crop) != 4 {
+			return "", " The frame was not kept: crop must be [x, y, width, height]."
+		}
+		crop = &frames.Rect{X: f.Crop[0], Y: f.Crop[1], W: f.Crop[2], H: f.Crop[3]}
+		if !crop.Valid() {
+			return "", " The frame was not kept: crop must lie inside the picture, every value from 0 to 1."
+		}
+	}
+	pic, err := t.api.memoryFootagePicture(ctx, t.memoryBy(), p.ID, pictureID, f.Camera, at, crop)
+	if err != nil {
+		return "", " The frame was not kept: " + sentenceOf(err)
+	}
+	switch pic.FaceState {
+	case defs.AIPictureFaceOK:
+		return pic.FaceState, " The frame was kept, and the face in it is on file."
+	case defs.AIPictureFacePending:
+		return pic.FaceState, " The frame was kept; face recognition is not running, so the face will be read later."
+	case defs.AIPictureFaceNone:
+		return pic.FaceState, " The frame was kept. No face was found in it, so it helps you know them by their looks and not face recognition."
+	}
+	return pic.FaceState, " The frame was kept."
+}
+
 func toolRemember(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
 	var args memoryToolArgs
 	if err := decodeToolInput(in, &args); err != nil {
@@ -527,6 +587,9 @@ func toolRemember(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 		if eventID := strings.TrimSpace(str(args.EventID)); eventID != "" {
 			attrs["event_id"] = eventID
 			face, said := t.memoryEventPictureFor(ctx, p, memoryCallPictureID(p.ID), eventID)
+			out.Face, out.Said = face, out.Said+said
+		} else if args.Frame != nil {
+			face, said := t.memoryFramePictureFor(ctx, p, memoryCallPictureID(p.ID), &args, attrs)
 			out.Face, out.Said = face, out.Said+said
 		} else if p.Kind == defs.AIMemoryPerson && p.Trust != defs.AITrustSuggested {
 			out.Said += " They have no picture yet, so they cannot be recognised by face; the owner can add one in Assistant, Memory."
@@ -646,11 +709,14 @@ func toolUpdateMemory(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 		eventID := strings.TrimSpace(str(args.EventID))
 		confirm := args.Confirm != nil && *args.Confirm
 		fields := patch.Name != nil || patch.Description != nil || patch.Notes != nil || patch.Plate != nil || patch.OwnerID != nil
-		if !fields && eventID == "" && !confirm {
+		if eventID != "" && args.Frame != nil {
+			return ai.ToolResult{}, attrs, errors.New("give event_id or frame, not both; call again for the other")
+		}
+		if !fields && eventID == "" && args.Frame == nil && !confirm {
 			return ai.ToolResult{}, attrs, errors.New("say what to change")
 		}
 		was := p.Trust
-		if by.onItsOwn() && (confirm || (eventID != "" && was != defs.AITrustSuggested)) {
+		if by.onItsOwn() && (confirm || ((eventID != "" || args.Frame != nil) && was != defs.AITrustSuggested)) {
 			// Refused before anything is changed.
 			return ai.ToolResult{}, attrs, memoryRefused(attrs, errMemoryOnlyAPerson)
 		}
@@ -674,6 +740,10 @@ func toolUpdateMemory(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 		if eventID != "" {
 			attrs["event_id"] = eventID
 			face, said := t.memoryEventPictureFor(ctx, p, memoryCallID(ctx), eventID)
+			out.Face, out.Said = face, strings.TrimSpace(out.Said+said)
+		}
+		if args.Frame != nil {
+			face, said := t.memoryFramePictureFor(ctx, p, memoryCallID(ctx), &args, attrs)
 			out.Face, out.Said = face, strings.TrimSpace(out.Said+said)
 		}
 		return memorySavedResult(out, "Changed "+p.Name), attrs, nil

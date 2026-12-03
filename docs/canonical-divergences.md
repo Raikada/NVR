@@ -1786,6 +1786,9 @@ a profile, and a sighting count.
   and `ai.tool.called`: `list_models`, `install_model`,
   `remove_model`, `merge_profiles`, and `ask_owner` (never in a
   chat).
+- `AIProfilePicture.source` gains `footage` (ADR 0001 decision 25):
+  a frame the assistant chose from recorded footage with the `frame`
+  field of `remember` / `update_memory`.
 - `AIApproval.action` gains `set_retention` (ADR 0001 decision 24):
   the assistant asks to keep a recording policy's footage for fewer
   days. `model.name` carries the whole question and `model.effects`

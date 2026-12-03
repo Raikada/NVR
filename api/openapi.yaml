@@ -3907,7 +3907,7 @@ components:
         profile_id: { type: string }
         width: { type: integer }
         height: { type: integer }
-        source: { type: string, enum: [upload, event], description: '`event`: taken from an event''s picture.' }
+        source: { type: string, enum: [upload, event, footage], description: '`event`: taken from an event''s picture. `footage`: a frame the assistant chose from recorded footage.' }
         event_id: { type: string, description: 'The event it was taken from, when `source` is `event`.' }
         face:
           type: string
