@@ -61,7 +61,7 @@ type Config struct {
 type Ready struct {
 	Version int    `json:"version"`
 	Input   [2]int `json:"input"`  // width, height the model is run at
-	Layout  string `json:"layout"` // "rows6" or "yolo"
+	Layout  string `json:"layout"` // "rows6", "yolo" or "scores_boxes"
 }
 
 // Open starts a camera.

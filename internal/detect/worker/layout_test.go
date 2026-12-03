@@ -305,3 +305,102 @@ func TestLetterboxFill(t *testing.T) {
 		}
 	}
 }
+
+func TestLayoutOfOutputsScoresBoxes(t *testing.T) {
+	// The shapes of YOLO26n as published for Transformers.js.
+	l, err := layoutOfOutputs([][]int64{{-1, 300, 80}, {-1, 300, 4}}, 80)
+	if err != nil || l != (layout{name: layoutScoresBoxes, scores: 0, boxes: 1}) {
+		t.Fatalf("got %+v, %v", l, err)
+	}
+	// The other way round, and with an output that is not read.
+	l, err = layoutOfOutputs([][]int64{nil, {1, 300, 4}, {1, 300, 80}}, 80)
+	if err != nil || l != (layout{name: layoutScoresBoxes, scores: 2, boxes: 1}) {
+		t.Fatalf("got %+v, %v", l, err)
+	}
+	if got := l.outputs(); len(got) != 2 || got[0] != 2 || got[1] != 1 {
+		t.Fatalf("outputs() = %v", got)
+	}
+	// A first output that is read on its own wins.
+	l, err = layoutOfOutputs([][]int64{{1, 300, 6}, {1, 300, 4}}, 80)
+	if err != nil || l.name != layoutRows6 || len(l.outputs()) != 1 {
+		t.Fatalf("got %+v, %v", l, err)
+	}
+	for _, outs := range [][][]int64{
+		{{-1, 300, 80}},               // no boxes
+		{{-1, 300, 80}, {-1, 100, 4}}, // not the same boxes
+		{{-1, 300, 81}, {-1, 300, 4}}, // not the labels
+		{{2, 300, 80}, {2, 300, 4}},   // more than one picture
+		{},
+	} {
+		_, err := layoutOfOutputs(outs, 80)
+		if err == nil || !strings.HasSuffix(err.Error(), ") is not a layout the recorder reads.") {
+			t.Errorf("layoutOfOutputs(%v): %v", outs, err)
+		}
+	}
+	_, err = layoutOfOutputs([][]int64{{-1, 300, 80}}, 80)
+	if err.Error() != "This model's output ([-1 300 80]) is not a layout the recorder reads." {
+		t.Fatalf("the sentence is %q", err)
+	}
+}
+
+func TestDecodeScoresBoxes(t *testing.T) {
+	// A 640x480 picture in a 640x640 input: bars of 80 above and below.
+	lb := fit(640, 480, 640, 640)
+	nan := float32(math.NaN())
+	scores := []float32{
+		-9, 2, // car, sigmoid(2) = 0.88
+		3, -9, // person, sigmoid(3) = 0.95
+		-1, -2, // best is sigmoid(-1) = 0.27: under minScore
+		nan, nan, // not numbers
+		4, 5, // inside the top bar only: no box
+	}
+	boxes := []float32{
+		0.5, 0.5, 0.25, 0.25, // the middle
+		0.25, 0.5, 0.5, 1, // taller than the picture: clipped
+		0.5, 0.5, 0.1, 0.1,
+		0.5, 0.5, 0.1, 0.1,
+		0.5, 0.05, 0.1, 0.05,
+	}
+	dets, err := decodeScoresBoxes(scores, []int64{1, 5, 2}, boxes, []int64{1, 5, 4}, twoLabels, lb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dets) != 2 {
+		t.Fatalf("got %d detections: %+v", len(dets), dets)
+	}
+	near := func(a, b float32) bool { return math.Abs(float64(a-b)) < 1e-3 }
+	p, c := dets[0], dets[1]
+	if p.Label != twoLabels[0] || !near(p.Score, 0.9526) ||
+		!near(p.Box[0], 0) || !near(p.Box[1], 0) || !near(p.Box[2], 0.5) || !near(p.Box[3], 1) {
+		t.Errorf("first: %+v", p)
+	}
+	// cx 320, cy 320, 160 wide and high in the input; the picture is
+	// rows 80..560, so y runs from (240-80)/480 for 160/480.
+	if c.Label != twoLabels[1] || !near(c.Score, 0.8808) ||
+		!near(c.Box[0], 0.375) || !near(c.Box[1], 1.0/3) || !near(c.Box[2], 0.25) || !near(c.Box[3], 1.0/3) {
+		t.Errorf("second: %+v", c)
+	}
+
+	// No more than maxDetections, best first.
+	var ms, mb []float32
+	for i := 0; i < 80; i++ {
+		ms = append(ms, float32(i)/10, -9)
+		mb = append(mb, 0.5, 0.5, 0.2, 0.2)
+	}
+	dets, err = decodeScoresBoxes(ms, []int64{1, 80, 2}, mb, []int64{1, 80, 4}, twoLabels, lb)
+	if err != nil || len(dets) != maxDetections || dets[0].Score < dets[1].Score {
+		t.Fatalf("got %d, %v", len(dets), err)
+	}
+
+	for _, bad := range []struct{ sd, bd []int64 }{
+		{[]int64{1, 5, 3}, []int64{1, 5, 4}},
+		{[]int64{1, 5, 2}, []int64{1, 4, 4}},
+		{[]int64{1, 5, 2}, []int64{1, 5, 5}},
+		{[]int64{5, 2}, []int64{1, 5, 4}},
+		{[]int64{1, 6, 2}, []int64{1, 6, 4}}, // more boxes than values
+	} {
+		if _, err := decodeScoresBoxes(scores, bad.sd, boxes, bad.bd, twoLabels, lb); err == nil {
+			t.Errorf("%v and %v were accepted", bad.sd, bad.bd)
+		}
+	}
+}

@@ -16,6 +16,8 @@ import (
 type detector struct {
 	session *ort.DynamicAdvancedSession
 	input   *ort.Tensor[float32]
+	// outputs is how many of the model's outputs are asked for.
+	outputs int
 	labels  []string
 	inW     int
 	inH     int
@@ -79,7 +81,7 @@ func openDetector(cfg proto.Config) (_ *detector, err error) {
 	if len(ins) == 0 || len(outs) == 0 {
 		return nil, errors.New("The detection model has no input or no output.") //nolint:revive,staticcheck
 	}
-	in, out := ins[0], outs[0]
+	in := ins[0]
 
 	d := &detector{labels: cfg.Labels}
 	// Input: float32 [1,3,H,W]. H and W come from the model when it
@@ -100,15 +102,28 @@ func openDetector(cfg proto.Config) (_ *detector, err error) {
 		return nil, fmt.Errorf("This model's input size (%dx%d) is not one the recorder can use.", d.inW, d.inH) //nolint:revive,staticcheck
 	}
 
-	if out.OrtValueType != ort.ONNXTypeTensor || out.DataType != ort.TensorElementDataTypeFloat {
-		return nil, fmt.Errorf("This model's output (%v) is not a layout the recorder reads.", []int64(out.Dimensions)) //nolint:revive,staticcheck
+	// Outputs that are not tensors of floats are not read; their
+	// places are kept so the layout's numbers still name them.
+	shapes := make([][]int64, len(outs))
+	for i, o := range outs {
+		if o.OrtValueType == ort.ONNXTypeTensor && o.DataType == ort.TensorElementDataTypeFloat {
+			shapes[i] = []int64(o.Dimensions)
+		}
 	}
-	d.layout, err = layoutOf([]int64(out.Dimensions), len(cfg.Labels))
+	if shapes[0] == nil {
+		return nil, fmt.Errorf("This model's output (%v) is not a layout the recorder reads.", []int64(outs[0].Dimensions)) //nolint:revive,staticcheck
+	}
+	d.layout, err = layoutOfOutputs(shapes, len(cfg.Labels))
 	if err != nil {
 		return nil, err
 	}
+	var names []string
+	for _, i := range d.layout.outputs() {
+		names = append(names, outs[i].Name)
+	}
+	d.outputs = len(names)
 
-	d.session, err = ort.NewDynamicAdvancedSession(cfg.Model, []string{in.Name}, []string{out.Name}, opts)
+	d.session, err = ort.NewDynamicAdvancedSession(cfg.Model, []string{in.Name}, names, opts)
 	if err != nil {
 		return nil, fmt.Errorf("The detection model could not be opened: %v.", err) //nolint:revive,staticcheck
 	}
@@ -136,18 +151,33 @@ func (d *detector) close() {
 func (d *detector) run(rgb []byte, stride int, lb letterbox) ([]proto.Detection, time.Duration, error) {
 	lb.fill(d.input.GetData(), rgb, stride)
 
-	outputs := []ort.Value{nil}
+	outputs := make([]ort.Value, d.outputs)
 	start := time.Now()
 	if err := d.session.Run([]ort.Value{d.input}, outputs); err != nil {
 		return nil, 0, fmt.Errorf("running the model: %w", err)
 	}
 	took := time.Since(start)
-	defer outputs[0].Destroy() //nolint:errcheck
+	defer func() {
+		for _, o := range outputs {
+			if o != nil {
+				_ = o.Destroy()
+			}
+		}
+	}()
 
-	t, ok := outputs[0].(*ort.Tensor[float32])
-	if !ok {
-		return nil, took, errors.New("the model's output is not a tensor of floats")
+	ts := make([]*ort.Tensor[float32], len(outputs))
+	for i, o := range outputs {
+		t, ok := o.(*ort.Tensor[float32])
+		if !ok {
+			return nil, took, errors.New("the model's output is not a tensor of floats")
+		}
+		ts[i] = t
 	}
-	dets, err := decode(d.layout, t.GetData(), []int64(t.GetShape()), d.labels, lb)
+	if d.layout.name == layoutScoresBoxes {
+		dets, err := decodeScoresBoxes(ts[0].GetData(), []int64(ts[0].GetShape()),
+			ts[1].GetData(), []int64(ts[1].GetShape()), d.labels, lb)
+		return dets, took, err
+	}
+	dets, err := decode(d.layout, ts[0].GetData(), []int64(ts[0].GetShape()), d.labels, lb)
 	return dets, took, err
 }

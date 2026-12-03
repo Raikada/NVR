@@ -2,6 +2,7 @@ package worker
 
 import (
 	"fmt"
+	"math"
 	"sort"
 
 	"github.com/bluenviron/mediamtx/internal/detect/proto"
@@ -22,17 +23,72 @@ const (
 
 // Names of the output layouts, as sent in proto.Ready.
 const (
-	layoutRows6 = "rows6"
-	layoutYolo  = "yolo"
+	layoutRows6       = "rows6"
+	layoutYolo        = "yolo"
+	layoutScoresBoxes = "scores_boxes"
 )
 
-// layout is how a model's first output is read.
+// layout is how a model's output is read.
 type layout struct {
-	// name is layoutRows6 or layoutYolo.
+	// name is layoutRows6, layoutYolo or layoutScoresBoxes.
 	name string
 	// transposed (yolo only) is true for [1,N,4+C] in place of
 	// [1,4+C,N].
 	transposed bool
+	// scores and boxes (scores_boxes only) are which of the model's
+	// outputs hold the class scores and the boxes. For the other
+	// layouts both are zero: the first output is read.
+	scores, boxes int
+}
+
+// outputs says which of the model's outputs the layout reads, in the
+// order decodeOutputs takes them.
+func (l layout) outputs() []int {
+	if l.name == layoutScoresBoxes {
+		return []int{l.scores, l.boxes}
+	}
+	return []int{0}
+}
+
+// layoutOfOutputs decides the layout from the shapes of all of a
+// model's outputs. The first output alone is tried first (layoutOf).
+// Failing that, a pair of outputs is looked for:
+//
+//	scores_boxes: [1,N,C] with C labels, one score per class before
+//	       the sigmoid, and [1,N,4], cx,cy,w,h as fractions of the
+//	       input (YOLO26 as published for Transformers.js, RT-DETR).
+//	       Nothing overlaps, so nothing is filtered.
+//
+// The error names the first output's shape, as layoutOf does.
+func layoutOfOutputs(outs [][]int64, classes int) (layout, error) {
+	if len(outs) == 0 {
+		return layout{}, fmt.Errorf("This model's output (%v) is not a layout the recorder reads.", []int64(nil)) //nolint:revive,staticcheck
+	}
+	l, err := layoutOf(outs[0], classes)
+	if err == nil {
+		return l, nil
+	}
+	scores, boxes := -1, -1
+	for i, d := range outs {
+		if len(d) != 3 || d[0] > 1 {
+			continue
+		}
+		switch {
+		case boxes < 0 && d[2] == 4:
+			boxes = i
+		case scores < 0 && classes > 0 && d[2] == int64(classes):
+			scores = i
+		}
+	}
+	if scores >= 0 && boxes >= 0 {
+		sn, bn := outs[scores][1], outs[boxes][1]
+		// The two must describe the same boxes, where the model says
+		// how many there are.
+		if sn <= 0 || bn <= 0 || sn == bn {
+			return layout{name: layoutScoresBoxes, scores: scores, boxes: boxes}, nil
+		}
+	}
+	return layout{}, err
 }
 
 // layoutOf decides the layout from the shape of the first output and
@@ -205,8 +261,56 @@ func decode(l layout, data []float32, dims []int64, labels []string, lb letterbo
 		return nil, fmt.Errorf("unknown layout %q", l.name)
 	}
 
+	return finish(cands, l.name == layoutYolo, labels, lb), nil
+}
+
+// decodeScoresBoxes reads the two outputs of layout scores_boxes:
+// scores is [1,N,C], one value per class that a sigmoid turns into a
+// score, and boxes is [1,N,4], cx,cy,w,h as fractions of the model's
+// input. The best class of each box is kept.
+func decodeScoresBoxes(
+	scores []float32, sdims []int64, boxes []float32, bdims []int64, labels []string, lb letterbox,
+) ([]proto.Detection, error) {
+	classes := len(labels)
+	if len(sdims) != 3 || len(bdims) != 3 || classes == 0 ||
+		int(sdims[2]) != classes || bdims[2] != 4 || sdims[1] != bdims[1] || sdims[1] < 0 {
+		return nil, fmt.Errorf("the model's outputs have shapes %v and %v, want [1,N,%d] and [1,N,4]", sdims, bdims, classes)
+	}
+	n := int(sdims[1])
+	if len(scores) < n*classes || len(boxes) < n*4 {
+		return nil, fmt.Errorf("the model's outputs have shapes %v and %v but %d and %d values", sdims, bdims, len(scores), len(boxes))
+	}
+	// A score of minScore is this value before the sigmoid, so the
+	// sigmoid is only worked out for what is kept.
+	floor := float32(math.Log(minScore / (1 - minScore)))
+	var cands []candidate
+	for i := 0; i < n; i++ {
+		row := scores[i*classes : (i+1)*classes]
+		best, class := float32(0), -1
+		for c, v := range row {
+			// A value that is not a number fails this.
+			if v >= floor && (class < 0 || v > best) {
+				best, class = v, c
+			}
+		}
+		if class < 0 {
+			continue
+		}
+		b := boxes[i*4 : i*4+4]
+		cx, cy := b[0]*float32(lb.inW), b[1]*float32(lb.inH)
+		w, h := b[2]*float32(lb.inW), b[3]*float32(lb.inH)
+		score := float32(1 / (1 + math.Exp(-float64(best))))
+		cands = append(cands, candidate{cx - w/2, cy - h/2, cx + w/2, cy + h/2, score, class})
+	}
+	return finish(cands, false, labels, lb), nil
+}
+
+// finish sorts candidates best first, drops overlapping ones when
+// asked, keeps the maxDetections best and maps their boxes back
+// through the letterbox.
+func finish(cands []candidate, overlaps bool, labels []string, lb letterbox) []proto.Detection {
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].score > cands[j].score })
-	if l.name == layoutYolo {
+	if overlaps {
 		cands = dropOverlaps(cands)
 	}
 
@@ -221,7 +325,7 @@ func decode(l layout, data []float32, dims []int64, labels []string, lb letterbo
 		}
 		out = append(out, proto.Detection{Label: labels[c.class], Score: c.score, Box: b})
 	}
-	return out, nil
+	return out
 }
 
 // dropOverlaps keeps, of boxes of one class that overlap by
