@@ -83,8 +83,28 @@ var speakTool = aiTool{
 		},
 		Required: []string{"camera", "text"},
 	},
-	perm: rbac.PermCameraTalk,
-	run:  toolSpeak,
+	perm:         rbac.PermCameraTalk,
+	run:          toolSpeak,
+	acts:         true,
+	afterRestart: speakAfterRestart,
+}
+
+// speakAfterRestart is the rule for a speak call that had started and
+// has no result: nobody knows how much of the sentence was heard, and
+// it is never said again because of a cut. Nothing is sent to a
+// loudspeaker here.
+func speakAfterRestart(ctx context.Context, t *aiToolbox, c *store.AIToolCall) aiSettled {
+	var args struct{ Camera, Text string }
+	name := "a camera"
+	if decodeToolInput(json.RawMessage(c.InputJSON), &args) == nil {
+		name, _ = t.guardCutCamera(ctx, args.Camera)
+	}
+	return aiSettled{
+		Text: "This was being said through " + name + " when the assistant's turn was cut off. " +
+			"It may have been heard in full, in part, or not at all. Do not say it again because of the cut. " +
+			"If something still needs saying, look first.",
+		Outcome: store.AICallUnknown,
+	}
 }
 
 // speechVoice turns text into 16-bit mono samples; tts.Voice behind

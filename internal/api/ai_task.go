@@ -19,6 +19,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/rbac"
+	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 const (
@@ -74,7 +75,38 @@ type aiTaskSpec struct {
 	OnEvent func(defs.AIChatEvent)
 	// ExtraAudit is added to the ai.session.started entry.
 	ExtraAudit map[string]string
+
+	// Kind is the kind of conversation in the journal (store.AIConv*);
+	// empty means store.AIConvJob: a turn nobody continues.
+	Kind string
+	// JobKey finds the conversation again after a stop: the case id of an
+	// investigation, the event id of a guard turn.
+	JobKey string
+	// Subjects is stored with the conversation for the caller to read
+	// after a stop: the incident ids of an investigation, comma-separated.
+	Subjects string
+	// Role is the role the tools are checked against; empty means aiServiceRole.
+	Role rbac.Role
+	// ParentID is the conversation that started a helper.
+	ParentID string
+	// MaxRounds limits the tool rounds; 0 means ai.MaxToolRounds.
+	MaxRounds int
+	// Lead is put in front of Brief, after the time line.
+	Lead string
+	// SourceIP is recorded on the turn's audit entries.
+	SourceIP string
+	// ResumeID continues the stored conversation with this id instead of
+	// opening one: no message is sent; the model goes on from the journal.
+	// ExtraAudit["reason"] says why it is continued (restart or retry).
+	ResumeID string
+	// Keep leaves the conversation stored when its turn ended or failed
+	// with a temporary provider failure, for the caller to finish
+	// (aiFinishTask) or to continue (ResumeID).
+	Keep bool
 }
+
+// errAIResumeGone: ResumeID names a conversation that cannot be continued.
+var errAIResumeGone = errors.New("the conversation to continue is gone")
 
 // aiTaskResult is how a headless turn went.
 type aiTaskResult struct {
@@ -93,6 +125,72 @@ type aiTaskResult struct {
 	// (too long, too many steps, refusal, cut off, failure); empty when
 	// it did.
 	Stopped string
+	// TurnEnded is the journal's turn_ended: "" when the turn failed.
+	TurnEnded string
+	// Resumable: the turn failed with a temporary provider failure, Keep
+	// was set, and the conversation is stored; SessionID is the id to resume.
+	Resumable bool
+	// kept is the session of a conversation Keep left stored.
+	kept *aiSession
+}
+
+// aiFinishTask ends a conversation Keep left stored once the caller's
+// own after-work is done: ai.session.ended (why), the row is deleted.
+func (a *API) aiFinishTask(res *aiTaskResult, why string) {
+	if res == nil || res.kept == nil {
+		return
+	}
+	a.endAISessionLocked(res.kept, why)
+	res.kept = nil
+}
+
+// aiResumeSession makes the session of the stored conversation a task
+// continues. It returns errAIResumeGone, before anything runs, when
+// the conversation is not one this task can continue.
+func (a *API) aiResumeSession(
+	ctx context.Context, spec aiTaskSpec, kind, connectionID, system string, tools []aiTool, role rbac.Role, extra map[string]string,
+) (*aiSession, error) {
+	if err := a.aiRecoverOnce(ctx); err != nil {
+		return nil, fmt.Errorf("%w: %v", errAIJournalRead, err)
+	}
+	c, err := a.Store.AIConversations.Get(ctx, spec.ResumeID)
+	if errors.Is(err, store.ErrAIConversationNotFound) {
+		return nil, errAIResumeGone
+	}
+	if err != nil {
+		return nil, err
+	}
+	conn, err := a.aiConnectionFor(ctx, connectionID)
+	if err != nil {
+		return nil, err
+	}
+	if c.Kind != kind || c.State != store.AIConvInterrupted || c.TurnEnded != "" ||
+		c.ConnectionID != conn.ID || c.Model != spec.Model || c.Effort != spec.Effort {
+		return nil, errAIResumeGone
+	}
+	if _, err := a.aiHistory(ctx, c, false); err != nil {
+		if errors.Is(err, errAIBadHistory) {
+			return nil, errAIResumeGone
+		}
+		return nil, err
+	}
+	sess := a.aiSessionOfRow(c, c.ID, system, tools, role, spec.SourceIP)
+	// The newest user message is the one the turn answers.
+	msgs, err := a.Store.AIConversations.Messages(ctx, c.ID, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range msgs {
+		if m.Role == string(ai.RoleUser) {
+			sess.turnSeq = m.Seq
+		}
+	}
+	resumed := map[string]string{"provider": conn.Provider}
+	for k, v := range extra {
+		resumed[k] = v
+	}
+	a.auditAISession(auditActionAISessionResumed, sess, resumed)
+	return sess, nil
 }
 
 // aiTaskReady checks what every headless call needs before it sends
@@ -121,6 +219,9 @@ func (a *API) aiTaskReady(ctx context.Context, task, model, connectionID string)
 // could not start. When the turn started and then failed or was cut
 // short, it returns both: the result says what was used and why it
 // stopped.
+//
+// The turn is journaled like a chat's. Its conversation is removed
+// when the turn is over, unless spec.Keep leaves it for the caller.
 func (a *API) runAITask(ctx context.Context, spec aiTaskSpec) (*aiTaskResult, error) {
 	connectionID, err := a.aiTaskReady(ctx, spec.Task, spec.Model, spec.ConnectionID)
 	if err != nil {
@@ -139,9 +240,17 @@ func (a *API) runAITask(ctx context.Context, spec aiTaskSpec) (*aiTaskResult, er
 			tools = caseChatTools
 		}
 	}
+	kind := spec.Kind
+	if kind == "" {
+		kind = store.AIConvJob
+	}
+	role := spec.Role
+	if role == "" {
+		role = aiServiceRole
+	}
 	call := &aiChatCall{
 		userID:   spec.OnBehalfOf,
-		role:     aiServiceRole,
+		role:     role,
 		settings: aiSettings{ConnectionID: connectionID, Model: spec.Model, Effort: spec.Effort},
 	}
 	extra := map[string]string{}
@@ -151,10 +260,16 @@ func (a *API) runAITask(ctx context.Context, spec aiTaskSpec) (*aiTaskResult, er
 	if spec.CaseID != "" {
 		extra["case_id"] = spec.CaseID
 	}
-	sess, err := a.openAISession(ctx, call.settings, call.userID, call.role, aiSessionSpec{
-		system: system, tools: tools, caseID: spec.CaseID, extraAudit: extra,
-		task: spec.Task, correlationID: spec.CorrelationID, actorName: spec.ActorName,
-	})
+	var sess *aiSession
+	if spec.ResumeID != "" {
+		sess, err = a.aiResumeSession(ctx, spec, kind, connectionID, system, tools, role, extra)
+	} else {
+		sess, err = a.openAISession(ctx, call.settings, call.userID, call.role, aiSessionSpec{
+			system: system, tools: tools, caseID: spec.CaseID, extraAudit: extra,
+			task: spec.Task, correlationID: spec.CorrelationID, actorName: spec.ActorName,
+			sourceIP: spec.SourceIP, kind: kind, jobKey: spec.JobKey, subjects: spec.Subjects, parentID: spec.ParentID,
+		})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -162,19 +277,54 @@ func (a *API) runAITask(ctx context.Context, spec aiTaskSpec) (*aiTaskResult, er
 	if timeout <= 0 {
 		timeout = aiChatTimeout
 	}
-	out := a.runAITurnCore(ctx, aiTurn{
-		sess: sess, call: call, question: spec.Brief, images: spec.Images,
-		onEvent: spec.OnEvent, timeout: timeout, endNow: true,
-	}, nil)
-	if !out.sessionEnded {
-		// One turn is the whole conversation.
-		a.endAISessionLocked(sess, "done")
+	// The conversation is ended here or left to the caller, so the
+	// turn never sets it idle itself.
+	turn := aiTurn{
+		sess: sess, call: call, onEvent: spec.OnEvent, timeout: timeout, endNow: true,
+		maxRounds: spec.MaxRounds, settleLater: true,
+	}
+	if spec.ResumeID != "" {
+		turn.resume = true
+	} else {
+		turn.lead, turn.question, turn.images = spec.Lead, spec.Brief, spec.Images
+	}
+	out := a.runAITurnCore(ctx, turn, nil)
+	if errors.Is(out.err, errAIResumeGone) {
+		// Somebody else took the conversation between the check and the
+		// turn; nothing ran and it is not this task's to end.
+		return nil, errAIResumeGone
 	}
 
 	res := &aiTaskResult{
 		SessionID: sess.id, ActorID: sess.toolbox.actorID, Model: out.model, Text: out.text,
-		Usage: out.usage, ToolCalls: out.toolCalls, Ended: out.ended,
+		Usage: out.usage, ToolCalls: out.toolCalls, Ended: out.ended, TurnEnded: sess.turnEnded,
 	}
+	// A failure is worth another try only when it may pass by itself:
+	// never a timeout, and never once the caller's own context ended.
+	resumable := spec.Keep && out.err != nil && !out.sessionEnded &&
+		errors.Is(out.err, ai.ErrTemporary) &&
+		!errors.Is(out.err, context.DeadlineExceeded) && !errors.Is(out.err, context.Canceled) &&
+		ctx.Err() == nil
+	switch {
+	case out.sessionEnded:
+		// A refusal, or a journal the conversation could not be
+		// rebuilt from: ended in the turn.
+	case resumable:
+		// Left stored and interrupted; the session object is dropped.
+		res.Resumable = true
+	case out.err != nil:
+		a.endAISessionLocked(sess, "error")
+	case spec.Keep:
+		// Left stored with its turn ended, until the caller has done
+		// its own work and calls aiFinishTask.
+		res.kept = sess
+	case out.ended == ai.EndedSteps:
+		a.endAISessionLocked(sess, "steps")
+	default:
+		// One turn is the whole conversation.
+		a.endAISessionLocked(sess, "done")
+	}
+
 	if res.Model == "" {
 		res.Model = spec.Model
 	}
@@ -282,7 +432,7 @@ func (a *API) runAIStructured(ctx context.Context, spec aiStructuredSpec) (*aiSt
 		model = spec.Model
 	}
 	// What was consumed goes on the audit entry that ends the session.
-	sess.usage = got.Usage
+	sess.addUsage(got.Usage)
 	why := "done"
 	switch {
 	case errors.Is(callErr, ai.ErrRefused):

@@ -331,7 +331,9 @@ func TestGuardToolsAreTheLastFiveTools(t *testing.T) {
 	require.Subset(t, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"})
 	// The read tools were not changed by joining the lists.
 	require.Equal(t, "list_cameras", aiTools[0].def.Name)
-	require.Len(t, aiTools, len(aiReadTools)+len(guardTools))
+	// delegate stands between the tools that read and the guard tools.
+	require.Len(t, aiTools, len(aiReadTools)+1+len(guardTools))
+	require.Equal(t, aiDelegateToolName, aiTools[len(aiReadTools)].def.Name)
 
 	// speak is the one tool that makes a sound with words, and the
 	// prompt says how to use it.

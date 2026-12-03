@@ -33,6 +33,10 @@ func TestAIModelFor(t *testing.T) {
 		{aiPurposeNotification, "medium"},
 		// The one fixed effort: a description of footage is quick.
 		{aiPurposeFootage, "low"},
+		// The notes of a long conversation and a helper are given the
+		// conversation's own model and effort, never a fixed one.
+		{aiPurposeSummary, "medium"},
+		{aiPurposeHelper, "medium"},
 		// A purpose nobody listed still gets the card's model.
 		{aiPurpose("something new"), "medium"},
 	} {
@@ -47,6 +51,12 @@ func TestAIModelFor(t *testing.T) {
 	model, effort := aiModelFor(aiPurposeTriage, aiSettings{Effort: "high"})
 	require.Empty(t, model)
 	require.Equal(t, "high", effort)
+	// An empty effort stays empty: the provider's own default.
+	for _, purpose := range []aiPurpose{aiPurposeSummary, aiPurposeHelper} {
+		model, effort = aiModelFor(purpose, aiSettings{Model: "chosen-model"})
+		require.Equal(t, "chosen-model", model)
+		require.Empty(t, effort)
+	}
 }
 
 // oneModel records the model and effort of every conversation that is

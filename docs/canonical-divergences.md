@@ -1499,3 +1499,64 @@ All additive on the wire and recorder-local; see ADR 0001 decisions
   when it is the recorder's own, and the events and subscriptions of
   that type. Nothing is backfilled.
 - No new endpoint, setting, Go module or npm package.
+
+### D36. The assistant's journal: recovery, compaction, helpers
+
+All additive on the wire and recorder-local; see ADR 0001 decision 20.
+
+- **The life of a `session_id` has changed.** A conversation of
+  `POST /v1/ai/chat` used to live in memory and end on any error, on
+  `steps`, when the request was stopped and on a restart. It is now
+  written down on the recorder (text only) and survives all four: the
+  next message with the same `session_id` continues it. It ends after
+  two hours idle, when the user's role or the assistant's connection,
+  model or effort changed, on a refusal, or when it cannot be
+  rebuilt; 404 then, as before. `POST /v1/cases/{id}/chat` follows
+  the same rule per case and user. Both gain a 500 answer for a
+  stored conversation that could not be read from the database; the
+  conversation is kept.
+- `AIChatEvent` gains the type `compacted` (older parts of the
+  conversation were replaced by a summary; `message` says so) and the
+  optional field `resumable` (the conversation is kept and the next
+  message continues it; on every `session` event, on an `error` after
+  which it was kept, and on `done` with `steps`). A recorder that
+  does not send `resumable` behaves as before, and a client that
+  ignores it only starts a new conversation where it need not.
+- `CaseMessagePart` gains `note`: a line from the recorder between
+  the parts of a saved answer. A part has exactly one of `text`,
+  `tool`, `note`. A saved answer that a restart cut off carries the
+  error "The assistant's answer was cut off before it finished. Ask
+  it to continue." A saved answer's id is now the conversation id,
+  a colon and the turn number, not a random UUID.
+- New audit actions, all with actor kind `ai`:
+  `ai.session.interrupted` (`reason`: `restart`, `stopped`, `failed`,
+  `stuck`; `calls_unknown`, `calls_not_run`), `ai.session.resumed`
+  (`reason`: `restart`, `retry`; in place of `ai.session.started`
+  when an automatic investigation is carried on) and
+  `ai.session.compacted` (`reason`: `size`, `pictures`, `too_long`;
+  `messages`, `kept_messages`, `trimmed`). New attribute
+  `after_restart` (`done`, `not_done`, `unknown`, `cut_off`) on
+  `ai.tool.called`, and `after_restart: done` on an `ai.case.*` entry
+  written when a cut-off call is found to have happened.
+  `ai.session.ended` has four new reasons, given when a stored
+  conversation is ended without a turn: `restart`, `stuck`,
+  `abandoned` and `superseded`; and a conversation dropped because
+  its connection changed now gets an `ai.session.ended` entry
+  (`connection_changed`) where it used to get none. The
+  `ai.tool.called` entry of a `delegate` call carries `label`,
+  `helper`, `steps` and `frames`.
+- New tool name `delegate` in `AIChatEvent.tool.name` and in
+  `ai.tool.called`, and the new AI task `helper`: actor id
+  `helper:<model>`, with `parent` (the asking session) and `label` on
+  its `ai.session.started`. A helper is another run of the same
+  model that can only look.
+- Migration 0040 adds three tables, `ai_conversations`, `ai_messages`
+  and `ai_tool_calls`. They hold working state: a conversation's text
+  and tool calls while it lasts, deleted when it ends. No pictures
+  and no keys; none of Claude's reasoning, but for an
+  OpenAI-compatible server the reasoning text it wants sent back
+  with a tool round. Nothing serves them over the API and they
+  have no canonical counterpart; whether the platform wants a
+  conversation entity at all is a platform decision. Going down drops
+  them. Nothing is backfilled.
+- No new endpoint, permission, setting, Go module or npm package.

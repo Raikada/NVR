@@ -1346,7 +1346,7 @@ func (p *Core) createResources(initial bool) error {
 		// second set beside them.
 		loopCtx, loopCancel := context.WithCancel(p.fndCtx)
 		var loops sync.WaitGroup
-		loops.Add(2)
+		loops.Add(3)
 		// Switches off what the assistant switched on at a camera, and
 		// sends back a camera it turned, also after a restart.
 		go func() {
@@ -1358,6 +1358,12 @@ func (p *Core) createResources(initial bool) error {
 		go func() {
 			defer loops.Done()
 			i.RunAutoUpkeep(loopCtx)
+		}()
+		// Settles the assistant's conversations the last stop cut off,
+		// and keeps their journal small.
+		go func() {
+			defer loops.Done()
+			i.RunAIJournal(loopCtx)
 		}()
 		// Writes a short description of footage that had something in
 		// it, while the AI assistant is on.

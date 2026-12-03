@@ -271,11 +271,14 @@ type CaseMessage struct {
 	CreatedAt time.Time         `json:"created_at"`
 }
 
-// CaseMessagePart is a run of text or one tool call (without its
-// thumbnails).
+// CaseMessagePart is a run of text, one tool call (without its
+// thumbnails) or a note. A part has exactly one of Text, Tool, Note.
 type CaseMessagePart struct {
 	Text string      `json:"text,omitempty"`
 	Tool *AIChatTool `json:"tool,omitempty"`
+	// Note is a line from the recorder shown between the parts of an
+	// answer (older parts of the conversation were summarised).
+	Note string `json:"note,omitempty"`
 }
 
 // CaseMessageList is the reply of GET /v1/cases/{id}/messages, oldest

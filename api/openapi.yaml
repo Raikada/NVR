@@ -271,6 +271,51 @@ tags:
       and so is a conversation that has grown too long for the model.
       In a chat these arrive as an `error` event.
 
+      A conversation is written down on the recorder step by step
+      while it lasts, as text only: no pictures, and none of Claude's
+      reasoning. (An OpenAI-compatible server may demand the reasoning
+      text of a reply that asked for tools back with the next request;
+      that text is kept with the reply for as long as the conversation
+      lasts.) So it survives a turn that failed or was
+      stopped, and a restart of the recorder. The written copy is
+      deleted when the conversation ends; it is not served by any
+      endpoint. A tool call that was running when the turn was cut
+      off is never run again by the recorder: it is given a result
+      that says what is known, and logged as `ai.tool.called` with
+      `after_restart` (`done`, `not_done`, `unknown` or `cut_off`).
+      `ai.session.ended` has these reasons for a written conversation
+      that is ended without a turn: `restart` and `stuck` (a turn
+      after an urgent notification, a helper or a one-off job that
+      was cut off; none of them is continued), `abandoned` (not
+      taken up again), `superseded` (an automatic investigation that
+      was started afresh instead of being carried on), `idle`, and
+      `connection_changed` (the assistant's connection was changed
+      or removed while the conversation was not answering).
+      Three more audit actions belong to this:
+      `ai.session.interrupted` (`reason`: `restart`, `stopped`,
+      `failed` or `stuck`; `calls_unknown`, `calls_not_run`),
+      `ai.session.resumed` (`reason`: `restart` or `retry`; written
+      instead of `ai.session.started` when an automatic investigation
+      is carried on) and `ai.session.compacted` (`reason`: `size`,
+      `pictures` or `too_long`; `messages`, `kept_messages`,
+      `trimmed`), written when older parts of a long conversation
+      were replaced by a summary.
+
+      In chat, in a case and in an automatic investigation the
+      assistant also has `delegate {task, label?}`: it gives one
+      looking job to a helper, which is another run of the same model
+      that starts with nothing but the task, has only the tools that
+      look and search, and answers with a written report. A helper
+      cannot act on a camera or add to a case. At most four are
+      started for one question, two run at a time on the whole
+      recorder, and each has three minutes and 12 rounds of tool
+      calls. A task may be 4,000 characters and a report is cut at
+      8,000. A helper's own session is logged with task `helper`
+      (actor id `helper:<model>`) and the attributes `parent` and
+      `label`; the `ai.tool.called` entry of the `delegate` call
+      carries `label`, `helper` (the helper's session), `steps` and
+      `frames`. The person sees one tool event for it.
+
       Besides its reading tools the assistant has five that act on a
       camera, in chat, in a case, in an automatic investigation and
       after an urgent smart notification. No setting switches them
@@ -2674,11 +2719,13 @@ components:
           type: array
           items:
             type: object
+            description: Exactly one of `text`, `tool` and `note` is set.
             properties:
               text: { type: string }
               tool: { type: object, additionalProperties: true, description: 'As `AIChatEvent.tool`, without thumbnails.' }
+              note: { type: string, description: 'A line from the recorder shown between the parts of an answer: older parts of the conversation were summarised to save space.' }
         ended: { type: string }
-        error: { type: string }
+        error: { type: string, description: 'What went wrong, when the answer did not finish. For a turn the recorder restarted under it is "The assistant''s answer was cut off before it finished. Ask it to continue."' }
         created_at: { type: string, format: date-time }
 
     CaseMessageList:
@@ -3214,7 +3261,10 @@ components:
       type: object
       required: [type]
       properties:
-        type: { type: string, enum: [session, text, tool, done, error] }
+        type:
+          type: string
+          enum: [session, text, tool, compacted, done, error]
+          description: '`compacted` means older parts of the conversation were replaced by a summary to save space; `message` says so in a sentence. The answer goes on after it.'
         session_id: { type: string }
         text: { type: string, description: 'The next piece of the answer.' }
         tool:
@@ -3222,7 +3272,7 @@ components:
           required: [id, name, state]
           properties:
             id: { type: string }
-            name: { type: string, description: 'The tool, such as `search_events`, or one of the five that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`.' }
+            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the five that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`.' }
             state: { type: string, enum: [started, finished] }
             summary: { type: string, description: 'What it did, in a few words, such as "Switched the light on at Loading dock for 60 s" or "Loading dock has no siren".' }
             failed: { type: boolean, description: 'Not set when a camera simply lacks the ability asked for.' }
@@ -3233,7 +3283,16 @@ components:
           type: string
           enum: [answered, steps, refused, truncated]
           description: Why the answer stopped, on a `done` event. `steps` means the assistant ran more tools in one answer than it is allowed.
-        message: { type: string, description: 'What went wrong, on an `error` event; a note to show, on a `done` event.' }
+        message: { type: string, description: 'What went wrong, on an `error` event; a note to show, on a `done` event; what was done, on a `compacted` event.' }
+        resumable:
+          type: boolean
+          description: |
+            The conversation with this `session_id` is kept and the
+            next message continues it. Sent on the `session` event of
+            every turn; on an `error` event when the turn failed or
+            was stopped and the conversation was kept; and on a `done`
+            event whose `ended` is `steps`. A recorder that does not
+            send it ends the conversation on an error and on `steps`.
 
     AIIncident:
       type: object
@@ -6570,6 +6629,8 @@ paths:
       summary: Send a message to the assistant inside a case.
       description: |
         Like `POST /v1/ai/chat`, with tools that add clips, snapshots, frame sequences, events, audit excerpts and notes to this case and write its summary. It also has the plain chat's five tools that act on a camera. It cannot remove items, export, change a setting or touch another case. `session_id` is ignored: the conversation belongs to the case and the asking user, and the turn is saved with the case. Needs `case.write`.
+
+        As in the plain chat, the conversation is kept on the recorder as text only and survives a failed or stopped turn and a restart of the recorder; it ends after two hours idle, when the user's role or the assistant's connection, model or effort changed, or on a refusal, and the next message then starts a new one from a description of the case. A turn the recorder restarted under is saved with the case with what had been written and the error "The assistant's answer was cut off before it finished. Ask it to continue." When older parts of a long conversation were summarised, the saved answer has a `note` part at that place.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       requestBody:
@@ -6599,6 +6660,12 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: The case is closed, the assistant is off, has no usable connection or no model, or it is still answering.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: The conversation kept for this case and user could not be read from the recorder's database. It is kept; send the message again.
           content:
             application/json:
               schema:
@@ -7120,23 +7187,48 @@ paths:
         are for administrators. Nothing the assistant has deletes
         footage, changes a setting or exports. Leave `session_id` out
         to start a conversation and send it back to continue one.
-        Conversations are held in memory: one that has sat idle for two
-        hours, or that the recorder restarted under, is gone.
+        The recorder keeps a conversation as text only (no pictures)
+        until it ends, so a `session_id` survives a turn that failed
+        or was stopped and a restart of the recorder. A conversation
+        ends when it has sat idle for two hours, when the user's role
+        or the assistant's connection, model or effort has changed,
+        or when the model refused; its `session_id` answers 404 from
+        then on, and the next message starts a new one.
 
         The answer is `text/event-stream`: each event is one `data:`
         line holding an `AIChatEvent`. Every tool the assistant runs is
         logged as `ai.tool.called` with actor kind `ai` and the asking
-        user; frames it looks at are also logged as viewing. A
-        conversation that ends with `steps` or `refused`, or with an
-        `error` event, is over: its `session_id` answers 404 from then
-        on, and the next message starts a new one.
+        user; frames it looks at are also logged as viewing. After an
+        `error` event, or a `done` event with `steps`, that carries
+        `resumable`, the conversation is kept: the next message with
+        the same `session_id` continues it, and the assistant is told
+        that its last answer was cut off and which tool calls did and
+        did not happen. The same holds when the client stopped the
+        request or lost the connection after a `session` event with
+        `resumable`. A turn that could not start because the
+        recorder's database could not be read or written sends no
+        `session` event, only an `error` event with `resumable`;
+        nothing ran and the conversation is as it was. After a restart of the recorder a chat waits for
+        the next message; nothing is continued by itself. An `error`
+        event without `resumable` means the conversation is over.
+        When a conversation has grown long, older parts are replaced
+        by a summary and a `compacted` event says so, with the
+        message "Older parts of this conversation were summarised to
+        save space." This happens at the start of a turn, and in the
+        middle of one only when the model's provider would otherwise
+        refuse the request. The person's own messages are carried
+        forward word for word.
 
         One answer may take at most 15 minutes and 24 rounds of tool
         calls; neither can be changed. Past the rounds the stream
         closes with `done`, `ended` `steps` and the message "The
         assistant stopped because it took too many steps." Past the
         time it closes with an `error` event whose message is "The
-        assistant stopped because it took too long."
+        assistant stopped because it took too long." Both messages,
+        and every other `error` message of a turn that had started,
+        end with " Send a message to continue." when the conversation
+        was kept; a request the client stopped is recorded as
+        "Stopped. Send a message to continue."
       requestBody:
         required: true
         content:
@@ -7168,6 +7260,16 @@ paths:
             no model ("No model is chosen for the assistant. Choose one
             on the Extensions page."), or is still answering the last
             message.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          description: |
+            The recorder's database could not be read or written: the
+            conversation named by `session_id` could not be read (it is
+            kept; send the message again), or a new conversation could
+            not be opened.
           content:
             application/json:
               schema:

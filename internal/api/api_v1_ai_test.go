@@ -433,14 +433,23 @@ func TestAIChatLooksAtFramesAndIsAudited(t *testing.T) {
 	require.Equal(t, http.StatusOK, code, msg)
 	last = events[len(events)-1]
 	require.Equal(t, "steps", last.Ended)
-	require.Equal(t, "The assistant stopped because it took too many steps.", last.Message)
+	require.Equal(t, "The assistant stopped because it took too many steps. Send a message to continue.", last.Message)
+	require.True(t, last.Resumable, "the conversation is kept after too many steps")
 	require.Equal(t, ai.MaxToolRounds+2, env.provider.steps)
-	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: events[0].SessionID, Message: "more"})
+	// It is kept, with what it used so far, until it ends some other
+	// way: here by sitting idle.
+	stuckID := events[0].SessionID
+	kept := env.api.aiSessions().get(stuckID, "user-1")
+	require.NotNil(t, kept)
+	kept.mu.Lock()
+	kept.lastUsed = time.Now().Add(-aiSessionIdle - time.Minute)
+	kept.mu.Unlock()
+	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: stuckID, Message: "more"})
 	require.Equal(t, http.StatusNotFound, code)
 	var stuck *defs.AuditLogEntry
 	require.Eventually(t, func() bool {
 		for _, e := range auditActions(t)[auditActionAISessionEnded] {
-			if e.Attributes["reason"] == "steps" {
+			if e.CorrelationID == stuckID && e.Attributes["reason"] == "idle" {
 				stuck = &e
 			}
 		}

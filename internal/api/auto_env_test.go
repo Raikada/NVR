@@ -60,6 +60,16 @@ type autoModel struct {
 	hold chan struct{}
 	// triageHold does the same for triage calls.
 	triageHold chan struct{}
+	// fail, when set, is asked before every reply of an investigation;
+	// an error it returns is what the provider answers instead. calls
+	// counts the replies asked for, failed ones too.
+	fail  func(ctx context.Context, inv, step int) error
+	calls int
+	// continued are the conversations that were built from a stored
+	// history and went on from it, by their investigation number: an
+	// investigation continued after a stop or a failure. They count as
+	// investigations and have an empty brief.
+	continued []int
 
 	triageTexts   []string
 	triageImages  [][][]byte
@@ -133,17 +143,36 @@ func (c *autoConv) first(ctx context.Context, text string, images [][]byte, onTe
 			return nil, ctx.Err()
 		}
 	}
-	return c.reply(nil, onText)
+	return c.reply(ctx, nil, onText)
 }
 
-func (c *autoConv) reply(results []ai.ToolResult, onText func(string)) (*ai.Turn, error) {
+func (c *autoConv) reply(ctx context.Context, results []ai.ToolResult, onText func(string)) (*ai.Turn, error) {
 	m := c.m
 	m.mu.Lock()
-	script := m.investigate
+	if c.inv < 0 {
+		// Built from a stored history: an investigation that goes on.
+		c.inv = len(m.briefs)
+		m.briefs = append(m.briefs, "")
+		m.invConfigs = append(m.invConfigs, c.cfg)
+		m.invResults = append(m.invResults, nil)
+		m.continued = append(m.continued, c.inv)
+		m.running++
+		m.maxRunning = max(m.maxRunning, m.running)
+	}
+	script, fail := m.investigate, m.fail
+	m.calls++
 	if results != nil {
 		m.invResults[c.inv] = append(m.invResults[c.inv], results)
 	}
 	m.mu.Unlock()
+	if fail != nil {
+		if err := fail(ctx, c.inv, c.step); err != nil {
+			m.mu.Lock()
+			m.running--
+			m.mu.Unlock()
+			return nil, err
+		}
+	}
 	t := script(c.inv, c.step, results)
 	c.step++
 	if t.Model == "" {
@@ -171,15 +200,15 @@ func (c *autoConv) SendUserImages(ctx context.Context, text string, images [][]b
 	return c.first(ctx, text, images, onText)
 }
 
-func (c *autoConv) SendToolResults(_ context.Context, _ []ai.ToolCall, results []ai.ToolResult, onText func(string)) (*ai.Turn, error) {
+func (c *autoConv) SendToolResults(ctx context.Context, _ []ai.ToolCall, results []ai.ToolResult, onText func(string)) (*ai.Turn, error) {
 	if results == nil {
 		results = []ai.ToolResult{}
 	}
-	return c.reply(results, onText)
+	return c.reply(ctx, results, onText)
 }
 
-func (c *autoConv) Continue(_ context.Context, onText func(string)) (*ai.Turn, error) {
-	return c.reply(nil, onText)
+func (c *autoConv) Continue(ctx context.Context, onText func(string)) (*ai.Turn, error) {
+	return c.reply(ctx, nil, onText)
 }
 
 // triageReply is a well-formed triage answer.

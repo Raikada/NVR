@@ -53,6 +53,7 @@ func TestAITaskToolsCannotChangeAnything(t *testing.T) {
 	require.Equal(t, []string{
 		"list_cameras", "search_events", "search_footage", "get_event", "list_recordings", "get_contact_sheet", "get_frames", "link_to",
 		"search_audit", "audit_summary", "audit_anomalies", "verify_audit_chain",
+		"delegate",
 		"look_live", "move_camera", "sound_siren", "set_light", "speak",
 		"get_case", "add_clip", "add_snapshot", "add_frame_sequence", "add_event", "add_audit_excerpt", "add_note", "set_summary",
 	}, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)))

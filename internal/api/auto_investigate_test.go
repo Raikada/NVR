@@ -510,6 +510,8 @@ func TestAutoInvestigatorHasNoToolThatActsOutward(t *testing.T) {
 		switch {
 		case strings.HasPrefix(name, "add_"), name == "set_summary":
 			// Adds to the one case the turn is bound to.
+		case name == "delegate":
+			// Starts a helper that can only look.
 		default:
 			require.True(t, strings.HasPrefix(name, "list_") || strings.HasPrefix(name, "search_") ||
 				strings.HasPrefix(name, "get_") || name == "link_to" || name == "audit_summary" ||

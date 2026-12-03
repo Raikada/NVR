@@ -126,8 +126,16 @@ type autoPipeline struct {
 	problem string
 }
 
+var (
+	autoPipelinesMu sync.Mutex
+	// autoPipelines holds the pipeline of each API, for the upkeep
+	// loop, which runs whether or not the card is switched on and has
+	// to know whether the worker is running.
+	autoPipelines = map[*API]*autoPipeline{}
+)
+
 func newAutoPipeline(a *API) *autoPipeline {
-	return &autoPipeline{
+	p := &autoPipeline{
 		api: a,
 		now: time.Now,
 		newTicker: func() (<-chan time.Time, func()) {
@@ -137,6 +145,23 @@ func newAutoPipeline(a *API) *autoPipeline {
 		snapshotWait:         autoSnapshotWait,
 		investigationTimeout: autoInvestigationTime,
 	}
+	autoPipelinesMu.Lock()
+	autoPipelines[a] = p
+	autoPipelinesMu.Unlock()
+	return p
+}
+
+// autoRunning reports whether this API's auto investigations worker is
+// running.
+func (a *API) autoRunning() bool {
+	autoPipelinesMu.Lock()
+	p := autoPipelines[a]
+	autoPipelinesMu.Unlock()
+	if p == nil {
+		return false
+	}
+	running, _ := p.snapshot()
+	return running
 }
 
 // autoRun is one run of the worker, from switching on to switching
@@ -190,10 +215,15 @@ type autoRun struct {
 	// investigations must not write the same case's summary at the
 	// same time. casePending holds, per such case, the incidents that
 	// arrived for it meanwhile; its investigator takes them next.
-	// caseMu guards both.
+	// taken holds the incidents an investigation continued after a stop
+	// finished although another investigator was handed them: the
+	// stored conversation had been briefed with them. Their copy still
+	// in the queue is dropped when its turn comes. caseMu guards all
+	// three.
 	caseMu      sync.Mutex
 	caseBusy    map[string]bool
 	casePending map[string][]*store.AIIncident
+	taken       map[string]bool
 
 	// receivedEvents counts the reports the pump has taken off the
 	// bus: handed on, left out because they only joined an event that
@@ -347,6 +377,7 @@ func (p *autoPipeline) start(s autoSettings) {
 		again:       map[string]bool{},
 		caseBusy:    map[string]bool{},
 		casePending: map[string][]*store.AIIncident{},
+		taken:       map[string]bool{},
 	}
 	prev := p.lastDone
 	p.run, p.lastDone, p.problem = r, r.done, ""
@@ -453,6 +484,14 @@ func (r *autoRun) main(prev <-chan struct{}) {
 	}
 	if r.ctx.Err() != nil || p.api.Store == nil {
 		return
+	}
+
+	// The assistant's conversations the last run of the recorder left
+	// unfinished are settled first, so an investigation taken up below
+	// finds its conversation as recovery leaves it. A failure here is
+	// not the end: each investigation asks for it again.
+	if err := p.api.aiRecoverOnce(r.ctx); err != nil && r.ctx.Err() == nil {
+		p.log(logger.Warn, "conversations cut off by the last stop could not be settled yet: %v", err)
 	}
 
 	// Whatever was waiting or under investigation when the recorder
@@ -980,7 +1019,9 @@ type autoUpkeep struct {
 
 // autoUpkeepPass closes the automatic cases nobody reviewed in 14
 // days, at most once an hour, and prunes the triage log, at most once
-// a day. Each is done on the first pass.
+// a day. Each is done on the first pass. Every pass also closes the
+// investigations the recorder stopped in the middle of that nobody
+// took up again.
 func (a *API) autoUpkeepPass(ctx context.Context, now time.Time, st *autoUpkeep) {
 	if st.lastExpiry.IsZero() || now.Sub(st.lastExpiry) >= autoExpiryEvery {
 		st.lastExpiry = now
@@ -999,6 +1040,83 @@ func (a *API) autoUpkeepPass(ctx context.Context, now time.Time, st *autoUpkeep)
 			a.Log(logger.Warn, "auto investigations: the triage log could not be pruned: %v", err)
 		}
 	}
+	a.autoCloseOrphans(ctx, now)
+}
+
+// autoCloseOrphans finishes, without a model, every investigation the
+// recorder stopped in the middle of that nobody took up again: its
+// stored conversation is interrupted and has been quiet for longer
+// than the window in which it would have been continued. The case gets
+// the answer as far as it went and says that it stopped early; nobody
+// is notified, because nobody finished looking.
+//
+// While the worker runs and an incident of the case is still waiting,
+// the conversation is left alone: the worker will reach it and decides
+// then whether to continue it or to start afresh.
+func (a *API) autoCloseOrphans(ctx context.Context, now time.Time) {
+	if a.Store == nil || a.aiRecoverOnce(ctx) != nil {
+		return
+	}
+	list, err := a.Store.AIConversations.List(ctx)
+	if err != nil {
+		return
+	}
+	running := a.autoRunning()
+	for _, c := range list {
+		if ctx.Err() != nil {
+			return
+		}
+		if c.Kind != store.AIConvInvestigation || c.State != store.AIConvInterrupted || c.JobKey == "" ||
+			a.aiHarness().isLive(c.ID) || now.Sub(c.UpdatedAt) <= aiResumeWindow {
+			continue
+		}
+		if err := a.autoCloseOrphan(ctx, c, running); err != nil && ctx.Err() == nil {
+			a.Log(logger.Warn, "auto investigations: an investigation that stopped could not be closed (%s): %v", c.JobKey, err)
+		}
+	}
+}
+
+func (a *API) autoCloseOrphan(ctx context.Context, c *store.AIConversation, running bool) error {
+	caseID := c.JobKey
+	incidents, err := a.Store.AIIncidents.ListByCase(ctx, caseID)
+	if err != nil {
+		return err
+	}
+	var waiting []*store.AIIncident
+	for _, in := range incidents {
+		if in.State == store.AIIncidentPending || in.State == store.AIIncidentInvestigating {
+			waiting = append(waiting, in)
+		}
+	}
+	if running && len(waiting) > 0 {
+		return nil
+	}
+	stopped, errLine := autoStoppedOf(c.TurnEnded), ""
+	if c.TurnEnded == "" {
+		stopped, errLine = autoNotTakenUp, autoNotTakenUp
+	}
+	if err := a.saveStoredInvestigation(ctx, c, errLine); err != nil {
+		return err
+	}
+	if stopped != "" {
+		by := autoCaseCaller(c.Model, c.CorrelationID)
+		by.ItemID = autoStoppedEarlyID(c.ID)
+		_, err := a.addCaseItem(ctx, caseID, defs.CaseItemCreate{Kind: defs.CaseItemNote, Text: autoStoppedEarlyNote(stopped)}, by)
+		switch {
+		case err == nil, errors.Is(err, store.ErrCaseNotFound), errors.Is(err, store.ErrCaseClosed):
+			// A case that is gone or closed takes no note.
+		default:
+			return err
+		}
+	}
+	for _, in := range waiting {
+		if err := a.Store.AIIncidents.SetState(ctx, in.ID, store.AIIncidentCaseOpened, autoOrphanOutcome, caseID); err != nil &&
+			!errors.Is(err, store.ErrAIIncidentNotFound) {
+			return err
+		}
+	}
+	a.aiEndStored(ctx, c, "abandoned")
+	return nil
 }
 
 // RunAutoUpkeep closes automatic cases nobody reviewed and prunes the

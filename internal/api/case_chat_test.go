@@ -261,9 +261,9 @@ func TestCaseChatAddsToTheCaseAndIsSaved(t *testing.T) {
 	require.NotContains(t, env.provider.users[1], "<investigation>")
 	require.Len(t, env.messages(t, c.ID), 4)
 
-	// With the conversation gone (a restart, or left idle), the next
-	// one opens with the case as it stands now, not a replay.
-	env.api.caseChatSessions().dropAll()
+	// With the conversation gone (ended, or left idle), the next one
+	// opens with the case as it stands now, not a replay.
+	env.api.dropAIConversations("")
 	code, events, msg = env.caseChat(t, c.ID, "where were we?")
 	require.Equal(t, http.StatusOK, code, msg)
 	require.NotEqual(t, sessionID, events[0].SessionID)
@@ -402,13 +402,26 @@ func TestCaseChatSavesAnAnswerThatFailsPartWay(t *testing.T) {
 	require.Equal(t, "add_note", saved[1].Parts[1].Tool.Name)
 	require.Equal(t, "finished", saved[1].Parts[1].Tool.State)
 
-	// The broken conversation is not continued: the next message
-	// starts one, told about the case again.
+	require.True(t, last.Resumable, "the conversation is kept after a failure")
+	require.Contains(t, last.Message, "Send a message to continue.")
+
+	// The conversation is continued: the next message goes to a model
+	// conversation rebuilt from the journal, with the call that ran
+	// answered, the cut said, and the case not described a second time.
 	code, events2, msg := env.caseChat(t, c.ID, "again")
 	require.Equal(t, http.StatusOK, code, msg)
-	require.NotEqual(t, events[0].SessionID, events2[0].SessionID)
-	require.Contains(t, env.provider.users[1], "<investigation>")
-	require.Contains(t, env.provider.users[1], "Check the side door.")
+	require.Equal(t, events[0].SessionID, events2[0].SessionID)
+	require.Len(t, env.provider.users, 1, "the second message is in the rebuilt history, not sent apart")
+	h := env.provider.cfg.History
+	require.NoError(t, ai.CheckHistory(h))
+	require.Len(t, h, 4)
+	require.Contains(t, h[0].Text, "<investigation>")
+	require.Equal(t, "add_note", h[1].ToolCalls[0].Name)
+	require.Len(t, h[2].Results, 1)
+	require.False(t, h[2].Results[0].IsError)
+	require.Contains(t, h[3].Text, aiInterruptedNote+"again")
+	require.NotContains(t, h[3].Text, "<investigation>")
+	require.Len(t, env.messages(t, c.ID), 4)
 }
 
 func TestCaseTurnRecorderClosesWhatWasLeftOpen(t *testing.T) {

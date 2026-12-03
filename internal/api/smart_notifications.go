@@ -884,6 +884,10 @@ func (w *smartWorker) guardTurn(
 		Tools: w.tools(), OnBehalfOf: autoOnBehalfOf, CorrelationID: e.Event.ID,
 		Timeout:    w.guardTimeout,
 		ExtraAudit: map[string]string{"event": e.Event.ID},
+		// The turn is journaled as the guard turn of this event. It is
+		// never continued: after a stop of the recorder, what it did is
+		// written to the decision from the journal.
+		Kind: store.AIConvGuard, JobKey: e.Event.ID,
 		OnEvent: func(ev defs.AIChatEvent) {
 			if ev.Type != defs.AIChatEventTool || ev.Tool == nil || ev.Tool.State != "finished" || ev.Tool.Summary == "" {
 				return

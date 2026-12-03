@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
@@ -147,16 +148,77 @@ type openAISent struct {
 	effort         string
 }
 
-func (c *openAIConversation) SendUser(ctx context.Context, text string, onText func(string)) (*Turn, error) {
-	return c.SendUserImages(ctx, text, nil, onText)
+// openAIReplay is Turn.Replay of this adapter: what a reply with tool
+// calls must carry when it is sent again.
+type openAIReplay struct {
+	Reasoning string                     `json:"reasoning,omitempty"`
+	Extra     map[string]json.RawMessage `json:"extra,omitempty"`
 }
 
-func (c *openAIConversation) SendUserImages(
-	ctx context.Context, text string, images [][]byte, onText func(string),
-) (*Turn, error) {
-	if c.cfg.Model == "" {
-		return nil, ErrNoModel
+// openAIMadeCallID reads the number of an id of the form finish makes
+// for a call the server gave no id ("call_7").
+func openAIMadeCallID(id string) (int, bool) {
+	digits, ok := strings.CutPrefix(id, "call_")
+	if !ok || len(digits) > 9 {
+		return 0, false
 	}
+	n, err := strconv.Atoi(digits)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// load puts a history into the conversation in its own form.
+func (c *openAIConversation) load(history []Message) {
+	for i := range history {
+		m := &history[i]
+		switch m.Role {
+		case RoleUser:
+			c.question = len(c.messages)
+			c.messages = append(c.messages, c.userMessage(m.Text, m.Images))
+		case RoleAssistant:
+			msg := openAIMessage{role: "assistant", text: m.Text}
+			var replay openAIReplay
+			if len(m.Replay) > 0 {
+				// A replay this adapter did not write is left out.
+				if json.Unmarshal(m.Replay, &replay) != nil {
+					replay = openAIReplay{}
+				}
+			}
+			for _, call := range m.ToolCalls {
+				args := string(call.Input)
+				if strings.TrimSpace(args) == "" {
+					args = "{}"
+				}
+				entry := openAIToolCall{id: call.ID, name: call.Name, args: args}
+				// Ids made here later must be new: one that repeats an
+				// id of the history would be taken for that earlier call.
+				if n, ok := openAIMadeCallID(call.ID); ok && n > c.callSeq {
+					c.callSeq = n
+				}
+				if extra := replay.Extra[call.ID]; rawPresent(extra) {
+					entry.extra = extra
+				}
+				msg.calls = append(msg.calls, entry)
+			}
+			if len(msg.calls) > 0 {
+				msg.reasoning = replay.Reasoning
+			} else if msg.text == "" {
+				msg.text = openAINoReply
+			}
+			c.messages = append(c.messages, msg)
+		case RoleTool:
+			if i > 0 && len(history[i-1].ToolCalls) == len(m.Results) {
+				c.addToolResults(history[i-1].ToolCalls, m.Results)
+			}
+		}
+	}
+	c.keepPictures(openAIKeepPictureMessages)
+}
+
+// userMessage is a user message: the text, then its pictures.
+func (c *openAIConversation) userMessage(text string, images [][]byte) openAIMessage {
 	msg := openAIMessage{role: "user", parts: []openAIPart{{text: text}}}
 	for _, jpg := range images {
 		if c.noPictures {
@@ -165,21 +227,12 @@ func (c *openAIConversation) SendUserImages(
 		}
 		msg.parts = append(msg.parts, openAIPart{image: jpg})
 	}
-	c.question = len(c.messages)
-	c.messages = append(c.messages, msg)
-	c.keepPictures(openAIKeepPictureMessages)
-	return c.run(ctx, onText)
+	return msg
 }
 
-func (c *openAIConversation) SendToolResults(
-	ctx context.Context, calls []ToolCall, results []ToolResult, onText func(string),
-) (*Turn, error) {
-	if len(calls) != len(results) {
-		return nil, errors.New("one result is needed for every tool call")
-	}
-	if c.cfg.Model == "" {
-		return nil, ErrNoModel
-	}
+// addToolResults answers tool calls, one tool message each, in order.
+// calls and results have the same length.
+func (c *openAIConversation) addToolResults(calls []ToolCall, results []ToolResult) {
 	// This protocol takes no pictures in a tool result, so they follow
 	// in one user message that says which call each set belongs to.
 	follow := openAIMessage{role: "user"}
@@ -208,8 +261,36 @@ func (c *openAIConversation) SendToolResults(
 	}
 	if len(follow.parts) > 0 {
 		c.messages = append(c.messages, follow)
-		c.keepPictures(openAIKeepPictureMessages)
 	}
+}
+
+func (c *openAIConversation) SendUser(ctx context.Context, text string, onText func(string)) (*Turn, error) {
+	return c.SendUserImages(ctx, text, nil, onText)
+}
+
+func (c *openAIConversation) SendUserImages(
+	ctx context.Context, text string, images [][]byte, onText func(string),
+) (*Turn, error) {
+	if c.cfg.Model == "" {
+		return nil, ErrNoModel
+	}
+	c.question = len(c.messages)
+	c.messages = append(c.messages, c.userMessage(text, images))
+	c.keepPictures(openAIKeepPictureMessages)
+	return c.run(ctx, onText)
+}
+
+func (c *openAIConversation) SendToolResults(
+	ctx context.Context, calls []ToolCall, results []ToolResult, onText func(string),
+) (*Turn, error) {
+	if len(calls) != len(results) {
+		return nil, errors.New("one result is needed for every tool call")
+	}
+	if c.cfg.Model == "" {
+		return nil, ErrNoModel
+	}
+	c.addToolResults(calls, results)
+	c.keepPictures(openAIKeepPictureMessages)
 	return c.run(ctx, onText)
 }
 
@@ -270,11 +351,26 @@ func (c *openAIConversation) exchange(ctx context.Context, onText func(string), 
 			reply, err := c.p.readStream(ctx, resp.Body, onText)
 			resp.Body.Close() //nolint:errcheck
 			if err != nil {
+				if errors.Is(err, errOpenAIUnfinished) && ctx.Err() == nil {
+					// The connection broke while the reply was coming.
+					err = Temporary(err)
+				}
 				return nil, err
 			}
 			return c.finish(reply), nil
 		case http.StatusBadRequest, http.StatusUnprocessableEntity, http.StatusRequestEntityTooLarge:
 			msg := openAIErrorMessage(resp)
+			if c.cfg.Output == nil {
+				// A conversation is never trimmed here: whoever runs it
+				// decides what to leave out, and has to know which of the
+				// two limits was hit.
+				if resp.StatusCode == http.StatusRequestEntityTooLarge {
+					return nil, ErrRequestTooLarge
+				}
+				if containsAny(strings.ToLower(msg), openAITooLong...) {
+					return nil, ErrContextTooLong
+				}
+			}
 			refused = c.p.statusError(resp.StatusCode, msg, true)
 			retry, err := c.stepDown(resp.StatusCode, strings.ToLower(msg), sent, tooLong)
 			if err == ErrNoTools { //nolint:errorlint // stepDown returns the bare value
@@ -291,7 +387,12 @@ func (c *openAIConversation) exchange(ctx context.Context, onText func(string), 
 				return nil, refused
 			}
 		default:
-			return nil, c.p.statusError(resp.StatusCode, openAIErrorMessage(resp), true)
+			err := c.p.statusError(resp.StatusCode, openAIErrorMessage(resp), true)
+			if openAIRetryable(resp.StatusCode) && ctx.Err() == nil {
+				// It was tried once more already; it may still pass.
+				err = Temporary(err)
+			}
+			return nil, err
 		}
 	}
 	return nil, refused
@@ -312,7 +413,9 @@ func containsAny(s string, words ...string) bool {
 func (c *openAIConversation) stepDown(status int, m string, sent openAISent, tooLong *int) (bool, error) {
 	switch {
 	case status == http.StatusRequestEntityTooLarge || containsAny(m, openAITooLong...):
-		// Each time, the next step that still changes something.
+		// Only a structured call comes here: it has no one above it to
+		// shorten what it sends. Each time, the next step that still
+		// changes something.
 		if *tooLong < 1 {
 			*tooLong = 1
 			if c.trimOld() {
@@ -578,16 +681,20 @@ func (c *openAIConversation) finish(reply *openAIReply) *Turn {
 		turn.Model = c.cfg.Model
 	}
 	var calls []openAIToolCall
+	// Every call of one reply gets its own id: a server may send none,
+	// or the same one twice, and a result is matched to its call by id.
+	used := map[string]bool{}
 	for _, parts := range reply.calls {
 		name := strings.TrimSpace(parts.name.String())
 		if name == "" {
 			continue
 		}
 		id := parts.id
-		if id == "" {
+		for id == "" || used[id] {
 			c.callSeq++
 			id = fmt.Sprintf("call_%d", c.callSeq)
 		}
+		used[id] = true
 		calls = append(calls, openAIToolCall{
 			id: id, name: name, args: openAIArguments(parts.args.String()), extra: parts.extra,
 		})
@@ -614,6 +721,20 @@ func (c *openAIConversation) finish(reply *openAIReply) *Turn {
 	}
 	if len(calls) > 0 {
 		msg.reasoning = reply.reasoning.String()
+		replay := openAIReplay{Reasoning: msg.reasoning}
+		for _, call := range calls {
+			if call.extra != nil {
+				if replay.Extra == nil {
+					replay.Extra = map[string]json.RawMessage{}
+				}
+				replay.Extra[call.id] = call.extra
+			}
+		}
+		if replay.Reasoning != "" || replay.Extra != nil {
+			if raw, err := json.Marshal(replay); err == nil {
+				turn.Replay = raw
+			}
+		}
 	} else if msg.text == "" {
 		msg.text = openAINoReply
 	}

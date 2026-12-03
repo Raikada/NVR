@@ -8,15 +8,17 @@
 // transcript is still there after a reload or a restart.
 //
 // What is saved is the transcript as the person saw it. What the
-// model remembers is kept in memory only, like the plain chat's, and
-// is not rebuilt from the saved turns: after a restart or a long
-// pause the model starts again from the case itself.
+// model remembers is rebuilt from the assistant's journal, like the
+// plain chat's, never from the saved turns: after a failed turn or a
+// restart the conversation goes on, and after a long pause the model
+// starts again from the case itself.
 package api //nolint:revive
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -142,12 +144,30 @@ type caseTurnRecorder struct {
 	ended  string
 	errMsg string
 	closed bool
+	// sess is the chat's session; nil for a background turn, whose
+	// conversation has one turn.
+	sess *aiSession
+	// convID and turn name the turn in the assistant's journal, once
+	// it has started. The saved message takes its id from them, so the
+	// same turn is never saved twice.
+	convID string
+	turn   int
 }
 
 func (r *caseTurnRecorder) onEvent(e defs.AIChatEvent) {
 	switch e.Type {
+	case defs.AIChatEventSession:
+		// The turn has started: its message is in the journal.
+		r.convID, r.turn = e.SessionID, 1
+		if r.sess != nil {
+			r.turn = r.sess.turn
+		}
+	case defs.AIChatEventCompacted:
+		if e.Message != "" {
+			r.parts = append(r.parts, defs.CaseMessagePart{Note: e.Message})
+		}
 	case defs.AIChatEventText:
-		if n := len(r.parts); n > 0 && r.parts[n-1].Tool == nil {
+		if n := len(r.parts); n > 0 && r.parts[n-1].Tool == nil && r.parts[n-1].Note == "" {
 			r.parts[n-1].Text += e.Text
 		} else {
 			r.parts = append(r.parts, defs.CaseMessagePart{Text: e.Text})
@@ -190,6 +210,10 @@ func (r *caseTurnRecorder) message(caseID, author string) *store.CaseMessage {
 			parts = append(parts, p)
 			continue
 		}
+		if p.Note != "" {
+			parts = append(parts, p)
+			continue
+		}
 		// Between tool rounds the stream carries only a paragraph
 		// break; that is not a part worth keeping.
 		if text := strings.TrimSpace(p.Text); text != "" {
@@ -204,8 +228,14 @@ func (r *caseTurnRecorder) message(caseID, author string) *store.CaseMessage {
 	if err != nil {
 		b = []byte("[]")
 	}
+	// A turn that never started is in no journal and gets an id of
+	// its own.
+	id := uuid.NewString()
+	if r.convID != "" && r.turn > 0 {
+		id = aiTurnMessageID(r.convID, r.turn)
+	}
 	return &store.CaseMessage{
-		ID: uuid.NewString(), CaseID: caseID, Role: caseMessageRoleAssistant, Author: author,
+		ID: id, CaseID: caseID, Role: caseMessageRoleAssistant, Author: author,
 		PartsJSON: string(b), Ended: r.ended, Error: errMsg,
 	}
 }
@@ -215,11 +245,33 @@ func (r *caseTurnRecorder) message(caseID, author string) *store.CaseMessage {
 // continued. It answers the request itself and returns nil when the
 // chat cannot go on.
 func (a *API) caseChatSession(ctx *gin.Context, call *aiChatCall, caseID string) *aiSession {
+	rctx := ctx.Request.Context()
+	if err := a.aiRecoverOnce(rctx); err != nil {
+		a.writeError(ctx, http.StatusInternalServerError, fmt.Errorf("%w: %v", errAIJournalRead, err))
+		return nil
+	}
 	caseChatOpenMu.Lock()
 	defer caseChatOpenMu.Unlock()
 	sessions := a.caseChatSessions()
 	key := caseChatKey(caseID, call.userID)
-	if sess := sessions.get(key, call.userID); sess != nil {
+	sess := sessions.get(key, call.userID)
+	if sess == nil {
+		// Not in memory: the journal may still hold it, after a
+		// restart or when memory was short.
+		c, err := a.Store.AIConversations.FindForCase(rctx, store.AIConvCaseChat, caseID, call.userID)
+		if err == nil && c != nil {
+			sess, err = a.aiLoadSession(rctx, c, clientIP(ctx), sessions)
+		}
+		switch {
+		case errors.Is(err, errAIStillAnswering):
+			a.writeError(ctx, http.StatusConflict, errors.New("the assistant is still answering the last message in this investigation"))
+			return nil
+		case err != nil:
+			a.writeError(ctx, http.StatusInternalServerError, fmt.Errorf("%w: %v", errAIJournalRead, err))
+			return nil
+		}
+	}
+	if sess != nil {
 		if !sess.mu.TryLock() {
 			a.writeError(ctx, http.StatusConflict, errors.New("the assistant is still answering the last message in this investigation"))
 			return nil
@@ -238,7 +290,8 @@ func (a *API) caseChatSession(ctx *gin.Context, call *aiChatCall, caseID string)
 			go a.endAISession(sess, why)
 		}
 	}
-	sess, err := a.openAISession(ctx.Request.Context(), aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
+	sess, err := a.openAISession(rctx, aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
+		kind:       store.AIConvCaseChat,
 		sessions:   sessions,
 		sourceIP:   clientIP(ctx),
 		key:        key,
@@ -284,7 +337,9 @@ func (a *API) onV1CaseChat(ctx *gin.Context) {
 	}
 	defer sess.mu.Unlock()
 
-	question := call.req.Message
+	// The description of the case is what the recorder puts in front
+	// of the person's words; the journal keeps the two apart.
+	lead := ""
 	if !sess.primed {
 		// The model has not seen this case yet (first message, or the
 		// earlier conversation is gone): tell it where things stand
@@ -294,7 +349,7 @@ func (a *API) onV1CaseChat(ctx *gin.Context) {
 			a.writeCaseError(ctx, err)
 			return
 		}
-		question = sess.toolbox.casePreamble(rctx, detail) + "\n\n" + question
+		lead = sess.toolbox.casePreamble(rctx, detail) + "\n\n"
 	}
 
 	// The question is saved before the model runs, so it is in the
@@ -304,14 +359,19 @@ func (a *API) onV1CaseChat(ctx *gin.Context) {
 		return
 	}
 
-	rec := &caseTurnRecorder{}
+	rec := &caseTurnRecorder{sess: sess}
 	// The answer is saved when the turn is over, however it ended: a
 	// finished answer, a failure, or the person closing the page half
-	// way.
-	defer a.saveCaseAnswer(rctx, caseID, sess.toolbox.actorID, rec)
+	// way. Only then is the turn's work done: until the journal says
+	// so, a restart saves the answer from the journal instead.
+	defer func() {
+		a.saveCaseAnswer(rctx, caseID, sess.toolbox.actorID, rec)
+		a.aiSettleTurn(sess)
+	}()
 
 	a.runAITurn(ctx, aiTurn{
-		sess: sess, sessions: a.caseChatSessions(), call: call, question: question, onEvent: rec.onEvent,
+		sess: sess, sessions: a.caseChatSessions(), call: call, lead: lead, question: call.req.Message,
+		onEvent: rec.onEvent, settleLater: true,
 	})
 }
 

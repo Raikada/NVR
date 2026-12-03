@@ -15,6 +15,8 @@ const (
 	aiPurposeInvestigation aiPurpose = "investigation" // building a case
 	aiPurposeNotification  aiPurpose = "notification"  // deciding about an event, and the guard turn after an urgent one
 	aiPurposeFootage       aiPurpose = "footage"       // describing recorded footage
+	aiPurposeSummary       aiPurpose = "summary"       // writing the notes that replace the older part of a conversation
+	aiPurposeHelper        aiPurpose = "helper"        // a looking job the assistant gave to a helper
 )
 
 // aiModelFor is the one place that says which model a provider call
@@ -23,7 +25,9 @@ const (
 // aiAssistantSettings to the connection's default while none is
 // chosen): the recorder never picks a second model. The effort is the
 // card's, except where a fixed lower effort keeps a background step
-// quick; those are listed here and nowhere else.
+// quick; those are listed here and nowhere else. The notes of a long
+// conversation and a helper are given the conversation's own model and
+// effort, so they work wherever the conversation itself works.
 func aiModelFor(purpose aiPurpose, assistant aiSettings) (model, effort string) {
 	switch purpose {
 	case aiPurposeFootage:

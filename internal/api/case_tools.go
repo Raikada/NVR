@@ -6,6 +6,12 @@
 // goes through addCaseItem or setCaseSummary, the same functions the
 // HTTP handlers use, so the assistant can add nothing a person could
 // not.
+//
+// A call that was cut off (the recorder stopped, or a turn failed)
+// is never run again by the recorder. What it is taken to be is
+// checked: an item's id comes from the call that adds it, so the
+// folder says whether the call got that far, and the summary says
+// whether it was written.
 package api //nolint:revive
 
 import (
@@ -71,8 +77,10 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"camera", "from", "to", "caption"},
 		},
-		perm: rbac.PermCaseWrite,
-		run:  toolAddClip,
+		perm:         rbac.PermCaseWrite,
+		run:          toolAddClip,
+		acts:         true,
+		afterRestart: caseItemAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -90,8 +98,10 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"camera", "at", "caption"},
 		},
-		perm: rbac.PermCaseWrite,
-		run:  toolAddSnapshot,
+		perm:         rbac.PermCaseWrite,
+		run:          toolAddSnapshot,
+		acts:         true,
+		afterRestart: caseItemAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -106,8 +116,10 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"camera", "from", "to", "every_seconds", "caption"},
 		},
-		perm: rbac.PermCaseWrite,
-		run:  toolAddFrameSequence,
+		perm:         rbac.PermCaseWrite,
+		run:          toolAddFrameSequence,
+		acts:         true,
+		afterRestart: caseItemAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -119,8 +131,10 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"event_id"},
 		},
-		perm: rbac.PermCaseWrite,
-		run:  toolAddEvent,
+		perm:         rbac.PermCaseWrite,
+		run:          toolAddEvent,
+		acts:         true,
+		afterRestart: caseItemAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -137,9 +151,11 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"from", "to", "caption"},
 		},
-		perm:      rbac.PermAuditRead,
-		adminOnly: true,
-		run:       toolAddAuditExcerpt,
+		perm:         rbac.PermAuditRead,
+		adminOnly:    true,
+		run:          toolAddAuditExcerpt,
+		acts:         true,
+		afterRestart: caseItemAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -150,8 +166,10 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"text"},
 		},
-		perm: rbac.PermCaseWrite,
-		run:  toolAddNote,
+		perm:         rbac.PermCaseWrite,
+		run:          toolAddNote,
+		acts:         true,
+		afterRestart: caseItemAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -162,8 +180,10 @@ var caseTools = []aiTool{
 			},
 			Required: []string{"text"},
 		},
-		perm: rbac.PermCaseWrite,
-		run:  toolSetSummary,
+		perm:         rbac.PermCaseWrite,
+		run:          toolSetSummary,
+		acts:         true,
+		afterRestart: summaryAfterRestart,
 	},
 }
 
@@ -172,13 +192,15 @@ var caseTools = []aiTool{
 var caseChatTools = append(append([]aiTool{}, aiTools...), caseTools...)
 
 // caseCaller is the assistant as a case sees it: the AI actor,
-// working for the person asking, with that person's role.
-func (t *aiToolbox) caseCaller() caseCaller {
+// working for the person asking, with that person's role. When ctx
+// belongs to a tool call, the item the call adds gets its id from the
+// call, so the same call can never add two.
+func (t *aiToolbox) caseCaller(ctx context.Context) caseCaller {
 	name := t.actorName
 	if name == "" {
 		name = aiCaseActorName
 	}
-	return caseCaller{
+	by := caseCaller{
 		Actor: defs.CaseActor{
 			Kind: defs.CaseActorAI, ID: t.actorID, Name: name, OnBehalfOf: t.onBehalfOf,
 		},
@@ -186,6 +208,52 @@ func (t *aiToolbox) caseCaller() caseCaller {
 		SourceIP:      t.sourceIP,
 		CorrelationID: t.correlationID,
 	}
+	if ref, ok := aiCallRefOf(ctx); ok {
+		by.ItemID = aiCallUUID(ref)
+	}
+	return by
+}
+
+// caseItemAfterRestart is the rule for an add_* call that had started
+// and has no result: the item's id comes from the call, so the folder
+// says whether the call got as far as adding it. Nothing is added here.
+func caseItemAfterRestart(ctx context.Context, t *aiToolbox, c *store.AIToolCall) aiSettled {
+	notDone := aiSettled{Text: aiCutNotDone, Outcome: store.AICallFailed}
+	if t.caseID == "" || t.api.Store == nil {
+		return notDone
+	}
+	ref := aiCallRef{ConvID: c.ConversationID, Seq: c.Seq, Position: c.Position}
+	it, err := t.api.Store.CaseItems.Get(ctx, t.caseID, aiCallUUID(ref))
+	switch {
+	case errors.Is(err, store.ErrCaseItemNotFound):
+		return notDone
+	case err != nil:
+		return aiSettled{
+			Text: "This call was cut off before its result was recorded, and the recorder could not check whether it added its item. " +
+				"Call get_case to see what the investigation holds before you add it again.",
+			Outcome: store.AICallUnknown,
+		}
+	}
+	// What addCaseItem does after its insert may have been lost with
+	// the stop: the footage is held and the entry is written again.
+	t.api.caseItemAdded(ctx, t.caseCaller(context.WithValue(ctx, aiCallKey{}, ref)), it, "done")
+	return aiSettled{Text: "Done: added to the investigation as item " + it.ID + ".", Outcome: store.AICallOK}
+}
+
+// summaryAfterRestart is the rule for a set_summary call that had
+// started and has no result: the summary itself says whether it was
+// written.
+func summaryAfterRestart(ctx context.Context, t *aiToolbox, c *store.AIToolCall) aiSettled {
+	notDone := aiSettled{Text: aiCutNotDone, Outcome: store.AICallFailed}
+	var args struct{ Text string }
+	if t.caseID == "" || t.api.Store == nil || decodeToolInput(json.RawMessage(c.InputJSON), &args) != nil {
+		return notDone
+	}
+	row, err := t.api.Store.Cases.Get(ctx, t.caseID)
+	if err != nil || strings.TrimSpace(args.Text) == "" || strings.TrimSpace(row.Summary) != strings.TrimSpace(args.Text) {
+		return notDone
+	}
+	return aiSettled{Text: "Done: the summary is as you wrote it.", Outcome: store.AICallOK}
 }
 
 // toolCaseError turns a refusal from the case functions into what the
@@ -208,7 +276,7 @@ func (t *aiToolbox) addToCase(
 	if t.caseID == "" {
 		return ai.ToolResult{}, attrs, errors.New("this conversation is not inside an investigation")
 	}
-	item, err := t.api.addCaseItem(ctx, t.caseID, in, t.caseCaller())
+	item, err := t.api.addCaseItem(ctx, t.caseID, in, t.caseCaller(ctx))
 	if err != nil {
 		return ai.ToolResult{}, attrs, toolCaseError(err)
 	}
@@ -386,7 +454,7 @@ func toolSetSummary(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.T
 	if defs.CaseState(c.State) != defs.CaseStateOpen {
 		return ai.ToolResult{}, attrs, errors.New("the investigation is closed; a person has to reopen it before anything is added")
 	}
-	if err := t.api.setCaseSummary(ctx, t.caseID, args.Text, t.caseCaller()); err != nil {
+	if err := t.api.setCaseSummary(ctx, t.caseID, args.Text, t.caseCaller(ctx)); err != nil {
 		return ai.ToolResult{}, attrs, toolCaseError(err)
 	}
 	return ai.ToolResult{Text: "The summary of the investigation was replaced.", Summary: "Wrote the summary"}, attrs, nil

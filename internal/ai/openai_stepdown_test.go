@@ -418,31 +418,21 @@ func TestOpenAIModelWithoutVision(t *testing.T) {
 	oaCheckPairing(t, msgs)
 }
 
-// 12. A conversation too long for the model is trimmed in two steps.
+// 12. A conversation with no output schema (every conversation with
+// tools, and the summariser) is never trimmed by the adapter: the
+// first refusal for size is returned, saying which limit was hit.
 func TestOpenAIConversationTooLong(t *testing.T) {
-	// What the fake answers next. The adapter stops reading a reply at
-	// [DONE] and may send its next request on a new connection while
-	// the handler that wrote the reply is still running, so the fake
-	// decides and updates this under a lock BEFORE it writes anything:
-	// a request can then never see what the one before it left behind.
 	var mu sync.Mutex
-	refuse := 0
-	status := http.StatusBadRequest
-	next := ""
-	f := newOAFake(t, func(_ int, _ map[string]any, w http.ResponseWriter, _ *http.Request) {
+	status, refuse := http.StatusBadRequest, false
+	f := newOAFake(t, func(n int, _ map[string]any, w http.ResponseWriter, _ *http.Request) {
 		mu.Lock()
-		refused, code, id := refuse > 0, status, ""
-		if refused {
-			refuse--
-		} else {
-			id, next = next, ""
-		}
+		code, refused := status, refuse
 		mu.Unlock()
 		switch {
 		case refused:
 			oaRefuse(w, code, "This model's maximum context length is 8192 tokens. However, your messages resulted in 9100 tokens.")
-		case id != "":
-			oaSSE(w, oaToolDelta(oaCall(0, id, "get_frames", `{"camera":"door"}`)), oaFinish("tool_calls"), "[DONE]")
+		case n == 0:
+			oaSSE(w, oaToolDelta(oaCall(0, "c1", "get_frames", `{"camera":"door"}`)), oaFinish("tool_calls"), "[DONE]")
 		default:
 			oaReplyText(w, "ok")
 		}
@@ -450,89 +440,125 @@ func TestOpenAIConversationTooLong(t *testing.T) {
 	ctx := context.Background()
 	conv := f.provider(oaKey).NewConversation(ConversationConfig{Model: "m", System: "sys", Tools: oaTools})
 	jpg := []byte{0xFF, 0xD8, 5}
-	long := func(ch string) string { return strings.Repeat(ch, 300) }
-	ask := func(question, id, result string, pics int, refusals int) (*Turn, error) {
-		t.Helper()
-		mu.Lock()
-		next = id
-		mu.Unlock()
-		turn, err := conv.SendUser(ctx, question, nil)
-		if err != nil || len(turn.ToolCalls) != 1 {
-			t.Fatalf("%s: turn %+v err %v", question, turn, err)
-		}
-		mu.Lock()
-		refuse = refusals
-		mu.Unlock()
-		res := ToolResult{Text: result}
-		for range pics {
-			res.Images = append(res.Images, jpg)
-		}
-		return conv.SendToolResults(ctx, turn.ToolCalls, []ToolResult{res}, nil)
+	turn, err := conv.SendUser(ctx, "first", nil)
+	if err != nil || len(turn.ToolCalls) != 1 {
+		t.Fatalf("turn %+v err %v", turn, err)
 	}
-	last := func() []map[string]any {
-		t.Helper()
-		msgs := oaMessages(t, f.seen(f.count()-1).body)
-		if msgs[0]["role"] != "system" {
-			t.Fatalf("the system message was lost: %s", oaJSON(msgs))
-		}
-		oaCheckPairing(t, msgs[1:])
-		return msgs[1:]
+	mu.Lock()
+	refuse = true
+	mu.Unlock()
+	before := f.count()
+	_, err = conv.SendToolResults(ctx, turn.ToolCalls, []ToolResult{{Text: strings.Repeat("a", 300), Images: [][]byte{jpg}}}, nil)
+	if !errors.Is(err, ErrContextTooLong) || errors.Is(err, ErrRequestTooLarge) || errors.Is(err, ErrTemporary) {
+		t.Fatalf("want ErrContextTooLong, got %v", err)
+	}
+	if got := f.count() - before; got != 1 {
+		t.Fatalf("a refusal for length: %d requests, want 1", got)
 	}
 
-	if _, err := ask("first", "c1", long("a"), 1, 0); err != nil {
+	// 413 is about bytes, not about what the model can read.
+	mu.Lock()
+	status = http.StatusRequestEntityTooLarge
+	mu.Unlock()
+	before = f.count()
+	_, err = conv.Continue(ctx, nil)
+	if !errors.Is(err, ErrRequestTooLarge) || errors.Is(err, ErrContextTooLong) {
+		t.Fatalf("want ErrRequestTooLarge, got %v", err)
+	}
+	if got := f.count() - before; got != 1 {
+		t.Fatalf("a refusal for size: %d requests, want 1", got)
+	}
+
+	// Nothing was trimmed: the next request holds the long result and
+	// the pictures as they were sent.
+	mu.Lock()
+	refuse = false
+	mu.Unlock()
+	if _, err = conv.Continue(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	last := f.seen(f.count() - 1).body
+	msgs := oaMessages(t, last)[1:]
+	oaCheckPairing(t, msgs)
+	if got, _ := msgs[2]["content"].(string); len(msgs) != 4 || !strings.HasPrefix(got, strings.Repeat("a", 300)) || !oaHasPictures(last) {
+		t.Fatalf("the conversation was trimmed: %s", oaJSON(msgs))
+	}
+
+	// A conversation without tools and without a schema is the same.
+	mu.Lock()
+	refuse, status = true, http.StatusBadRequest
+	mu.Unlock()
+	before = f.count()
+	fresh := f.provider(oaKey).NewConversation(ConversationConfig{Model: "m"})
+	if _, err = fresh.SendUser(ctx, "only", nil); !errors.Is(err, ErrContextTooLong) || f.count()-before != 1 {
+		t.Fatalf("no tools: err %v requests %d", err, f.count()-before)
+	}
+}
+
+// 12b. A structured call has no one above it to shorten what it
+// sends, so there the adapter still trims in two steps.
+func TestOpenAIStructuredTooLongStillStepsDown(t *testing.T) {
+	var mu sync.Mutex
+	refuse, status := 0, http.StatusBadRequest
+	f := newOAFake(t, func(_ int, _ map[string]any, w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		refused, code := refuse > 0, status
+		if refused {
+			refuse--
+		}
+		mu.Unlock()
+		if refused {
+			oaRefuse(w, code, "This model's maximum context length is 8192 tokens.")
+			return
+		}
+		oaReplyText(w, `{"score":1,"category":"other","reason":"nothing"}`)
+	})
+	ctx := context.Background()
+	schema := triageLike
+	conv := f.provider(oaKey).NewConversation(ConversationConfig{Model: "m", System: "sys", Output: &schema})
+	jpg := []byte{0xFF, 0xD8, 5}
+	set := func(n, code int) {
+		mu.Lock()
+		refuse, status = n, code
+		mu.Unlock()
+	}
+	if _, err := conv.SendUserImages(ctx, "first", [][]byte{jpg}, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	// Refused once: old pictures and old long results go, nothing else.
+	// Refused once: pictures stay only in the newest message that has them.
+	set(1, http.StatusBadRequest)
 	before := f.count()
-	if _, err := ask("second", "c2", long("b"), 2, 1); err != nil {
+	if _, err := conv.SendUserImages(ctx, "second", [][]byte{jpg, jpg}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count() - before; got != 2 {
+		t.Fatalf("first trim: %d requests, want 2", got)
+	}
+	msgs := oaMessages(t, f.seen(f.count()-1).body)[1:]
+	if len(msgs) != 3 || msgs[0]["content"] != "first\n[1 pictures removed to save space; ask for them again if you need them.]" {
+		t.Fatalf("after the first trim: %s", oaJSON(msgs))
+	}
+	if parts, ok := msgs[2]["content"].([]any); !ok || len(parts) != 3 {
+		t.Fatalf("newest pictures removed: %s", oaJSON(msgs[2]))
+	}
+
+	// Refused twice, the second time with 413: everything before the question goes.
+	set(2, http.StatusRequestEntityTooLarge)
+	before = f.count()
+	if _, err := conv.SendUserImages(ctx, "third", [][]byte{jpg}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := f.count() - before; got != 3 {
-		t.Fatalf("first trim: %d requests, want 3", got)
+		t.Fatalf("second trim: %d requests, want 3", got)
 	}
-	msgs := last()
-	// first, call c1, result c1, pictures c1, reply, second, call c2, result c2, pictures c2
-	if len(msgs) != 9 {
-		t.Fatalf("first trim removed messages: %s", oaJSON(msgs))
-	}
-	if msgs[2]["content"] != "[Removed to save space.]" {
-		t.Fatalf("old tool result kept: %v", msgs[2]["content"])
-	}
-	if msgs[3]["content"] != "Pictures from get_frames (call c1):\n[1 pictures removed to save space; ask for them again if you need them.]" {
-		t.Fatalf("old pictures kept: %s", oaJSON(msgs[3]))
-	}
-	if got, _ := msgs[7]["content"].(string); !strings.HasPrefix(got, long("b")) {
-		t.Fatalf("newest tool result trimmed: %v", msgs[7]["content"])
-	}
-	if parts, ok := msgs[8]["content"].([]any); !ok || len(parts) != 3 {
-		t.Fatalf("newest pictures removed: %s", oaJSON(msgs[8]))
-	}
-
-	// Refused twice: after the trim, everything before the question goes.
-	before = f.count()
-	if _, err := ask("third", "c3", long("c"), 0, 2); err != nil {
-		t.Fatal(err)
-	}
-	if got := f.count() - before; got != 4 {
-		t.Fatalf("second trim: %d requests, want 4", got)
-	}
-	trimmed := oaMessages(t, f.seen(f.count()-2).body)
-	oaCheckPairing(t, trimmed[1:])
-	if len(trimmed) != 14 || trimmed[8]["content"] != "[Removed to save space.]" || oaHasPictures(f.seen(f.count()-2).body) != true {
-		t.Fatalf("request after the first of two refusals: %s", oaJSON(trimmed))
-	}
-	msgs = last()
-	if len(msgs) != 3 || msgs[0]["content"] != "third" || msgs[1]["role"] != "assistant" || msgs[2]["tool_call_id"] != "c3" {
+	if msgs = oaMessages(t, f.seen(f.count()-1).body)[1:]; len(msgs) != 1 {
 		t.Fatalf("after dropping what came before the question: %s", oaJSON(msgs))
 	}
 
 	// Refused every time: the error says so, and the server is not
-	// asked more often than there are steps. 413 means the same.
-	mu.Lock()
-	status = http.StatusRequestEntityTooLarge
-	refuse = 100
-	mu.Unlock()
+	// asked more often than there are steps.
+	set(100, http.StatusRequestEntityTooLarge)
 	before = f.count()
 	_, err := conv.SendUser(ctx, "fourth", nil)
 	if !errors.Is(err, ErrContextTooLong) {
@@ -540,16 +566,6 @@ func TestOpenAIConversationTooLong(t *testing.T) {
 	}
 	if got := f.count() - before; got != 2 {
 		t.Fatalf("after the last step: %d requests, want 2", got)
-	}
-	if msgs = oaMessages(t, f.seen(f.count()-1).body)[1:]; len(msgs) != 1 || msgs[0]["content"] != "fourth" {
-		t.Fatalf("last request: %s", oaJSON(msgs))
-	}
-
-	// With nothing to trim the first refusal is the end.
-	before = f.count()
-	fresh := f.provider(oaKey).NewConversation(ConversationConfig{Model: "m"})
-	if _, err = fresh.SendUser(ctx, "only", nil); !errors.Is(err, ErrContextTooLong) || f.count()-before != 1 {
-		t.Fatalf("nothing to trim: err %v requests %d", err, f.count()-before)
 	}
 }
 

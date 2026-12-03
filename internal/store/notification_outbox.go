@@ -443,6 +443,19 @@ SELECT id, target_id, kind, COALESCE(event_id, ''), case_id, payload_json,
 FROM notification_outbox
 `
 
+// CaseQueuedSince reports whether a notification about the case was
+// queued at or after since, whatever became of it.
+func (r *NotificationOutboxRepo) CaseQueuedSince(ctx context.Context, caseID string, since time.Time) (bool, error) {
+	var one int
+	err := r.db.QueryRowContext(ctx, `
+		SELECT 1 FROM notification_outbox WHERE kind = 'case' AND case_id = ? AND created_at >= ? LIMIT 1`,
+		caseID, FormatTime(since)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func scanNotificationOutbox(row rowScanner) (*NotificationOutboxRow, error) {
 	var n NotificationOutboxRow
 	var nextAttemptAt, createdAt, deliveredAt string

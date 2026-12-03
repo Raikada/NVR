@@ -16,12 +16,15 @@ package api //nolint:revive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/google/uuid"
 
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/logger"
@@ -430,11 +433,19 @@ func (r *autoRun) admitIncident(in *store.AIIncident, by caseCaller) (caseID str
 		if in.CaseID == extend.ID {
 			turn = autoTurnResume
 		}
+		// The lock is held over the write, so that an investigation
+		// continued after a stop either sees this incident waiting or
+		// has already taken it.
+		r.caseMu.Lock()
+		defer r.caseMu.Unlock()
+		if r.taken[in.ID] {
+			// The conversation a stop cut had been briefed with this
+			// incident too, and its investigator finishes it.
+			return "", 0, false
+		}
 		// Written before the incident can be left with another
 		// investigator, who writes how it ended.
 		r.setState(in.ID, store.AIIncidentInvestigating, "", extend.ID)
-		r.caseMu.Lock()
-		defer r.caseMu.Unlock()
 		if r.caseBusy[extend.ID] {
 			r.casePending[extend.ID] = append(r.casePending[extend.ID], in)
 			return "", 0, false
@@ -474,7 +485,12 @@ func (r *autoRun) admitIncident(in *store.AIIncident, by caseCaller) (caseID str
 func (r *autoRun) nextForCase(caseID string) []*store.AIIncident {
 	r.caseMu.Lock()
 	defer r.caseMu.Unlock()
-	batch := r.casePending[caseID]
+	var batch []*store.AIIncident
+	for _, in := range r.casePending[caseID] {
+		if !r.taken[in.ID] {
+			batch = append(batch, in)
+		}
+	}
 	delete(r.casePending, caseID)
 	if len(batch) == 0 {
 		delete(r.caseBusy, caseID)
@@ -490,20 +506,303 @@ func autoCaseTakesMore(c *store.Case) bool {
 	return c.Origin == store.CaseOriginAuto && c.Review == store.CaseReviewNeeded && c.State == store.CaseStateOpen
 }
 
+// Limits of taking an investigation up again. They are not settings.
+const (
+	// aiResumeWindow is how recent a stored investigation must be to be
+	// continued after a stop. It is the window resumeUnfinished uses
+	// for the incidents themselves.
+	aiResumeWindow = 2 * autoCatchUp
+	// aiInvestigationTries is how many runs one investigation gets when
+	// the provider fails for a moment: the first and one more.
+	aiInvestigationTries = 2
+	// aiInvestigationMinLeft is the least time that must be left of the
+	// investigation's time for another run to be worth starting.
+	aiInvestigationMinLeft = time.Minute
+
+	// autoTruncatedSentence says an answer hit the length limit.
+	autoTruncatedSentence = "The answer was cut off at the length limit."
+	// autoNotTakenUp is said of an investigation the recorder stopped
+	// in the middle of and nobody continued.
+	autoNotTakenUp = "The recorder stopped during this investigation and it was not taken up again."
+	// autoOrphanOutcome is the triage log's line for an incident whose
+	// investigation was closed that way.
+	autoOrphanOutcome = "Opened an investigation. The investigation stopped early."
+)
+
+// aiInvestigationRetryWait is how long an investigation waits before
+// it continues after the provider failed for a moment. A variable so
+// tests can shorten it.
+var aiInvestigationRetryWait = 2 * time.Minute
+
+// autoStoppedEarlyNote is the note a case gets when its investigation
+// did not finish.
+func autoStoppedEarlyNote(stopped string) string {
+	return "The automatic investigation stopped early. " + stopped +
+		" What it had added up to then is kept; the summary may be missing or unfinished."
+}
+
+// autoStoppedEarlyID is the id of that note for one conversation, so
+// it is added once however often the end of the investigation is
+// written.
+func autoStoppedEarlyID(conversationID string) string {
+	if conversationID == "" {
+		return ""
+	}
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("raikada:ai-stopped-early:"+conversationID)).String()
+}
+
+// autoStoppedOf is the sentence saying why a turn the journal records
+// as ended did not simply finish; empty when it did.
+func autoStoppedOf(turnEnded string) string {
+	switch turnEnded {
+	case store.AITurnSteps:
+		return aiStoppedTooManySteps
+	case store.AITurnTruncated:
+		return autoTruncatedSentence
+	}
+	return ""
+}
+
+// autoEarlierActions lists what an investigation that was cut off had
+// done to a camera or to the case, for the brief of the run that
+// starts afresh. A call that never ran is left out. It is empty when
+// there is nothing to list.
+func autoEarlierActions(calls []*store.AIToolCall, loc *time.Location) string {
+	var b strings.Builder
+	for _, call := range calls {
+		if !call.Acts || call.Outcome == store.AICallNotRun {
+			continue
+		}
+		at := call.StartedAt
+		if at.IsZero() {
+			at = call.FinishedAt
+		}
+		what := call.Summary
+		if what == "" {
+			what = call.Name
+		}
+		how := "may or may not have happened"
+		switch call.Outcome {
+		case store.AICallOK:
+			how = "done"
+		case store.AICallFailed:
+			how = "failed"
+		}
+		clock := "--:--:--"
+		if !at.IsZero() {
+			clock = at.In(loc).Format("15:04:05")
+		}
+		fmt.Fprintf(&b, "\n- %s %s - %s", clock, smartOneLine(what), how)
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "\n\nAn earlier run of this investigation was cut off. Before that it did the following. " +
+		"Do not repeat any of it because of the cut; look first." + b.String()
+}
+
+// supersede ends the stored conversation of an investigation that is
+// not continued, and returns what it had done for the brief of the run
+// that replaces it.
+func (r *autoRun) supersede(c *store.AIConversation, loc *time.Location) string {
+	p := r.p
+	if p.api.aiHarness().isLive(c.ID) {
+		// One case is worked on by one investigator, so this cannot be.
+		p.log(logger.Warn, "investigation %s: its earlier conversation is still running and was left alone", c.JobKey)
+		return ""
+	}
+	ctx, cancel := r.writeCtx()
+	defer cancel()
+	calls, err := p.api.Store.AIConversations.Calls(ctx, c.ID, 0)
+	if err != nil {
+		p.log(logger.Warn, "investigation %s: what its earlier run did could not be read: %v", c.JobKey, err)
+	}
+	p.api.aiEndStored(ctx, c, "superseded")
+	return autoEarlierActions(calls, loc)
+}
+
+// autoAnswer is what an investigation's turn left to be saved with the
+// case.
+type autoAnswer struct {
+	// conversationID is the stored conversation; empty when none started.
+	conversationID string
+	actorID        string
+	// rec heard the last run of the turn in this process.
+	rec *caseTurnRecorder
+	// continued: the turn was continued from its journal at least once,
+	// so what came before is only there. before is that part, read just
+	// before the last continuation, for when the journal is gone by the
+	// time the answer is saved.
+	continued bool
+	before    []defs.CaseMessagePart
+}
+
+// saveAnswer saves an investigation's turn with its case, once: the
+// message's id comes from the conversation.
+func (r *autoRun) saveAnswer(caseID string, ans autoAnswer) {
+	p := r.p
+	if !ans.continued || ans.conversationID == "" {
+		p.api.saveCaseAnswer(r.ctx, caseID, ans.actorID, ans.rec)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.ctx), caseChatSaveTimeout)
+	defer cancel()
+	// The recorder gives how the turn ended and its error sentence; the
+	// steps come from the journal, which has them all.
+	m := ans.rec.message(caseID, ans.actorID)
+	m.ID = aiTurnMessageID(ans.conversationID, 1)
+	parts := append(append([]defs.CaseMessagePart{}, ans.before...), caseMessageParts(m)...)
+	if _, err := p.api.Store.AIConversations.Get(ctx, ans.conversationID); err == nil {
+		if stored, terr := p.api.aiTranscriptOfTurn(ctx, ans.conversationID, 1); terr == nil {
+			parts = stored
+		}
+	}
+	if b, err := json.Marshal(parts); err == nil {
+		m.PartsJSON = string(b)
+	}
+	if err := p.api.Store.CaseMessages.Append(ctx, m); err != nil && !errors.Is(err, store.ErrCaseNotFound) {
+		p.log(logger.Warn, "investigation %s: the assistant's answer could not be saved: %v", caseID, err)
+	}
+}
+
+// caseMessageParts reads the parts of a message that is about to be saved.
+func caseMessageParts(m *store.CaseMessage) []defs.CaseMessagePart {
+	var parts []defs.CaseMessagePart
+	if m.PartsJSON != "" {
+		_ = json.Unmarshal([]byte(m.PartsJSON), &parts)
+	}
+	return parts
+}
+
+// saveStoredInvestigation saves the answer of a stored investigation from its
+// journal alone, with the error line given. It is saved once: the id
+// comes from the conversation.
+func (a *API) saveStoredInvestigation(ctx context.Context, c *store.AIConversation, errLine string) error {
+	if c.Turn <= 0 {
+		// Opened, and stopped before its brief was stored.
+		return nil
+	}
+	parts, err := a.aiTranscriptOfTurn(ctx, c.ID, c.Turn)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(parts)
+	if err != nil {
+		return err
+	}
+	err = a.Store.CaseMessages.Append(ctx, &store.CaseMessage{
+		ID: aiTurnMessageID(c.ID, c.Turn), CaseID: c.JobKey, Role: caseMessageRoleAssistant,
+		Author: c.Task + ":" + c.Model, PartsJSON: string(b), Ended: c.TurnEnded, Error: errLine,
+	})
+	if errors.Is(err, store.ErrCaseNotFound) {
+		// The case was deleted: there is no transcript to add to.
+		return nil
+	}
+	return err
+}
+
+// endStoredInvestigation ends the stored conversation with the id
+// given, if it is still there.
+func (r *autoRun) endStoredInvestigation(id, why string) {
+	ctx, cancel := r.writeCtx()
+	defer cancel()
+	if c, err := r.p.api.Store.AIConversations.Get(ctx, id); err == nil {
+		r.p.api.aiEndStored(ctx, c, why)
+	}
+}
+
+// runInvestigation runs an investigation's turn inside one time budget
+// that ends at deadline. resumeID continues a stored conversation
+// (why says why: "restart"); empty starts the one spec describes. When
+// the provider fails for a moment the turn waits and is continued
+// once, if enough of the budget is left. A turn that timed out or was
+// stopped is never continued. ans says what to save; res and err are
+// those of the last run that started.
+func (r *autoRun) runInvestigation(
+	spec aiTaskSpec, resumeID, why string, deadline time.Time,
+) (res *aiTaskResult, ans autoAnswer, err error) {
+	p := r.p
+	ans.conversationID = resumeID
+	for tries := 1; ; tries++ {
+		run := spec
+		rec := &caseTurnRecorder{}
+		run.OnEvent = rec.onEvent
+		if tries > 1 {
+			run.Timeout = time.Until(deadline)
+		}
+		var before []defs.CaseMessagePart
+		if resumeID != "" {
+			run.ResumeID = resumeID
+			run.ExtraAudit = map[string]string{"reason": why}
+			for k, v := range spec.ExtraAudit {
+				run.ExtraAudit[k] = v
+			}
+			before, _ = p.api.aiTranscriptOfTurn(r.ctx, resumeID, 1)
+		}
+		next, nerr := p.api.runAITask(r.ctx, run)
+		if next == nil && res != nil {
+			// The continuation could not start. What the run before it
+			// reported stands, and its conversation is not kept.
+			r.endStoredInvestigation(res.SessionID, "error")
+			res.Resumable = false
+			return res, ans, err
+		}
+		res, err = next, nerr
+		if res == nil {
+			return nil, ans, err
+		}
+		ans.conversationID, ans.actorID, ans.rec = res.SessionID, res.ActorID, rec
+		if resumeID != "" {
+			ans.continued, ans.before = true, before
+		}
+		if !res.Resumable {
+			return res, ans, err
+		}
+		// The provider failed for a moment and the conversation is kept.
+		again := tries < aiInvestigationTries &&
+			time.Until(deadline)-aiInvestigationRetryWait >= aiInvestigationMinLeft
+		if again {
+			select {
+			case <-r.ctx.Done():
+				again = false
+			case <-time.After(aiInvestigationRetryWait):
+			}
+		}
+		if !again {
+			return res, ans, err
+		}
+		resumeID, why = res.SessionID, "retry"
+	}
+}
+
 // investigateCase runs one turn of the assistant's model on a case
 // for the incidents given: the one it was opened for, or those being
 // added to it. The caller has marked the case as being worked on.
+//
+// An investigation the recorder stopped in the middle of is found by
+// its stored conversation. When that conversation can still be used it
+// is continued where it was, or, if the model had already finished,
+// only what follows the turn is done. Otherwise it is ended and a
+// fresh turn is told what the earlier one did.
 func (r *autoRun) investigateCase(caseID string, batch []*store.AIIncident, turn autoTurn, assistant aiSettings) {
 	p, ctx := r.p, r.ctx
 	if ctx.Err() != nil || len(batch) == 0 {
 		return
 	}
-	loc := p.location(ctx)
-	first := batch[0]
-	score := 0
-	for _, in := range batch {
-		score = max(score, *in.Score)
+	// What the last run of the recorder left of the assistant's
+	// conversations is settled before this one is looked for.
+	if err := p.api.aiRecoverOnce(ctx); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		for _, in := range batch {
+			r.failIncident(in, fmt.Sprintf("Scored %d, but the investigation could not start: %s", *in.Score, sentenceOf(err)))
+		}
+		return
 	}
+	started := time.Now()
+	deadline := started.Add(p.investigationTimeout)
+	loc := p.location(ctx)
 	previousScore := 0
 	if turn != autoTurnNew {
 		// The owner may have reviewed the case since the incidents
@@ -527,6 +826,32 @@ func (r *autoRun) investigateCase(caseID string, batch []*store.AIIncident, turn
 			return
 		}
 		previousScore = c.Score
+	}
+
+	// The conversation an earlier run left for this case, if any.
+	stored, ferr := p.api.Store.AIConversations.FindByJob(ctx, store.AIConvInvestigation, caseID)
+	if ferr != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		p.log(logger.Warn, "investigation %s: its earlier conversation could not be looked for: %v", caseID, ferr)
+		stored = nil
+	}
+	// It belongs to the incidents it was briefed with, whichever
+	// incident of the case came back first after the stop.
+	covers := false
+	if stored != nil && turn == autoTurnResume {
+		batch, covers = r.takeBriefed(stored, caseID, batch)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+	first := batch[0]
+	score := 0
+	for _, in := range batch {
+		score = max(score, *in.Score)
+	}
+	if turn != autoTurnNew {
 		for _, in := range batch {
 			if _, rerr := p.api.raiseCaseScore(ctx, caseID, *in.Score, in.Category); rerr != nil {
 				p.log(logger.Warn, "investigation %s: its score could not be raised: %v", caseID, rerr)
@@ -544,89 +869,301 @@ func (r *autoRun) investigateCase(caseID string, batch []*store.AIIncident, turn
 		return
 	}
 	by := autoCaseCaller(assistant.Model, first.ID)
-
-	brief := autoBrief(loc, briefed, turn)
-	if err := p.api.saveCaseQuestion(ctx, caseID, autoActorName, brief); err != nil {
-		p.log(logger.Warn, "investigation %s: the brief could not be saved: %v", caseID, err)
+	end := autoWrapUp{
+		caseID: caseID, batch: batch, turn: turn, by: by, loc: loc, score: score, previousScore: previousScore,
 	}
-	rec := &caseTurnRecorder{}
-	res, runErr := p.api.runAITask(ctx, aiTaskSpec{
+
+	usable := false
+	if covers && stored.State == store.AIConvInterrupted &&
+		stored.Model == assistant.Model && stored.Effort == assistant.Effort &&
+		p.now().Sub(stored.UpdatedAt) <= aiResumeWindow {
+		conn, cerr := p.api.aiConnectionFor(ctx, assistant.ConnectionID)
+		usable = cerr == nil && conn.ID == stored.ConnectionID
+	}
+
+	if usable && stored.TurnEnded != "" {
+		// The model had finished before the stop. Only what follows the
+		// turn is done: no model is called.
+		wctx, cancel := r.writeCtx()
+		serr := p.api.saveStoredInvestigation(wctx, stored, "")
+		cancel()
+		if serr != nil {
+			// The conversation is kept; it is finished later (the next
+			// start, or the pass that closes investigations nobody
+			// took up).
+			for _, in := range batch {
+				r.failIncident(in, fmt.Sprintf("Scored %d, but the investigation it belongs with could not be read: %s", *in.Score, sentenceOf(serr)))
+			}
+			return
+		}
+		end.stopped = autoStoppedOf(stored.TurnEnded)
+		end.conversationID, end.afterStop, end.since = stored.ID, true, stored.CreatedAt
+		end.finish = func() {
+			fctx, fcancel := r.writeCtx()
+			defer fcancel()
+			p.api.aiEndStored(fctx, stored, "done")
+		}
+		r.wrapUp(end)
+		return
+	}
+
+	spec := aiTaskSpec{
 		Task: aiTaskInvestigation, ConnectionID: assistant.ConnectionID, Model: assistant.Model, Effort: assistant.Effort,
-		System: autoInvestigatorPrompt, Brief: brief, Tools: caseChatTools,
+		System: autoInvestigatorPrompt, Tools: caseChatTools,
 		OnBehalfOf: autoOnBehalfOf, ActorName: autoActorName, CorrelationID: first.ID,
-		CaseID: caseID, Timeout: p.investigationTimeout, OnEvent: rec.onEvent,
+		CaseID: caseID, Timeout: p.investigationTimeout,
 		ExtraAudit: map[string]string{"incident": strings.Join(ids, ",")},
-	})
-	actorID := by.Actor.ID
-	if res != nil {
-		actorID = res.ActorID
+		Kind:       store.AIConvInvestigation, JobKey: caseID, Keep: true,
+		Subjects: strings.Join(ids, ","),
 	}
-	p.api.saveCaseAnswer(ctx, caseID, actorID, rec)
+	var (
+		res    *aiTaskResult
+		runErr error
+		ans    autoAnswer
+		ran    bool
+	)
+	if usable {
+		// Cut in the middle of its turn: the same conversation goes on.
+		// The brief is already the case's question.
+		res, ans, runErr = r.runInvestigation(spec, stored.ID, "restart", deadline)
+		// A continuation that could not start (the conversation is gone
+		// or cannot be read) is not this turn: a fresh one is run.
+		ran = res != nil
+		if ran {
+			end.afterStop, end.since = true, stored.CreatedAt
+		} else if again, gerr := p.api.Store.AIConversations.Get(ctx, stored.ID); gerr == nil {
+			// It cannot be continued after all: ended below, and a fresh
+			// turn is told what it did.
+			stored = again
+		} else {
+			stored = nil
+		}
+	}
+	if !ran {
+		earlier := ""
+		if stored != nil {
+			earlier = r.supersede(stored, loc)
+		}
+		spec.Brief = autoBrief(loc, briefed, turn) + earlier
+		if err := p.api.saveCaseQuestion(ctx, caseID, autoActorName, spec.Brief); err != nil {
+			p.log(logger.Warn, "investigation %s: the brief could not be saved: %v", caseID, err)
+		}
+		res, ans, runErr = r.runInvestigation(spec, "", "", deadline)
+	}
 
+	if ans.rec == nil {
+		// No run started; the saved turn says so.
+		ans.rec = &caseTurnRecorder{}
+	}
+	if ans.actorID == "" {
+		ans.actorID = by.Actor.ID
+	}
+	r.saveAnswer(caseID, ans)
+
+	switch {
+	case res == nil && runErr != nil:
+		end.stopped = "It could not start: " + sentenceOf(runErr)
+	case res != nil:
+		end.stopped = res.Stopped
+		end.conversationID = res.SessionID
+		if res.Resumable {
+			// The provider failed again, or too little time is left: the
+			// conversation is not kept for another try.
+			r.endStoredInvestigation(res.SessionID, "error")
+		}
+		end.finish = func() { p.api.aiFinishTask(res, "done") }
+	}
+	r.wrapUp(end)
+}
+
+// takeBriefed makes the turn after a stop about the incidents the
+// stored conversation was briefed with. After a restart the unfinished
+// incidents of a case come back one by one, in no certain order; the
+// conversation is theirs together, and none of them may be given a
+// second investigation because another came back first.
+//
+// It returns those incidents: the ones of the batch, and the others of
+// the case that are still unfinished, which are taken from wherever
+// they wait. Incidents of the batch the conversation was not briefed
+// with are left for the turn after this one. ok is false when the
+// conversation is about none of the case's unfinished incidents; the
+// batch is then returned as it was.
+func (r *autoRun) takeBriefed(
+	stored *store.AIConversation, caseID string, batch []*store.AIIncident,
+) (mine []*store.AIIncident, ok bool) {
+	p := r.p
+	briefed := map[string]bool{}
+	for _, id := range strings.Split(stored.Subjects, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			briefed[id] = true
+		}
+	}
+	if len(briefed) == 0 && stored.CorrelationID != "" {
+		// Stored without its incidents: it was opened for this one.
+		briefed[stored.CorrelationID] = true
+	}
+	inBatch := map[string]bool{}
+	var rest []*store.AIIncident
+	for _, in := range batch {
+		inBatch[in.ID] = true
+		if briefed[in.ID] {
+			mine = append(mine, in)
+		} else {
+			rest = append(rest, in)
+		}
+	}
+	rows, err := p.api.Store.AIIncidents.ListByCase(r.ctx, caseID)
+	if err != nil {
+		if r.ctx.Err() != nil {
+			return batch, false
+		}
+		// Only the batch is known. An incident missed here is
+		// investigated on its own, which is what happened before.
+		p.log(logger.Warn, "investigation %s: its incidents could not be read: %v", caseID, err)
+	}
+	var others []*store.AIIncident
+	for _, in := range rows {
+		unfinished := in.State == store.AIIncidentPending || in.State == store.AIIncidentInvestigating
+		if briefed[in.ID] && !inBatch[in.ID] && unfinished && in.Score != nil {
+			others = append(others, in)
+		}
+	}
+	if len(mine)+len(others) == 0 {
+		return batch, false
+	}
+	r.caseMu.Lock()
+	for _, in := range others {
+		r.taken[in.ID] = true
+	}
+	waiting := rest
+	for _, in := range r.casePending[caseID] {
+		if !r.taken[in.ID] {
+			waiting = append(waiting, in)
+		}
+	}
+	if len(waiting) > 0 {
+		r.casePending[caseID] = waiting
+	} else {
+		delete(r.casePending, caseID)
+	}
+	r.caseMu.Unlock()
+	for _, in := range others {
+		// From here its copy in the queue is dropped, and this
+		// investigator writes how it ended.
+		r.setState(in.ID, store.AIIncidentInvestigating, "", caseID)
+	}
+	return append(mine, others...), true
+}
+
+// autoWrapUp is what the end of an investigation needs: everything
+// that is written after the model's turn.
+type autoWrapUp struct {
+	caseID string
+	batch  []*store.AIIncident
+	turn   autoTurn
+	by     caseCaller
+	loc    *time.Location
+	// score is the highest of the batch; previousScore the case's
+	// before this turn.
+	score, previousScore int
+	// stopped says why the turn did not simply finish; empty when it did.
+	stopped string
+	// conversationID is the stored conversation of the turn, when one
+	// started.
+	conversationID string
+	// afterStop: the conversation was begun before a stop of the
+	// recorder, at since. A notification queued for the case since then
+	// was this investigation's, and is not sent a second time.
+	afterStop bool
+	since     time.Time
+	// finish removes the stored conversation. It runs last, after the
+	// incidents say how they ended: until then a stop of the recorder
+	// leaves a conversation that says its turn had ended, and all of
+	// this is done again without calling a model.
+	finish func()
+}
+
+// wrapUp writes how an investigation ended: the note when it stopped
+// early, the notification, the incidents' state, and last the end of
+// its stored conversation. Every step is safe to repeat.
+func (r *autoRun) wrapUp(w autoWrapUp) {
+	p := r.p
 	outcome := "Opened an investigation."
-	switch turn {
+	switch w.turn {
 	case autoTurnAdd:
 		outcome = "Added to an investigation that was already open."
 	case autoTurnResume:
 		outcome = "Took up its investigation again after a stop."
 	}
-	stopped := ""
-	switch {
-	case res == nil && runErr != nil:
-		stopped = "It could not start: " + sentenceOf(runErr)
-	case res != nil:
-		stopped = res.Stopped
-	}
 	// From here on the writes must land even if the run was stopped
 	// during the turn: the case exists and has to say how it ended.
 	wctx, cancel := r.writeCtx()
 	defer cancel()
-	if stopped != "" {
-		note := "The automatic investigation stopped early. " + stopped +
-			" What it had added up to then is kept; the summary may be missing or unfinished."
-		if _, err := p.api.addCaseItem(wctx, caseID, defs.CaseItemCreate{Kind: defs.CaseItemNote, Text: note}, by); err != nil {
-			p.log(logger.Warn, "investigation %s: the note that it stopped early could not be added: %v", caseID, err)
+	if w.stopped != "" {
+		by := w.by
+		by.ItemID = autoStoppedEarlyID(w.conversationID)
+		if _, err := p.api.addCaseItem(wctx, w.caseID, defs.CaseItemCreate{Kind: defs.CaseItemNote, Text: autoStoppedEarlyNote(w.stopped)}, by); err != nil {
+			p.log(logger.Warn, "investigation %s: the note that it stopped early could not be added: %v", w.caseID, err)
 		}
-		outcome += " The investigation stopped early. " + stopped
+		outcome += " The investigation stopped early. " + w.stopped
 	}
-	// The state is written last: an incident that reads as finished in
-	// the triage log is finished.
-	defer func() {
-		for _, in := range batch {
-			r.setState(in.ID, store.AIIncidentCaseOpened, outcome, caseID)
-		}
-	}()
+	if notice, ok := r.caseNotice(wctx, w); ok {
+		r.sendNotice(notice)
+	}
+	// The state is written after the notification: an incident that
+	// reads as finished in the triage log is finished.
+	for _, in := range w.batch {
+		r.setState(in.ID, store.AIIncidentCaseOpened, outcome, w.caseID)
+	}
+	if w.finish != nil {
+		w.finish()
+	}
+}
 
+// caseNotice is the notification an investigation ends with, and
+// whether one is sent at all.
+func (r *autoRun) caseNotice(wctx context.Context, w autoWrapUp) (notifications.CaseNotice, bool) {
+	p := r.p
+	first := w.batch[0]
 	// One notification per case. An incident added to a case notifies
 	// again only when it makes the case more urgent than it was. A
 	// case whose first investigation never finished has not been
 	// notified yet, whichever incident finishes first.
-	severity := autoSeverity(max(score, previousScore))
-	if turn != autoTurnNew && autoSeverityRank(severity) <= autoSeverityRank(autoSeverity(previousScore)) {
+	severity := autoSeverity(max(w.score, w.previousScore))
+	if w.turn != autoTurnNew && autoSeverityRank(severity) <= autoSeverityRank(autoSeverity(w.previousScore)) {
 		notified := false
-		earlier, lerr := p.api.Store.AIIncidents.ListByCase(wctx, caseID)
+		earlier, lerr := p.api.Store.AIIncidents.ListByCase(wctx, w.caseID)
 		for _, e := range earlier {
 			notified = notified || e.State == store.AIIncidentCaseOpened
 		}
 		if notified || lerr != nil {
-			return
+			return notifications.CaseNotice{}, false
+		}
+	}
+	if w.afterStop {
+		// The recorder may have stopped after it queued the notification
+		// and before it wrote that the incidents were finished. An error
+		// reading the outbox does not skip: a second notice is the
+		// lesser harm.
+		if queued, qerr := p.api.Store.NotificationOutbox.CaseQueuedSince(wctx, w.caseID, w.since); qerr == nil && queued {
+			return notifications.CaseNotice{}, false
 		}
 	}
 	notice := notifications.CaseNotice{
-		CaseID: caseID, Title: p.incidentTitle(wctx, first, loc), Summary: first.Reason,
-		Score: max(score, previousScore), Category: first.Category, Severity: severity,
+		CaseID: w.caseID, Title: p.incidentTitle(wctx, first, w.loc), Summary: first.Reason,
+		Score: max(w.score, w.previousScore), Category: first.Category, Severity: severity,
 		Origin: string(defs.CaseOriginAuto), Review: string(defs.CaseReviewNeeded),
 	}
-	if detail, err := p.api.loadCaseDetail(wctx, caseID); err == nil {
+	if detail, err := p.api.loadCaseDetail(wctx, w.caseID); err == nil {
 		if detail.Review != defs.CaseReviewNeeded || detail.State != defs.CaseStateOpen {
 			// The owner reviewed it while it was being investigated:
 			// there is nothing left to ask them to review.
-			return
+			return notifications.CaseNotice{}, false
 		}
 		notice.Title, notice.Score, notice.Category = detail.Title, detail.Score, detail.Category
 		if strings.TrimSpace(detail.Summary) != "" {
 			notice.Summary = detail.Summary
 		}
 	}
-	r.sendNotice(notice)
+	return notice, true
 }

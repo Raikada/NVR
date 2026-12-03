@@ -19,6 +19,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/extensions"
+	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 	"github.com/bluenviron/mediamtx/internal/store"
 )
@@ -381,7 +382,8 @@ func (a *API) onV1AIConnectionPatch(ctx *gin.Context) {
 	}
 	if replaced {
 		a.auditAIConnection(ctx, auditActionAIConnectionReplaced, saved)
-		// Conversations opened with the old key are closed.
+		// Conversations opened with the old key are closed, in memory
+		// and stored.
 		a.dropAIConversations(id)
 	}
 	ctx.JSON(http.StatusOK, aiConnectionOut(saved))
@@ -695,19 +697,80 @@ type aiSession struct {
 	model        string
 	// effort is how hard the model thinks in this conversation; like
 	// the model, it was fixed when the conversation was opened.
-	effort  string
+	effort string
+	// conv is the model's own memory of the conversation. It is nil
+	// after a turn that did not end with an answer, and in a session
+	// made from the journal: aiRebuild builds it when it is next needed.
 	conv    ai.Conversation
 	toolbox *aiToolbox
 
 	mu sync.Mutex // one question at a time
 	// usage is what the conversation consumed, for the audit entry
-	// written when it ends.
+	// written when it ends. Helpers add to it from other goroutines,
+	// so every write goes through addUsage.
+	usageMu  sync.Mutex
 	usage    ai.Usage
 	closed   bool
 	lastUsed time.Time
 	// primed is set once the first question has been sent. A case
 	// chat describes the case to the model in that first question.
 	primed bool
+
+	// What follows is the conversation's journal (ai_journal.go). A
+	// session without one (a structured call) is not stored.
+
+	// kind is the kind of conversation in the journal (store.AIConv*).
+	kind string
+	// system is the fixed prompt the conversation was opened with.
+	system string
+	// turn counts the user messages so far; turnSeq is the journal's
+	// number of the newest one.
+	turn    int
+	turnSeq int
+	// turnEnded is how the newest turn ended, in the journal's words;
+	// empty while it runs and after it failed.
+	turnEnded string
+	// turnImages are the pictures sent with the newest turn's message.
+	// They are kept only here, and go back on that message whenever
+	// the conversation is rebuilt during the turn.
+	turnImages [][]byte
+	journal    *aiJournal
+	// interrupted: the last turn was cut off, and the next message
+	// says so to the model.
+	interrupted bool
+	// unsettled is the end of a turn that could not be written to the
+	// journal; the next turn writes it first.
+	unsettled *aiCloseSpec
+	// lastUsage is what the newest reply consumed: how full the
+	// model's context is.
+	lastUsage ai.Usage
+	// picBytes is the size of the pictures the model conversation holds.
+	picBytes int64
+	// compactions and refusals count, within one turn, how often the
+	// conversation was shortened and how often the provider refused it
+	// for its size.
+	compactions int
+	refusals    int
+	// shortenedAt is one more than the journal's newest number when the
+	// conversation was last shortened in this turn; 0 when it was not.
+	shortenedAt int
+}
+
+// replySeq is the journal's newest number; 0 without a journal.
+func (s *aiSession) replySeq() int {
+	if s.journal == nil {
+		return 0
+	}
+	s.journal.mu.Lock()
+	defer s.journal.mu.Unlock()
+	return s.journal.seq
+}
+
+// addUsage adds what a call consumed to the conversation's total.
+func (s *aiSession) addUsage(u ai.Usage) {
+	s.usageMu.Lock()
+	s.usage.Add(u)
+	s.usageMu.Unlock()
 }
 
 type aiSessionStore struct {
@@ -733,21 +796,45 @@ func (a *API) aiSessions() *aiSessionStore {
 
 // dropAIConversations forgets the conversations opened with one
 // connection, or all of them when connectionID is empty, in the plain
-// chat and in investigations alike.
+// chat and in investigations alike, and ends the stored ones. A
+// conversation that is answering this moment finishes its turn; it is
+// ended when it is next asked for.
 func (a *API) dropAIConversations(connectionID string) {
 	for _, s := range []*aiSessionStore{a.aiSessions(), a.caseChatSessions()} {
+		var dropped []*aiSession
 		if connectionID == "" {
-			s.dropAll()
+			dropped = s.dropAll()
 		} else {
-			s.dropConnection(connectionID)
+			dropped = s.dropConnection(connectionID)
+		}
+		for _, sess := range dropped {
+			if sess.mu.TryLock() {
+				sess.closed = true
+				sess.mu.Unlock()
+			}
 		}
 	}
+	wctx, cancel := aiJournalCtx(context.Background())
+	defer cancel()
+	a.aiEndConnectionStored(wctx, connectionID)
 }
 
 func (s *aiSessionStore) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.sessions)
+}
+
+// byID finds a session by the id of its conversation.
+func (s *aiSessionStore) byID(id string) *aiSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, sess := range s.sessions {
+		if sess.id == id {
+			return sess
+		}
+	}
+	return nil
 }
 
 func (s *aiSessionStore) get(key, userID string) *aiSession {
@@ -802,20 +889,30 @@ func (s *aiSessionStore) remove(sess *aiSession) {
 	s.mu.Unlock()
 }
 
-func (s *aiSessionStore) dropConnection(connectionID string) {
+// dropConnection forgets the sessions of one connection and returns them.
+func (s *aiSessionStore) dropConnection(connectionID string) []*aiSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var dropped []*aiSession
 	for key, sess := range s.sessions {
 		if sess.connectionID == connectionID {
+			dropped = append(dropped, sess)
 			delete(s.sessions, key)
 		}
 	}
+	return dropped
 }
 
-func (s *aiSessionStore) dropAll() {
+// dropAll forgets every session and returns them.
+func (s *aiSessionStore) dropAll() []*aiSession {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	dropped := make([]*aiSession, 0, len(s.sessions))
+	for _, sess := range s.sessions {
+		dropped = append(dropped, sess)
+	}
 	s.sessions = map[string]*aiSession{}
-	s.mu.Unlock()
+	return dropped
 }
 
 func (a *API) auditAISession(action string, sess *aiSession, extra map[string]string) {
@@ -845,14 +942,27 @@ func (a *API) endAISession(sess *aiSession, why string) {
 }
 
 // endAISessionLocked is endAISession for a caller that holds sess.mu.
+// A conversation that has a journal loses it here: every way it ends
+// removes what was stored of it.
 func (a *API) endAISessionLocked(sess *aiSession, why string) {
+	sess.usageMu.Lock()
 	usage := sess.usage
+	sess.usageMu.Unlock()
 	sess.closed = true
 	a.auditAISession(auditActionAISessionEnded, sess, map[string]string{
 		"reason":        why,
 		"input_tokens":  fmt.Sprint(usage.InputTokens + usage.CacheReadTokens + usage.CacheWriteTokens),
 		"output_tokens": fmt.Sprint(usage.OutputTokens),
 	})
+	if sess.journal == nil {
+		return
+	}
+	wctx, cancel := aiJournalCtx(context.Background())
+	defer cancel()
+	if err := a.Store.AIConversations.Delete(wctx, sess.id); err != nil {
+		// The sweep removes it later.
+		a.Log(logger.Warn, "assistant: an ended conversation could not be removed (%s): %v", sess.id, err)
+	}
 }
 
 // aiSessionSpec is what differs between the kinds of conversation:
@@ -884,6 +994,17 @@ type aiSessionSpec struct {
 	// actorName is the name a case shows for what the tools added;
 	// empty means the chat's.
 	actorName string
+
+	// kind is the kind of conversation in the journal (store.AIConv*);
+	// empty means the plain chat.
+	kind string
+	// jobKey finds a background conversation again after a stop.
+	jobKey string
+	// subjects is stored with the conversation: what it is about, for
+	// the caller to read after a stop.
+	subjects string
+	// parentID is the conversation that started a helper.
+	parentID string
 }
 
 // aiConnectionFor returns the connection a setting names. When it
@@ -922,6 +1043,15 @@ func (a *API) openAISession(
 	if err != nil {
 		return nil, err
 	}
+	// Nothing of this process is written to the journal before what
+	// the last run left there is settled.
+	if err := a.aiRecoverOnce(rctx); err != nil {
+		return nil, fmt.Errorf("%w: %v", errAIJournalRead, err)
+	}
+	kind := spec.kind
+	if kind == "" {
+		kind = store.AIConvChat
+	}
 	task := spec.task
 	if task == "" {
 		task = aiTaskCopilot
@@ -944,6 +1074,8 @@ func (a *API) openAISession(
 		model:        settings.Model,
 		effort:       settings.Effort,
 		lastUsed:     time.Now(),
+		kind:         kind,
+		system:       spec.system,
 		toolbox: &aiToolbox{
 			api:           a,
 			role:          role,
@@ -956,12 +1088,26 @@ func (a *API) openAISession(
 			actorName:     spec.actorName,
 		},
 	}
+	sess.toolbox.sess = sess
+	sess.journal = newAIJournal(a, sess)
 	sess.conv = provider.NewConversation(ai.ConversationConfig{
 		Model:  settings.Model,
 		System: spec.system,
-		Tools:  aiToolDefsOf(spec.tools, role),
+		Tools:  aiToolDefsOf(sess.toolbox.toolList(), role),
 		Effort: settings.Effort,
 	})
+	// The conversation is stored before anything is done in it.
+	wctx, cancel := context.WithTimeout(rctx, aiJournalWriteTimeout)
+	err = a.Store.AIConversations.Insert(wctx, &store.AIConversation{
+		ID: id, Kind: kind, State: store.AIConvIdle, Task: task, UserID: userID, Role: string(role),
+		ConnectionID: conn.ID, Model: settings.Model, Effort: settings.Effort,
+		CaseID: spec.caseID, JobKey: spec.jobKey, Subjects: spec.subjects, ParentID: spec.parentID,
+		CorrelationID: correlationID, ActorName: spec.actorName,
+	})
+	cancel()
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errAIJournalWrite, err)
+	}
 	if spec.sessions != nil {
 		for _, old := range spec.sessions.put(sess) {
 			a.endAISession(old, "idle")
@@ -1096,8 +1242,16 @@ func (a *API) onV1AIChat(ctx *gin.Context) {
 	}
 	var sess *aiSession
 	if call.req.SessionID != "" {
-		sess = a.aiSessions().get(call.req.SessionID, call.userID)
-		if sess == nil {
+		var err error
+		sess, err = a.aiChatSession(ctx.Request.Context(), call.req.SessionID, call.userID, clientIP(ctx))
+		switch {
+		case errors.Is(err, errAIStillAnswering):
+			a.writeError(ctx, http.StatusConflict, err)
+			return
+		case err != nil:
+			a.writeError(ctx, http.StatusInternalServerError, fmt.Errorf("%w: %v", errAIJournalRead, err))
+			return
+		case sess == nil:
 			a.writeError(ctx, http.StatusNotFound, errAIConversationEnded)
 			return
 		}
@@ -1105,8 +1259,15 @@ func (a *API) onV1AIChat(ctx *gin.Context) {
 		var err error
 		sess, err = a.openAISession(ctx.Request.Context(), aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
 			sessions: a.aiSessions(), system: aiSystemPrompt, tools: aiTools, sourceIP: clientIP(ctx),
+			kind: store.AIConvChat,
 		})
-		if err != nil {
+		switch {
+		case errors.Is(err, errAIJournalRead), errors.Is(err, errAIJournalWrite):
+			// The database failed, as it can for a chat that is
+			// continued: this is not the assistant being off.
+			a.writeError(ctx, http.StatusInternalServerError, err)
+			return
+		case err != nil:
 			a.writeError(ctx, http.StatusConflict, err)
 			return
 		}
@@ -1137,6 +1298,39 @@ func (a *API) onV1AIChat(ctx *gin.Context) {
 	a.runAITurn(ctx, aiTurn{sess: sess, sessions: a.aiSessions(), call: call, question: call.req.Message})
 }
 
+// aiChatSession finds a person's plain chat by its id: in memory, or
+// in the journal, from which it is loaded. So a chat's id outlives a
+// failed turn and a restart for as long as it would have lived in
+// memory. nil when there is none that is this user's.
+func (a *API) aiChatSession(rctx context.Context, id, userID, sourceIP string) (*aiSession, error) {
+	sessions := a.aiSessions()
+	if sess := sessions.get(id, userID); sess != nil {
+		return sess, nil
+	}
+	h := a.aiHarness()
+	h.loadMu.Lock()
+	defer h.loadMu.Unlock()
+	if sess := sessions.get(id, userID); sess != nil {
+		return sess, nil
+	}
+	// The row is read after what the last run left is settled, so it is
+	// not read as running when it was only cut by a restart.
+	if err := a.aiRecoverOnce(rctx); err != nil {
+		return nil, err
+	}
+	c, err := a.Store.AIConversations.Get(rctx, id)
+	if errors.Is(err, store.ErrAIConversationNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.Kind != store.AIConvChat || c.UserID != userID {
+		return nil, nil
+	}
+	return a.aiLoadSession(rctx, c, sourceIP, sessions)
+}
+
 // aiTurn is one question put to a conversation.
 type aiTurn struct {
 	sess *aiSession
@@ -1162,6 +1356,19 @@ type aiTurn struct {
 	// it lets go; a job is the only one that can reach its session and
 	// wants the audit entry written before it carries on.
 	endNow bool
+
+	// lead is what the recorder puts in front of the question besides
+	// the time line: a case chat's description of the case, a helper's
+	// task prefix. The journal stores it apart from the question.
+	lead string
+	// resume continues a conversation that was cut off: no message is
+	// sent, and the model goes on from the journal.
+	resume bool
+	// maxRounds limits the tool rounds; 0 means ai.MaxToolRounds.
+	maxRounds int
+	// settleLater: the caller saves something after the turn and calls
+	// aiSettleTurn itself once that is done.
+	settleLater bool
 }
 
 // aiTurnOutcome is how a turn went, for a caller that is not a
@@ -1183,8 +1390,9 @@ type aiTurnOutcome struct {
 	message string
 	// err is set when the turn failed or was cancelled part way.
 	err error
-	// sessionEnded says the conversation was ended here (failure, too
-	// many steps or refusal) and cannot be continued.
+	// sessionEnded says the conversation was ended here (a refusal,
+	// or a journal it cannot be rebuilt from) and cannot be continued.
+	// After a failure or too many steps it is kept.
 	sessionEnded bool
 }
 
@@ -1212,6 +1420,11 @@ func (a *API) runAITurn(ctx *gin.Context, t aiTurn) {
 // steps, and writes the audit entries. Every chat and every background job goes through here.
 // Each event goes to t.onEvent and then to send; either may be nil.
 // The caller holds sess.mu, or is the only one with the session.
+//
+// Every step is written to the conversation's journal before the next
+// one is taken. A turn that fails, is stopped or takes too many steps
+// leaves the conversation stored and interrupted: the next message
+// rebuilds the model's memory from the journal and goes on.
 func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AIChatEvent)) *aiTurnOutcome {
 	sess := t.sess
 	out := &aiTurnOutcome{}
@@ -1233,7 +1446,98 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 			go a.endAISession(sess, why)
 		}
 	}
-	emit(defs.AIChatEvent{Type: defs.AIChatEventSession, SessionID: sess.id})
+	// notStarted is a turn the journal would not take: nothing ran,
+	// and the conversation is kept as it was.
+	notStarted := func(msg string, err error) *aiTurnOutcome {
+		out.err, out.message = err, msg
+		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: msg, Resumable: true})
+		return out
+	}
+	// gone is a conversation whose stored row was removed under it
+	// (its connection was replaced): whoever removed it wrote its end.
+	gone := func() *aiTurnOutcome {
+		sess.closed = true
+		out.sessionEnded = true
+		t.sessions.remove(sess)
+		out.err, out.message = errAIConversationEnded, errAIConversationEnded.Error()
+		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: out.message})
+		return out
+	}
+	// A person is told that the next message goes on from here; a
+	// background job has nobody to tell.
+	hint := ""
+	if sess.kind == store.AIConvChat || sess.kind == store.AIConvCaseChat {
+		hint = aiContinueHint
+	}
+	convs := a.Store.AIConversations
+
+	// What the last run of the recorder left unfinished is settled
+	// before anything of this turn is written.
+	if err := a.aiRecoverOnce(rctx); err != nil {
+		return notStarted(aiJournalUnreadable, fmt.Errorf("%w: %v", errAIJournalRead, err))
+	}
+	// The end of the last turn, if it could not be written then.
+	if sess.unsettled != nil {
+		wctx, cancel := aiJournalCtx(rctx)
+		c, err := convs.Get(wctx, sess.id)
+		if err == nil {
+			_, _, err = a.aiCloseRound(wctx, c, sess.toolbox, *sess.unsettled)
+		}
+		cancel()
+		if errors.Is(err, store.ErrAIConversationNotFound) {
+			return gone()
+		}
+		if err != nil {
+			return notStarted(aiJournalUnwritable, fmt.Errorf("%w: %v", errAIJournalWrite, err))
+		}
+		if sess.unsettled.TurnEnded != "" {
+			sess.turnEnded = sess.unsettled.TurnEnded
+		}
+		sess.unsettled = nil
+	}
+
+	// The time goes here, not in the system prompt, so the prompt
+	// stays byte-identical and cached.
+	now := time.Now()
+	zone, _ := now.Zone()
+	lead := fmt.Sprintf("[Current time: %s. Recorder time zone: %s (%s).]\n\n",
+		now.Format(time.RFC3339), now.Location().String(), zone)
+	if sess.interrupted {
+		lead += aiInterruptedNote
+	}
+	lead += t.lead
+	question := lead + t.question
+
+	wctx, cancel := context.WithTimeout(rctx, aiJournalWriteTimeout)
+	if t.resume {
+		// No message is sent: the journal already holds what is to be
+		// answered.
+		ok, err := convs.Claim(wctx, sess.id, store.AIConvInterrupted, store.AIConvRunning)
+		cancel()
+		if err != nil || !ok {
+			out.err, out.message = errAIResumeGone, errAIResumeGone.Error()
+			return out
+		}
+	} else {
+		// The message is stored before the model sees it: what the
+		// recorder put in front, and the question, apart.
+		seq, turn, err := convs.AppendUser(wctx, sess.id, lead, t.question, len(t.images))
+		cancel()
+		if errors.Is(err, store.ErrAIConversationNotFound) {
+			return gone()
+		}
+		if err != nil {
+			return notStarted(aiJournalUnwritable, fmt.Errorf("%w: %v", errAIJournalWrite, err))
+		}
+		sess.turn, sess.turnSeq = turn, seq
+		sess.interrupted = false
+	}
+	sess.turnEnded, sess.compactions, sess.refusals, sess.turnImages = "", 0, 0, t.images
+	sess.shortenedAt = 0
+	harness := a.aiHarness()
+	harness.setLive(sess.id, true)
+	defer harness.setLive(sess.id, false)
+	emit(defs.AIChatEvent{Type: defs.AIChatEventSession, SessionID: sess.id, Resumable: true})
 
 	timeout := t.timeout
 	if timeout <= 0 {
@@ -1241,18 +1545,14 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 	}
 	runCtx, cancel := context.WithTimeout(rctx, timeout)
 	defer cancel()
-	// The time goes here, not in the system prompt, so the prompt
-	// stays byte-identical and cached.
-	now := time.Now()
-	zone, _ := now.Zone()
-	question := fmt.Sprintf("[Current time: %s. Recorder time zone: %s (%s).]\n\n%s",
-		now.Format(time.RFC3339), now.Location().String(), zone, t.question)
 
 	sess.primed = true
 	// In use from now, so it is not taken for idle while it answers.
 	sess.lastUsed = now
-	res, runErr := ai.Run(runCtx, sess.conv, sess.toolbox, question, ai.RunConfig{
-		Images: t.images,
+	cfg := ai.RunConfig{
+		Images:    t.images,
+		Steps:     sess.journal,
+		MaxRounds: t.maxRounds,
 		OnEvent: func(e ai.Event) {
 			switch e.Kind {
 			case ai.EventText:
@@ -1275,11 +1575,76 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 				emit(defs.AIChatEvent{Type: defs.AIChatEventTool, Tool: tool})
 			}
 		},
-	})
+	}
+	// During the turn the conversation is shortened only when a request
+	// was refused for its size or the next one would be (ai_compact.go).
+	cfg.Refit = a.aiRefit(sess, emit)
+	var res *ai.RunResult
+	var runErr error
+	if sess.conv != nil {
+		// The model's own memory will hold this message's pictures too.
+		sess.picBytes += aiPictureBytes(t.images)
+	}
+	// A conversation that has grown long is shortened now, before the
+	// model is asked: nothing is in flight, so nothing is lost that the
+	// journal does not hold.
+	if why := a.aiCompactAtStart(sess, question); why != "" {
+		_, err := a.aiCompact(runCtx, sess, why, false, true)
+		switch {
+		case err == nil:
+			// The shorter conversation was built from the journal, which
+			// holds the question.
+			emit(aiCompactedEvent())
+			cfg.Resume = true
+		case errors.Is(err, errAINothingToCompact):
+			// The turn goes on as it would have. Pictures of earlier
+			// turns are held only by the model's own memory: one built
+			// again from the journal has none of them.
+			if why == aiCompactPictures && sess.picBytes > aiPictureBytes(t.images) {
+				sess.conv = nil
+			}
+		default:
+			// As for any step the journal could not take: the turn
+			// stops and the conversation is kept.
+			runErr = err
+		}
+	}
+	if runErr == nil && sess.conv == nil {
+		// The model's memory is gone (a turn that did not end with an
+		// answer, or a restart): it is built again from the journal,
+		// which now holds the question too.
+		_, err := a.aiRebuild(runCtx, sess, false)
+		switch {
+		case err == nil:
+			cfg.Resume = true
+		case errors.Is(err, store.ErrAIConversationNotFound):
+			return gone()
+		case aiRebuildImpossible(err):
+			// It cannot be continued at all.
+			end("error")
+			out.err, out.message = err, errAIConversationEnded.Error()
+			emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: out.message})
+			return out
+		case runCtx.Err() != nil:
+			// Stopped, or out of time, while the journal was read: as
+			// for a turn stopped at any other step, the conversation is
+			// kept.
+			runErr = runCtx.Err()
+		default:
+			// The journal could not be read just now. The turn stops
+			// and the conversation is kept: the failure may pass.
+			runErr = ai.Temporary(fmt.Errorf("%w: %v", errAIJournalRead, err))
+		}
+	}
+	if runErr == nil {
+		res, runErr = ai.Run(runCtx, sess.conv, sess.toolbox, question, cfg)
+	}
+	sess.journal.flushAudits()
 
 	// What was consumed goes on the audit entry that ends the session.
 	if res != nil {
-		sess.usage.Add(res.Usage)
+		sess.addUsage(res.Usage)
+		sess.lastUsage = res.LastUsage
 		sess.lastUsed = time.Now()
 		model := res.Model
 		if model == "" {
@@ -1289,9 +1654,16 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 		out.toolLimit = res.ToolLimit
 	}
 	if runErr != nil {
-		// A conversation that failed mid-turn may hold a tool call
-		// with no answer; it cannot be continued safely.
-		end("error")
+		// The round that was open is closed: every call gets a result,
+		// the real one where the tool ran. The model's own memory may
+		// hold a call with no answer, so it is dropped and built again
+		// from the journal when the next message comes.
+		why := aiCloseFailed
+		if errors.Is(runErr, context.Canceled) {
+			why = aiCloseStopped
+		}
+		a.aiCloseTurn(rctx, sess, aiCloseSpec{Why: why, State: store.AIConvInterrupted})
+		sess.conv, sess.interrupted = nil, true
 		msg := runErr.Error()
 		if errors.Is(runErr, context.DeadlineExceeded) {
 			msg = aiStoppedTooLong
@@ -1299,7 +1671,7 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 			msg = "Stopped."
 		}
 		out.err, out.message = runErr, msg
-		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: msg})
+		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: msg + hint, Resumable: true})
 		return out
 	}
 
@@ -1308,18 +1680,34 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 	if res.ToolLimit {
 		done.Message = aiStoppedTooManySteps
 	}
+	out.message = done.Message
 	switch res.Ended {
 	case ai.EndedSteps:
-		// It was left holding a tool call with no answer.
-		end("steps")
+		// The last reply asked for tools again. Its calls are answered
+		// with the notice, so the conversation can go on.
+		if a.aiCloseTurn(rctx, sess, aiCloseSpec{
+			Why: aiCloseSteps, State: store.AIConvRunning, TurnEnded: store.AITurnSteps,
+		}) {
+			sess.turnEnded = store.AITurnSteps
+		}
+		sess.conv = nil
+		done.Resumable = true
+		done.Message = aiStoppedTooManySteps + hint
 	case ai.EndedRefused:
 		done.Message = "The provider declined to answer this."
+		out.message = done.Message
 		// A declined turn cannot be built on.
 		end("refused")
 	case ai.EndedTruncated:
 		done.Message = "The answer was cut off at the length limit. Ask it to continue."
+		out.message = done.Message
+		// The model's memory may hold calls of the cut reply; the
+		// journal holds it as text only.
+		sess.conv = nil
 	}
-	out.message = done.Message
 	emit(done)
+	if !t.settleLater {
+		a.aiSettleTurn(sess)
+	}
 	return out
 }

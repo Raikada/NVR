@@ -12,7 +12,7 @@ That workspace is not on the machine this work is done on, and the
 recorder is, for now, run by one person for personal use. So the
 decisions are recorded here, next to the code, and each one that
 belongs in the platform docs is listed in
-[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D35)
+[`../canonical-divergences.md`](../canonical-divergences.md) (D22–D36)
 so it can be moved when the platform docs are available. Nothing in
 this ADR renames or removes an existing shape.
 
@@ -196,13 +196,20 @@ text the model asks for should leave the network.
   there (`ended` is `steps`). The user is told "The assistant stopped
   because it took too many steps." or "The assistant stopped because
   it took too long." These are constants in the code, not settings.
+  Neither ends the conversation any more: the next message continues
+  it (decision 20).
 - Text in footage, camera names and audit attributes is data: the
   system prompt says so. Until decision 10 no tool could change
   anything, so an injected instruction had nothing to act with. That
   is no longer true: see decision 10 for what an instruction that got
   through could now do, and what bounds it.
-- Conversations are held in memory (two hours idle, 32 at most) until
-  cases exist to keep them in. A restart ends them.
+- A conversation is written down on the recorder as it goes, as text
+  only, and deleted when it ends (decision 20). It ends after two
+  hours idle, when the user's role or the assistant's connection,
+  model or effort changed, or on a refusal. A restart, a failed turn
+  or a stopped answer no longer ends it: the next message continues
+  it. (In the first version conversations were held only in memory
+  and any of those ended them.)
 
 ### 7. Case (done)
 
@@ -252,9 +259,12 @@ wire shapes are in `internal/defs/case.go`; the tables (`cases`,
   tools that add to this one case and write its summary. It cannot
   remove items, export or touch another case. Its items are marked
   `added_by.kind = ai` and logged as `ai.case.updated`. The turn is
-  saved with the case as the client shows it; the model-side
-  conversation stays in memory per case and user, and a new one
-  starts from a description of the case as it stands.
+  saved with the case as the client shows it. The model-side
+  conversation is kept per case and user in the journal of decision
+  20, so it can be rebuilt after a restart or a failed turn; when it
+  has ended (two hours idle, or the role, connection, model or effort
+  changed), a new one starts from a description of the case as it
+  stands.
 - **Audit**: `case.created`, `case.item_added`, `case.item_edited`,
   `case.item_removed`, `case.exported` (with the ZIP's SHA-256), `case.closed`,
   `case.reopened`, `case.deleted`. Captions, notes and summaries never
@@ -777,7 +787,9 @@ protocol, OpenAI's chat completions, so one adapter covers them.
     dropped, then everything before the current question, then the
     person is told the conversation is too long (`ErrContextTooLong`).
     A step that would change nothing is skipped, so a conversation
-    with nothing to trim is refused after one request;
+    with nothing to trim is refused after one request. Since decision
+    20 this trimming is done only for structured calls; a conversation
+    with tools reports the refusal at once and is compacted instead;
   - pictures refused: each run of pictures becomes one line of text
     saying the model cannot look at pictures, and none is sent again;
   - the reply format refused: from a JSON schema, to "any JSON
@@ -2011,6 +2023,327 @@ No new endpoint and no new setting. `GET /v1/events` gains the query
   `internal/core`, the detection worker process and retention's own
   code are untouched.
 
+### 20. The assistant's harness: journal, recovery, compaction, helpers (2026-12-03)
+
+Until now a conversation with the model lived only in the recorder's
+memory. A restart, a failed request, a pressed Stop or a closed page
+ended it, an automatic investigation that was cut off was started
+again from nothing, and a conversation that outgrew the model was
+refused. This decision changes those three things. It adds no
+setting, no endpoint and no dependency; every number below is a
+constant.
+
+**Where the ideas come from.** They are taken from the MIT-licensed
+project openworker: its transactional journal and its rule "never
+silently replay a started tool"; its compaction as a view over the
+stored conversation, with a recent tail kept, the first message
+pinned and a check that a summary is acceptable; and its `explore`
+helper. No code was copied. The shapes below are the recorder's own.
+
+#### The journal
+
+Three tables (migration 0040): `ai_conversations` (one row per
+conversation: kind, state, who asked, connection, model, effort,
+turn, how the newest turn ended, the compacted block), `ai_messages`
+(what was said) and `ai_tool_calls` (one row per call the model asked
+for, with how far it got and its result).
+
+- It is **working state, not a record.** The row and everything under
+  it are deleted when the conversation ends, however it ends. The
+  record stays where it was: the audit log, the case and the
+  conversation saved with a case. No endpoint serves the journal.
+- It is **text only.** Pictures are never stored, only how many there
+  were. A rebuilt conversation says in a line where pictures were and
+  that they are not kept. API keys are never in it.
+- **Reasoning.** Claude's reasoning is bound to the conversation it
+  came from and is never stored; a rebuilt Claude conversation goes
+  on without it. An OpenAI-compatible server may refuse a tool round
+  unless the reasoning text of the reply that asked for the tools
+  comes back with it, so for that adapter the reasoning text of such
+  a reply, and any extra fields the server put on its calls, are
+  stored with the message (`replay`) and sent back unchanged. They
+  are deleted with the conversation like everything else.
+- What the recorder puts in front of a person's message (the time, a
+  note that the last answer was cut off, the description of a case)
+  is stored apart from the person's own words (`lead` and `text`).
+- Kinds are `chat`, `case_chat`, `investigation`, `guard` (the turn
+  after an urgent smart notification), `helper` and `job`. States are
+  `idle`, `running` and `interrupted`.
+- **Written ahead.** A complete reply is written before any of its
+  tools runs. A call is marked `started` on disk before the tool
+  touches anything, and a tool whose start could not be written does
+  not run. Its result is written when it finishes, and the audit
+  entry for the call follows the journal, not the other way round.
+  Journal writes get 30 seconds of their own, so a stopped turn still
+  records what its tools did. A result that could not be written is
+  kept in memory and written when the round is closed. All of this
+  rests on SQLite syncing every commit to disk, which the recorder's
+  database already does (`PRAGMA synchronous` is FULL; a test holds
+  it there).
+- A call's key is the conversation, the message and its position in
+  that message, not the provider's call id: some servers reuse ids.
+- A final reply does not make the conversation idle. The row stays
+  `running`, with how the turn ended, until the caller has saved what
+  it saves (a case's answer, an investigation's wrap-up). So a
+  running row whose turn has ended means exactly: the model finished,
+  the after-work may not have.
+
+#### A call that was cut off
+
+When a turn ends without an answer (the recorder restarted, the
+provider failed, the time ran out, the person stopped it, the
+database could not be written), every call of the newest reply that
+has no result is given one. **The recorder runs nothing by itself
+then.** A call that had not started is answered "not run" (after
+"too many steps", with the notice that the tool limit was reached). A
+call that had started follows one of three rules:
+
+| Rule | What the model is told | Tools |
+|---|---|---|
+| repeat | It was cut off and changed nothing; call it again if still needed. | every tool that only reads, `get_case`, `look_live`, `delegate`; `move_camera` listing presets; siren off and light off (the safe direction, the same twice as once); `move_camera` to a preset or home (the model is also told the camera may or may not have turned, and that calling again sends it to the same place) |
+| check | The recorder looks whether it happened: "Done" or "Not done: nothing was changed". | `add_clip`, `add_snapshot`, `add_frame_sequence`, `add_event`, `add_audit_excerpt`, `add_note` (each item has an id fixed by the call, so it is found if it was added), `set_summary` (the summary is compared with the call's text) |
+| never | It may or may not have happened; do not repeat it because of the cut, look first. | `speak`; siren on; light on; `move_camera` turned by speed for some seconds |
+
+For a siren or a light that was being switched on, the result says
+what is true at that moment from the guard table of decision 10: it
+may be on and the recorder switches it off at a given time; the
+recorder is switching it off now; or nothing is left to switch off.
+The texts never claim a restart that may not have happened. When the
+check for an `add_*` call cannot be made because the database cannot
+be read, the call is answered as unknown and the model is told to
+call `get_case` before adding again: "not done" on a failed read
+could add the item twice. A cut `add_*` call that had added its item
+is "done" even if the case was closed in the meantime.
+
+Each call settled this way is logged as `ai.tool.called` with
+`after_restart` (`done`, `not_done`, `unknown` or `cut_off`), and the
+cut itself as `ai.session.interrupted` with `reason` (`restart`,
+`stopped`, `failed`, `stuck`) and how many calls were left unknown or
+not run (`calls_unknown`, `calls_not_run`). "Too many steps" is not
+an interruption and writes no such entry. The `started` row is the
+durable trace `speak` did not have before.
+
+#### After a restart, and after a failed turn
+
+Recovery runs once, before any turn of the new process, and is safe
+to repeat; when the database cannot be read it is tried again by the
+next turn and by the sweep, and no turn starts before it has run. It
+settles every row left `running`. A graceful shutdown leaves none: it
+stops each turn, which closes its own round as `stopped`, so a chat
+is then simply an interrupted conversation and an automatic
+investigation ends as "It was stopped" and is not continued. Only a
+crash, or a shutdown that did not get that far, leaves rows for
+recovery. A sweep every ten minutes ends chats idle for two hours
+(`ai.session.ended`, reason `idle`), settles a `running` row that no
+turn of this process holds after 30 minutes (`stuck`), ends a guard
+turn, helper or job row that is not running after ten minutes quiet,
+and removes anything not touched for a day (`abandoned`). A
+conversation whose connection is changed or removed while it is not
+answering is ended at once (`connection_changed`).
+
+A turn that cannot start because the journal cannot be read or
+written runs nothing and keeps the conversation: the stream carries
+one `error` event with `resumable`, and the two endpoints answer 500
+when the stored conversation cannot even be loaded. A message sent
+while a turn of the same conversation is running is answered 409, as
+before.
+
+- **A chat waits.** It is left interrupted, and the person's next
+  message with the same `session_id` continues it. The model is told
+  that its last answer was cut off and that the tool results say what
+  was done. This is also what happens after a failed turn, Stop, a
+  lost connection and "too many steps": the conversation is kept. It
+  still ends after two hours idle, when the user's role or the
+  assistant's connection, model or effort changed, on a refusal, and
+  when the journal cannot be rebuilt; then the `session_id` answers
+  404 as before. The stream says which case it is with `resumable`
+  on its events, so a client talking to an older recorder behaves as
+  it did.
+- **A case chat** is the same, and the answer that was being written
+  is saved with the case from the journal: what had been written,
+  and the line "The assistant's answer was cut off before it
+  finished. Ask it to continue." The saved message's id is fixed by
+  conversation and turn, so it is saved once.
+- **An automatic investigation continues by itself**, when the
+  pipeline takes its case up again within 20 minutes and the
+  connection, model and effort are the same (`ai.session.resumed`,
+  reason `restart`). If the model had already finished, only the
+  wrap-up runs: no model call, and no second notification. If the
+  stored conversation cannot be used, it is ended and a fresh run
+  starts (`ai.session.ended` of the old one with reason
+  `superseded`) whose brief lists what the earlier run did to a
+  camera or the case, with "may or may not have happened" where that
+  is the truth. The same is done when the continuation itself cannot
+  start. A temporary provider failure is retried inside the turn
+  (after 2, 8 and 30 seconds, only if nothing had been streamed);
+  after that an investigation waits two minutes and continues once
+  (reason `retry`), inside its one time budget. A timeout or a
+  cancellation is never retried, and neither is a run with less than
+  a minute of its time left after the wait. An interrupted
+  investigation that nobody takes up within those 20 minutes is
+  closed without a model (reason `abandoned`), its case saying it
+  stopped early; no notification is sent for that.
+- **A guard turn and a helper are never continued.** The guard turn
+  is journaled with the event's id as its key, so what it did can be
+  written to that event's decision, with "(may or may not have
+  happened)" where a call was left unknown. A helper's row is
+  removed and its parent's `delegate` call is answered "call it
+  again", which is safe because a helper can only look. Both rows
+  end with reason `restart` (or `stuck` when the sweep found them).
+
+#### Compaction
+
+A conversation that has grown long has its older part replaced by one
+block, in the journal and so for both providers through one
+mechanism: the conversation is rebuilt from the journal.
+
+- **When.** At the start of a turn, when the last reply's context
+  size plus the new question reaches 150,000 tokens, or the pictures
+  held reach 16 MiB. Nothing is in flight at that moment. In the
+  middle of a turn only when forced: the provider refused the
+  request, the pictures about to be sent would make it too large, or
+  the size reached a limit learned from an earlier refusal of the
+  same model. The 150,000 alone never compacts mid-turn.
+- **Our choice, against the general advice.** A tool round answered
+  after a mid-round compaction goes back without the reasoning behind
+  its calls, which Anthropic's guidance says to avoid. We accept it
+  only when the alternative is a refused request. Keeping a tail and
+  compacting a forced mid-turn round are allowed by the provider's
+  rules, not required by them.
+- **Two different refusals.** HTTP 413 is a limit on the bytes of a
+  request, which is about pictures (`ErrRequestTooLarge`). A full
+  context is a 400 (`ErrContextTooLong`), and only that one teaches a
+  limit: 80% of the size that was refused, remembered in memory per
+  connection and model, never below 4,000 tokens. It is learned only
+  from a size the provider measured: right after a compaction in the
+  same turn the size is an estimate that leaves out the prompt and
+  the tool list, and a limit learned from it would be far too low.
+  Current Claude models take a million tokens
+  (one family 200,000), so 150,000 is well under all of them; a small
+  local model costs one refused request to learn. No limit is read
+  out of error text and there is no catalogue of context windows.
+- **Sizes are estimates** when the provider reports no usage: a
+  quarter of the characters, and a flat guess of 800 tokens for a
+  picture, whatever its size.
+- **Kept word for word:** the system prompt and tool list (so their
+  cache holds); the newest message or the tool round about to be
+  answered, with its pictures; a recent tail of an eighth of the
+  limit, at most 12,000 tokens, as text and tool calls without
+  pictures.
+- **Carried forward by code, in the block:** the first message whole
+  (what the recorder put in front and the person's words, 16,000
+  characters each), the person's later messages uncut (8,000 each,
+  the limit of a chat message), a list of what was done (calls that
+  act) and a list of where it looked. The parts of the block are
+  labelled for what they are.
+- **Summarised by the model:** the rest. The summariser is the
+  session's own model at the session's own effort, with no tools and
+  no pictures; its answer is checked, and a second attempt follows a
+  failed one. When the model says the record is too long for it, the
+  attempt gives it half as much, leaving out the oldest steps, up to
+  three times. If both attempts fail the block is built without model text
+  (trim) and says so; this is the last resort and is audited with
+  `trimmed`. A turn stopped while the notes are being written leaves
+  the journal as it was. The summariser's tokens are added to the
+  conversation's totals.
+- **Pictures with nothing to summarise.** When the 16 MiB of pictures
+  is reached but everything still fits the tail, there is no older
+  part to replace. The conversation is then only rebuilt from the
+  journal, which drops the pictures of earlier rounds (each result
+  says its pictures are not kept). No block is written, so there is
+  no `compacted` event and no audit entry. Without this the picture
+  rule would do nothing in its usual case, where tokens are low.
+- The block is stored as it was written and is not rendered again at
+  the start of each later turn, so that the same bytes are sent each
+  time and the provider's cache holds. Its line saying which message
+  is being answered can therefore be one turn old until the next
+  compaction; the newer question follows the block in any case.
+- What the model saw in earlier frames survives only if it wrote it
+  down. The system prompt now tells it to say what a frame showed,
+  where and when, before moving on.
+- After a refusal the steps are: compact with a tail, compact with
+  none, leave the pictures out, then fail the turn and keep the
+  conversation. At most eight compactions in one turn.
+- Logged as `ai.session.compacted`. The stream sends a `compacted`
+  event and a case's saved answer has a `note` part at that place, so
+  the person sees "Older parts of this conversation were summarised
+  to save space."
+- The OpenAI-compatible adapter's own trimming of a conversation that
+  is too long (decision 13) now runs only for structured calls, which
+  have no journal.
+
+#### Helpers
+
+The tool `delegate {task, label?}` gives one looking job to a helper:
+another run of the same model, on the same connection and at the same
+effort, that starts with nothing but the task. It is for sweeping
+several cameras or long ranges side by side without filling the
+asking conversation with frames.
+
+- **A helper only looks.** It has the tools that read, search and
+  take a live picture, checked against the asking person's role. It
+  cannot act on a camera, add to a case, ask anything, or start a
+  helper of its own.
+- **Fixed limits:** four for one question, two at a time on the whole
+  recorder (each decodes frames, on a machine whose first job is
+  recording), three minutes and 12 tool rounds each. Each must end
+  two minutes before the asking turn's own deadline, and one that
+  would have less than 30 seconds is not started; a third waits for
+  a free place inside that time. A helper refused for time or for a
+  busy place does not count among the four. The task is at most
+  4,000 characters and the report is cut at 8,000. No token or cost
+  budget.
+- Its report comes back as data inside a wrapper that says so, and
+  the system prompt tells the model to look itself at any moment it
+  will rely on. Of openworker's harnesses only the Rust one labels a
+  child's output as a collaborator's report; that is the idea taken
+  here.
+- `delegate` calls of one reply run at the same time; every other
+  tool runs one at a time as before. The person sees one chip per
+  helper, not the helper's own calls.
+- A helper has its own session and journal row (task `helper`, actor
+  id `helper:<model>`, with `parent` and `label` in the audit log),
+  and its tokens are added to the asking session's totals. The
+  `delegate` call's own audit entry carries `label`, `helper`,
+  `steps` and `frames`; the frames a helper looked at are logged as
+  viewing by the helper's own calls, once. Stopping the asking turn
+  stops its helpers.
+- Chat, case chat and automatic investigations have `delegate`. The
+  guard turn and helpers do not.
+
+#### Deliberately left out
+
+- **Memory**: notes, profiles, standing instructions. A later step;
+  the first message's lead surviving every compaction is what it
+  will build on.
+- **Approvals of any kind.** Physical actions are not gated
+  (decision 10).
+- **Re-attaching a browser to a running turn.** A turn still belongs
+  to its request; a closed page stops it, and the conversation now
+  survives that.
+- **Keeping transcripts**, or a tool that reads them. The journal is
+  deleted when the conversation ends.
+- **Anthropic's server-side compaction.** It would be a second
+  mechanism for one provider, could not be tested through the
+  `newAIProvider` seam and would not give the lists kept by code.
+- **Compacting at 150,000 in the middle of a turn**, as said above.
+- **Settings** for any threshold, cap, count or switch, and a
+  separate summariser model (decision 17).
+- **Cost, price, budget, usage limits** (decision 9): fixed counts
+  and times instead.
+- **Helpers that act, run in the background, choose their tools or
+  model, or are continued after a restart.**
+- **Running ordinary tools of one reply side by side**: parallel
+  frame decoding would compete with recording.
+- **A notification when an abandoned investigation is closed.**
+- **A durable audit entry for a tool whose result was written an
+  instant before a crash.** The audit log is buffered in memory, so
+  such an entry can be lost with or without this change; the journal
+  is the durable trace, and recovery writes the entry for every call
+  it settles.
+- `internal/stream`, `internal/recorder` and `internal/recordstore`
+  are untouched.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is
@@ -2027,6 +2360,24 @@ No new endpoint and no new setting. `GET /v1/events` gains the query
   tools for are sent to that provider. The Extensions page says so
   under the connection list. Nothing is sent while the extension is
   off.
+- While a conversation with the assistant lasts, its text (questions,
+  answers, tool calls and the text of their results) is in the
+  recorder's database, unencrypted like the rest of it, and so in any
+  backup taken in that time. It is deleted when the conversation
+  ends, at the latest a day after its last step. Pictures and keys
+  are never in it (decision 20).
+- A long conversation with a cloud connection costs one more model
+  call each time it is compacted, and each helper is a model
+  conversation of its own. Nothing counts or limits either beyond
+  the fixed numbers of decision 20.
+- What the harness keeps in memory (which conversations a turn is
+  running, the limits learned from refusals, the two helper places)
+  belongs to one API object. When a configuration reload builds a
+  new one, recovery runs again on the same database, and a turn of
+  the old object that was still answering has its round closed under
+  it and stops with an error; the conversation is kept and the next
+  message continues it. A learned limit is forgotten on a restart
+  and costs one refused request to learn again.
 - While the AI assistant is on, frames of recorded footage in which a
   person, a vehicle or an animal was seen, or a bag, a knife or a bat,
   or in which a camera reported more than motion, are sent to the

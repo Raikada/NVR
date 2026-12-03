@@ -130,7 +130,7 @@ func TestRunStopsOnRefusalAndToolLimit(t *testing.T) {
 	if err != nil || res.Ended != EndedAnswered || !res.ToolLimit || ran != MaxToolRounds {
 		t.Fatalf("limit: res %+v err %v ran %d", res, err, ran)
 	}
-	if r := conv.results[MaxToolRounds][0]; !r.IsError || r.Text != toolLimitNotice {
+	if r := conv.results[MaxToolRounds][0]; !r.IsError || r.Text != ToolLimitNotice {
 		t.Fatalf("result after the limit: %+v", r)
 	}
 	if r := conv.results[MaxToolRounds-1][0]; r.IsError {

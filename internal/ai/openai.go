@@ -99,7 +99,9 @@ func newOpenAI(apiKey, baseURL string) (*openAI, error) {
 
 // NewConversation implements Provider.
 func (p *openAI) NewConversation(cfg ConversationConfig) Conversation {
-	return &openAIConversation{p: p, cfg: cfg, effort: cfg.Effort}
+	c := &openAIConversation{p: p, cfg: cfg, effort: cfg.Effort}
+	c.load(cfg.History)
+	return c
 }
 
 // do makes one request and returns the server's response whatever its
@@ -115,7 +117,8 @@ func (p *openAI) do(ctx context.Context, method, path string, body []byte, strea
 				return nil, ctx.Err()
 			}
 			if attempt > 0 {
-				return nil, p.transportError(err)
+				// The context is alive, so this may pass by itself.
+				return nil, Temporary(p.transportError(err))
 			}
 		case resp.StatusCode >= 300 && resp.StatusCode < 400:
 			target := ""

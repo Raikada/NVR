@@ -50,6 +50,7 @@ type Store struct {
 	Extensions                *ExtensionsRepo
 	AIConnections             *AIConnectionsRepo
 	AIIncidents               *AIIncidentsRepo
+	AIConversations           *AIConversationsRepo
 	RecordingPolicies         *RecordingPoliciesRepo
 	RecordingSchedules        *RecordingSchedulesRepo
 	EventTypes                *EventTypesRepo
@@ -115,6 +116,7 @@ func Open(path string) (*Store, error) {
 	s.Extensions = &ExtensionsRepo{db: db}
 	s.AIConnections = &AIConnectionsRepo{db: db}
 	s.AIIncidents = &AIIncidentsRepo{db: db}
+	s.AIConversations = &AIConversationsRepo{db: db}
 	s.RecordingPolicies = &RecordingPoliciesRepo{db: db}
 	s.RecordingSchedules = &RecordingSchedulesRepo{db: db}
 	s.EventTypes = &EventTypesRepo{db: db}

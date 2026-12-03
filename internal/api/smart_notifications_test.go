@@ -529,6 +529,42 @@ func TestSmartGuardTurnUsesTheGuardTools(t *testing.T) {
 	require.Contains(t, smartGuardPrompt, "You cannot call anyone")
 }
 
+// The turn after an urgent notification is journaled as the guard turn
+// of its event, so a stop of the recorder can write what it did to the
+// decision. It has only the guard tools: no helper is started from it.
+func TestSmartGuardTurnIsJournaledAsAGuardTurn(t *testing.T) {
+	env := newSmartEnv(t)
+	ctx := context.Background()
+	env.model.decide = func(int, string) (ai.Turn, error) {
+		return decisionReply("send_now", "high", "Someone is forcing the back door", "A person is working at the lock.", ""), nil
+	}
+	hold := make(chan struct{})
+	env.model.guardHold = hold
+	env.enable(t)
+	ev := env.publish(t, env.cam2, "person")
+	require.True(t, waitFor(func() bool { _, g := env.model.counts(); return g == 1 }), "the urgent event starts the guard turn")
+
+	row, err := env.api.Store.AIConversations.FindByJob(ctx, store.AIConvGuard, ev)
+	require.NoError(t, err)
+	require.NotNil(t, row, "the guard turn is not in the journal under its event")
+	require.Equal(t, store.AIConvGuard, row.Kind)
+	require.Equal(t, ev, row.JobKey)
+	require.Equal(t, store.AIConvRunning, row.State)
+	require.Equal(t, aiTaskNotifications, row.Task)
+	env.model.mu.Lock()
+	names := toolNames(env.model.guards[0].Tools)
+	env.model.mu.Unlock()
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, names)
+	require.NotContains(t, names, "delegate")
+
+	// Never kept: when the turn is over its conversation is gone.
+	close(hold)
+	require.True(t, waitFor(func() bool {
+		left, ferr := env.api.Store.AIConversations.FindByJob(ctx, store.AIConvGuard, ev)
+		return ferr == nil && left == nil
+	}), "the guard turn's conversation was kept")
+}
+
 // ---- the decision, end to end ---------------------------------------------
 
 func TestSmartSendNowGoesOutAsOneNotification(t *testing.T) {

@@ -29,10 +29,45 @@ var (
 	ErrNoTools = errors.New("this model cannot use tools, which the assistant needs; choose another model on the Extensions page")
 	// ErrNoModel: the conversation was given no model.
 	ErrNoModel = errors.New("no model is chosen for the assistant; choose one on the Extensions page")
-	// ErrContextTooLong: the conversation does not fit the model even
-	// after old tool results were dropped.
+	// ErrContextTooLong: the conversation holds more than the model can
+	// read at once.
 	ErrContextTooLong = errors.New("this conversation is too long for the model; start a new one, or choose a model that can read more at once")
+	// ErrRequestTooLarge: the provider refused the request for its size in
+	// bytes (HTTP 413). That is about pictures, not about how much the
+	// model can read; ErrContextTooLong is the other one.
+	ErrRequestTooLarge = errors.New("the request is too large for the provider")
 )
+
+// ErrTemporary marks a failure that may pass by itself: rate limiting,
+// a provider fault, a broken connection. An error is never temporary
+// once the context it was made under has ended.
+var ErrTemporary = errors.New("temporary failure")
+
+// temporaryError carries ErrTemporary without changing the text.
+type temporaryError struct{ err error }
+
+func (e *temporaryError) Error() string { return e.err.Error() }
+
+func (e *temporaryError) Unwrap() []error { return []error{e.err, ErrTemporary} }
+
+// Temporary wraps err so errors.Is(err, ErrTemporary) holds; its text is unchanged.
+func Temporary(err error) error {
+	if err == nil || errors.Is(err, ErrTemporary) {
+		return err
+	}
+	return &temporaryError{err: err}
+}
+
+// markedError carries a second error to be found with errors.Is while
+// keeping the text of the first.
+type markedError struct{ err, mark error }
+
+func (e *markedError) Error() string { return e.err.Error() }
+
+func (e *markedError) Unwrap() []error { return []error{e.err, e.mark} }
+
+// marked returns err with mark added for errors.Is; its text is unchanged.
+func marked(err, mark error) error { return &markedError{err: err, mark: mark} }
 
 // ToolDef describes one tool to the model.
 type ToolDef struct {
@@ -102,6 +137,11 @@ type Turn struct {
 	// Model is the model that answered; it differs from the one asked
 	// for when the provider fell back to another.
 	Model string
+	// Replay is whatever the adapter must be given back to send this
+	// reply again in a rebuilt conversation, in its own form. Empty
+	// when it needs nothing. It never holds reasoning the provider
+	// binds to the conversation it came from.
+	Replay json.RawMessage
 }
 
 // ModelInfo is one model a connection can use.
@@ -122,6 +162,11 @@ type ConversationConfig struct {
 	// shape instead of prose. It is for a job that reads the reply
 	// with code; such a conversation is given no tools.
 	Output *OutputSchema
+	// History is what the conversation already holds. It has passed
+	// CheckHistory. When it ends with an assistant message that has tool
+	// calls, the next call must be SendToolResults for exactly those
+	// calls; otherwise it is SendUser, SendUserImages or Continue.
+	History []Message
 }
 
 // OutputSchema describes the JSON object a structured reply must be.
@@ -134,6 +179,9 @@ type OutputSchema struct {
 // Conversation is one running exchange with a model. The adapter
 // keeps the history in the provider's own form, so anything the
 // provider needs replayed unchanged (reasoning blocks) is.
+//
+// A send that fails has still added its message to the history;
+// Continue sends the history again as it is.
 type Conversation interface {
 	// SendUser adds a user message and streams the model's reply.
 	SendUser(ctx context.Context, text string, onText func(delta string)) (*Turn, error)

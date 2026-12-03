@@ -106,6 +106,9 @@ const (
 	AIChatEventDone AIChatEventType = "done"
 	// AIChatEventError closes the stream after a failure.
 	AIChatEventError AIChatEventType = "error"
+	// AIChatEventCompacted: older parts of the conversation were replaced
+	// by a summary to save space. Message says so in a sentence.
+	AIChatEventCompacted AIChatEventType = "compacted"
 )
 
 // AIChatTool is one tool call as the client shows it.
@@ -130,6 +133,14 @@ type AIChatEvent struct {
 	// Ended says why the answer stopped: answered, steps, refused,
 	// truncated. Set on done.
 	Ended string `json:"ended,omitempty"`
-	// Message is the failure, on error, or a note to show, on done.
+	// Message is the failure, on error, or a note to show, on done or
+	// compacted.
 	Message string `json:"message,omitempty"`
+	// Resumable: the conversation with this session_id is kept and the
+	// next message continues it. Sent on the session event of every
+	// turn; on an error event when the turn failed or was stopped and
+	// the conversation was kept; on a done event whose ended is
+	// "steps". A recorder that does not send it ends the conversation
+	// on an error and on "steps".
+	Resumable bool `json:"resumable,omitempty"`
 }

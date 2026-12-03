@@ -126,8 +126,10 @@ var guardTools = []aiTool{
 			},
 			Required: []string{"camera"},
 		},
-		perm: rbac.PermCameraPTZ,
-		run:  toolMoveCamera,
+		perm:         rbac.PermCameraPTZ,
+		run:          toolMoveCamera,
+		acts:         true,
+		afterRestart: moveAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -141,8 +143,10 @@ var guardTools = []aiTool{
 			},
 			Required: []string{"camera"},
 		},
-		perm: rbac.PermCameraOutput,
-		run:  toolSoundSiren,
+		perm:         rbac.PermCameraOutput,
+		run:          toolSoundSiren,
+		acts:         true,
+		afterRestart: sirenAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -156,8 +160,10 @@ var guardTools = []aiTool{
 			},
 			Required: []string{"camera", "on"},
 		},
-		perm: rbac.PermCameraOutput,
-		run:  toolSetLight,
+		perm:         rbac.PermCameraOutput,
+		run:          toolSetLight,
+		acts:         true,
+		afterRestart: lightAfterRestart,
 	},
 	speakTool,
 }
@@ -420,11 +426,68 @@ func guardPTZRefused(err error) bool {
 	return errors.As(err, &fault) || strings.HasPrefix(err.Error(), "authentication required") || strings.HasPrefix(err.Error(), "HTTP 4")
 }
 
-func toolMoveCamera(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
-	var args struct {
-		Camera, Preset           string
-		Pan, Tilt, Zoom, Seconds *float64
+// guardMoveArgs is the input of move_camera.
+type guardMoveArgs struct {
+	Camera, Preset           string
+	Pan, Tilt, Zoom, Seconds *float64
+}
+
+// guardMove is what a move_camera call asks for, checked.
+type guardMove struct {
+	// preset is the saved position to go to; empty for a timed turn or
+	// a call that only lists the presets.
+	preset string
+	// speeds says pan, tilt or zoom was given: a timed turn.
+	speeds          bool
+	pan, tilt, zoom float64
+	// seconds is how long a timed turn runs, cut to the longest allowed.
+	seconds float64
+}
+
+// asked checks what a move_camera call asks for before a camera is
+// touched. A call it refuses did nothing.
+func (args guardMoveArgs) asked() (guardMove, error) {
+	m := guardMove{
+		preset:  strings.TrimSpace(args.Preset),
+		speeds:  args.Pan != nil || args.Tilt != nil || args.Zoom != nil,
+		seconds: 1,
 	}
+	switch {
+	case m.preset != "" && m.speeds:
+		return m, errors.New("give a preset, or pan, tilt and zoom, not both")
+	case m.speeds:
+		for _, v := range []struct {
+			name string
+			in   *float64
+			out  *float64
+		}{{"pan", args.Pan, &m.pan}, {"tilt", args.Tilt, &m.tilt}, {"zoom", args.Zoom, &m.zoom}} {
+			if v.in == nil {
+				continue
+			}
+			if math.IsNaN(*v.in) || *v.in < -1 || *v.in > 1 {
+				return m, fmt.Errorf("%s must be from -1 to 1", v.name)
+			}
+			*v.out = *v.in
+		}
+		if m.pan == 0 && m.tilt == 0 && m.zoom == 0 {
+			return m, errors.New("give at least one of pan, tilt and zoom that is not 0")
+		}
+		if args.Seconds != nil {
+			m.seconds = *args.Seconds
+		}
+		if math.IsNaN(m.seconds) || m.seconds < guardPTZMinMoveSeconds {
+			return m, fmt.Errorf("seconds must be from %s to %d", fmtNumber(guardPTZMinMoveSeconds), guardPTZMaxMoveSeconds)
+		}
+		if m.seconds > guardPTZMaxMoveSeconds {
+			// Cut to the longest a move may run; the result says so.
+			m.seconds = guardPTZMaxMoveSeconds
+		}
+	}
+	return m, nil
+}
+
+func toolMoveCamera(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {
+	var args guardMoveArgs
 	if err := decodeToolInput(in, &args); err != nil {
 		return ai.ToolResult{}, nil, err
 	}
@@ -436,42 +499,16 @@ func toolMoveCamera(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.T
 	a := t.api
 
 	// What was asked, checked before the camera is touched.
-	speeds := args.Pan != nil || args.Tilt != nil || args.Zoom != nil
-	preset := strings.TrimSpace(args.Preset)
-	var pan, tilt, zoom float64
-	seconds := 1.0
+	move, err := args.asked()
+	if err != nil {
+		return guardFailed(attrs, err)
+	}
+	speeds, preset := move.speeds, move.preset
+	pan, tilt, zoom, seconds := move.pan, move.tilt, move.zoom, move.seconds
 	switch {
-	case preset != "" && speeds:
-		return guardFailed(attrs, errors.New("give a preset, or pan, tilt and zoom, not both"))
 	case preset != "":
 		attrs["preset"] = preset
 	case speeds:
-		for _, v := range []struct {
-			name string
-			in   *float64
-			out  *float64
-		}{{"pan", args.Pan, &pan}, {"tilt", args.Tilt, &tilt}, {"zoom", args.Zoom, &zoom}} {
-			if v.in == nil {
-				continue
-			}
-			if math.IsNaN(*v.in) || *v.in < -1 || *v.in > 1 {
-				return guardFailed(attrs, fmt.Errorf("%s must be from -1 to 1", v.name))
-			}
-			*v.out = *v.in
-		}
-		if pan == 0 && tilt == 0 && zoom == 0 {
-			return guardFailed(attrs, errors.New("give at least one of pan, tilt and zoom that is not 0"))
-		}
-		if args.Seconds != nil {
-			seconds = *args.Seconds
-		}
-		if math.IsNaN(seconds) || seconds < guardPTZMinMoveSeconds {
-			return guardFailed(attrs, fmt.Errorf("seconds must be from %s to %d", fmtNumber(guardPTZMinMoveSeconds), guardPTZMaxMoveSeconds))
-		}
-		if seconds > guardPTZMaxMoveSeconds {
-			// Cut to the longest a move may run; the result says so.
-			seconds = guardPTZMaxMoveSeconds
-		}
 		attrs["pan"], attrs["tilt"], attrs["zoom"], attrs["seconds"] = fmtNumber(pan), fmtNumber(tilt), fmtNumber(zoom), fmtNumber(seconds)
 	}
 
@@ -1129,6 +1166,134 @@ func toolSetLight(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 		}),
 		Summary: fmt.Sprintf("Switched the light on at %s for %d s", name, seconds),
 	}, attrs, nil
+}
+
+// ---- a call that was cut off ----
+//
+// When a turn is cut off while a guard tool runs (the recorder stopped,
+// or the result could not be recorded), nobody knows how far the call
+// got. The functions below say what such a call is taken to be. They
+// read the database and the clock and never send anything to a camera:
+// a siren, a light and a timed turn are not repeated because of a cut.
+
+// guardCutAgain is the result of a cut call that changed nothing, or
+// whose repeat is the same as doing it once.
+var guardCutAgain = aiSettled{Text: aiCutAgain, Outcome: store.AICallFailed}
+
+// guardCutCamera names the camera of a cut call for a sentence: its
+// name and true, or "a camera" and false when it cannot be found.
+func (t *aiToolbox) guardCutCamera(ctx context.Context, id string) (string, bool) {
+	if _, name, err := t.guardCameraRow(ctx, id); err == nil {
+		return name, true
+	}
+	return "a camera", false
+}
+
+// guardCutClock is a moment as a cut call's result gives it: the time
+// of day in the recorder's zone.
+func (t *aiToolbox) guardCutClock(ctx context.Context, at time.Time) string {
+	return at.In((&autoPipeline{api: t.api}).location(ctx)).Format("15:04:05")
+}
+
+// moveAfterRestart is the rule for a move_camera call that had started
+// and has no result. Listing the presets changed nothing. Going to a
+// preset may be asked again: twice ends where once does. A timed turn
+// is never repeated; the camera was given its own limit and stops.
+func moveAfterRestart(ctx context.Context, t *aiToolbox, c *store.AIToolCall) aiSettled {
+	var args guardMoveArgs
+	if decodeToolInput(json.RawMessage(c.InputJSON), &args) != nil {
+		return guardCutAgain
+	}
+	move, err := args.asked()
+	if err != nil || (move.preset == "" && !move.speeds) {
+		// Refused before the camera was touched, or only a list.
+		return guardCutAgain
+	}
+	name, found := t.guardCutCamera(ctx, args.Camera)
+	if !found {
+		// The tool stops at a camera it cannot find.
+		return guardCutAgain
+	}
+	if move.preset != "" {
+		where := "preset " + move.preset
+		if strings.EqualFold(move.preset, "home") {
+			where = "its home position"
+		}
+		return aiSettled{
+			Text:    aiCutAgain + " The camera may or may not have turned to " + where + "; calling again sends it to the same place.",
+			Outcome: store.AICallFailed,
+		}
+	}
+	text := fmt.Sprintf("%s was being turned when the assistant's turn was cut off. It may have turned part of the way, all of it, or not at all. "+
+		"It stops by itself: it was given %s seconds as its own limit. Look with look_live before you move it again.",
+		name, fmtNumber(move.seconds))
+	if t.api.Store != nil {
+		if row, gerr := t.api.Store.CameraCapabilities.GetGuardAction(ctx, args.Camera, store.GuardActionPTZReturn); gerr == nil && row != nil {
+			text += " It goes back by itself at " + t.guardCutClock(ctx, row.UndoAt) + "."
+		}
+	}
+	return aiSettled{Text: text, Outcome: store.AICallUnknown}
+}
+
+// outputAfterRestart says what a cut call that was switching a siren or
+// a light on is taken to be. The switch-off is planned in the database
+// before the camera is asked, so the stored plan and the clock say
+// what is true now: it may be on until a known time, it is being
+// switched off, or nothing is left to switch off.
+func (t *aiToolbox) outputAfterRestart(ctx context.Context, cameraID, action, thing, last string) aiSettled {
+	name, found := t.guardCutCamera(ctx, cameraID)
+	text := fmt.Sprintf("The %s of %s was being switched on when the assistant's turn was cut off.", thing, name)
+	if found && t.api.Store != nil {
+		row, err := t.api.Store.CameraCapabilities.GetGuardAction(ctx, cameraID, action)
+		switch {
+		case err != nil:
+			// What is planned cannot be read; nothing is claimed about it.
+		case row == nil:
+			text += " It may have come on for a short time; nothing is left to switch off as far as the recorder knows."
+		case row.UndoAt.After(t.api.guard().clock()):
+			text += " It may be on now; the recorder switches it off at " + t.guardCutClock(ctx, row.UndoAt) + " whatever happens."
+		default:
+			text += " It may have come on; the recorder is switching it off now."
+		}
+	}
+	return aiSettled{Text: text + " " + last, Outcome: store.AICallUnknown}
+}
+
+// sirenAfterRestart is the rule for a sound_siren call that had started
+// and has no result. Stopping the siren may simply be asked again.
+// Sounding it is never repeated because of a cut.
+func sirenAfterRestart(ctx context.Context, t *aiToolbox, c *store.AIToolCall) aiSettled {
+	var args struct {
+		Camera  string
+		Seconds *float64
+	}
+	if decodeToolInput(json.RawMessage(c.InputJSON), &args) != nil {
+		return guardCutAgain
+	}
+	if seconds, err := toolSeconds(args.Seconds, guardSirenDefaultSeconds); err != nil || seconds == 0 {
+		// Refused before the camera was touched, or the safe direction:
+		// stopping it twice is the same as once.
+		return guardCutAgain
+	}
+	return t.outputAfterRestart(ctx, args.Camera, store.GuardActionSiren, "siren",
+		"Do not sound it again because of the cut: look first, and sound it only if what you see now calls for it.")
+}
+
+// lightAfterRestart is the same rule for set_light.
+func lightAfterRestart(ctx context.Context, t *aiToolbox, c *store.AIToolCall) aiSettled {
+	var args struct {
+		Camera  string
+		On      *bool
+		Seconds *float64
+	}
+	if decodeToolInput(json.RawMessage(c.InputJSON), &args) != nil || args.On == nil || !*args.On {
+		return guardCutAgain
+	}
+	if seconds, err := toolSeconds(args.Seconds, guardLightDefaultSeconds); err != nil || seconds < 1 {
+		return guardCutAgain
+	}
+	return t.outputAfterRestart(ctx, args.Camera, store.GuardActionLight, "light",
+		"Do not switch it on again because of the cut: look first, and switch it on only if it is still needed.")
 }
 
 // ---- RunGuard: always switched off again ----

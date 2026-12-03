@@ -150,6 +150,12 @@ type caseCaller struct {
 	// PrincipalKind is the audit actor kind of a person (local user
 	// unless set). Ignored when Actor.Kind is ai.
 	PrincipalKind defs.AuditActorKind
+	// ItemID is the id the item being added gets, when the caller must
+	// be able to add it once only: the assistant's tool call (its id
+	// comes from the call, so the same call never adds two items) and
+	// the note that an investigation stopped early. Empty for a person:
+	// every item a person adds gets an id of its own.
+	ItemID string
 }
 
 // caseCallerFromRequest describes the signed-in user of a request.
@@ -599,8 +605,12 @@ func (a *API) buildCaseItem(ctx context.Context, in defs.CaseItemCreate, by case
 	if runeLen(caption) > caseMaxCaptionLen {
 		return bad("A caption can be at most %d characters.", caseMaxCaptionLen)
 	}
+	id := by.ItemID
+	if id == "" {
+		id = uuid.NewString()
+	}
 	it := &store.CaseItem{
-		ID:          uuid.NewString(),
+		ID:          id,
 		Kind:        string(in.Kind),
 		Caption:     caption,
 		AddedByJSON: encodeCaseActor(by.Actor),
@@ -756,6 +766,28 @@ func (a *API) itemWithFootage(c *store.Case, it *store.CaseItem) defs.CaseItem {
 	return w
 }
 
+// caseItemAdded does what follows the insert of an item: the footage
+// it points at is held from now on, and the audit entry is written
+// (case.item_added for a person, ai.case.updated for the assistant).
+// afterRestart is empty for an item that was just added. It is "done"
+// when the recorder found, after a tool call was cut off, that the
+// call had added its item: the first entry may have been lost with the
+// stop, so a second one is written and labelled.
+func (a *API) caseItemAdded(ctx context.Context, by caseCaller, it *store.CaseItem, afterRestart string) {
+	if caseItemHoldsFootage(it.Kind) {
+		a.refreshCaseHolds(ctx)
+	}
+	action := auditActionCaseItemAdded
+	if by.Actor.Kind == defs.CaseActorAI {
+		action = auditActionAICaseUpdated
+	}
+	attrs := caseItemAuditAttrs(it)
+	if afterRestart != "" {
+		attrs["after_restart"] = afterRestart
+	}
+	a.auditCase(by, action, it.CaseID, attrs)
+}
+
 // addCaseItem validates a new item and adds it to the end of a case's
 // folder as the given caller. The HTTP handler and the assistant's
 // case tools both use it. It refuses a closed case and a full one,
@@ -764,6 +796,10 @@ func (a *API) itemWithFootage(c *store.Case, it *store.CaseItem) defs.CaseItem {
 // (case.item_added for a person, ai.case.updated for the assistant).
 // Errors carry a message fit to show; caseErrorStatus gives the HTTP
 // status.
+//
+// A caller that names the item's id (by.ItemID) adds it once: when the
+// case already holds that item it is returned as it is, its footage is
+// held again, and no second audit entry is written.
 func (a *API) addCaseItem(ctx context.Context, caseID string, in defs.CaseItemCreate, by caseCaller) (*defs.CaseItem, error) {
 	if a.Store == nil {
 		return nil, caseErrorf(http.StatusServiceUnavailable, "Investigations are not available: the recorder database is not open.")
@@ -774,6 +810,19 @@ func (a *API) addCaseItem(ctx context.Context, caseID string, in defs.CaseItemCr
 	if err != nil {
 		return nil, err
 	}
+	if by.ItemID != "" {
+		have, gerr := a.Store.CaseItems.Get(ctx, caseID, by.ItemID)
+		switch {
+		case gerr == nil:
+			if caseItemHoldsFootage(have.Kind) {
+				a.refreshCaseHolds(ctx)
+			}
+			w := a.itemWithFootage(c, have)
+			return &w, nil
+		case !errors.Is(gerr, store.ErrCaseItemNotFound):
+			return nil, gerr
+		}
+	}
 	if c.State != store.CaseStateOpen {
 		return nil, store.ErrCaseClosed
 	}
@@ -782,18 +831,12 @@ func (a *API) addCaseItem(ctx context.Context, caseID string, in defs.CaseItemCr
 		return nil, err
 	}
 	it.CaseID = caseID
-	footage := caseItemHoldsFootage(it.Kind)
-	if err := a.Store.CaseItems.Append(ctx, it, store.CaseItemAppend{MaxItems: caseMaxItems, WidenWindow: footage}); err != nil {
+	if err := a.Store.CaseItems.Append(ctx, it, store.CaseItemAppend{
+		MaxItems: caseMaxItems, WidenWindow: caseItemHoldsFootage(it.Kind),
+	}); err != nil {
 		return nil, err
 	}
-	if footage {
-		a.refreshCaseHolds(ctx)
-	}
-	action := auditActionCaseItemAdded
-	if by.Actor.Kind == defs.CaseActorAI {
-		action = auditActionAICaseUpdated
-	}
-	a.auditCase(by, action, caseID, caseItemAuditAttrs(it))
+	a.caseItemAdded(ctx, by, it, "")
 	w := a.itemWithFootage(c, it)
 	return &w, nil
 }

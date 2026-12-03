@@ -784,6 +784,16 @@ func (r *CaseMessagesRepo) Append(ctx context.Context, m *CaseMessage) error {
 		if _, err := getCase(ctx, tx, m.CaseID); err != nil {
 			return err
 		}
+		// A message that is stored already is not stored twice: whoever
+		// repeats a step after a restart gives it the id it had.
+		var exists int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM case_messages WHERE id = ?`, m.ID).Scan(&exists); err != nil {
+			return err
+		}
+		if exists > 0 {
+			return nil
+		}
 		if err := tx.QueryRowContext(ctx,
 			`SELECT COALESCE(MAX(seq), 0) + 1 FROM case_messages WHERE case_id = ?`, m.CaseID).Scan(&m.Seq); err != nil {
 			return err
