@@ -22,38 +22,67 @@ import (
 )
 
 func TestAIModelFor(t *testing.T) {
-	card := aiSettings{ConnectionID: "conn-1", Model: "chosen-model", Effort: "medium"}
-	for _, c := range []struct {
-		purpose aiPurpose
-		effort  string
-	}{
-		{aiPurposeChat, "medium"},
-		{aiPurposeTriage, "medium"},
-		{aiPurposeInvestigation, "medium"},
-		{aiPurposeNotification, "medium"},
-		// The one fixed effort: a description of footage is quick.
-		{aiPurposeFootage, "low"},
-		// The notes of a long conversation and a helper are given the
-		// conversation's own model and effort, never a fixed one.
-		{aiPurposeSummary, "medium"},
-		{aiPurposeHelper, "medium"},
-		// Merging learned notes, looking at a vehicle and carrying out
-		// a standing instruction use the card's model and effort.
-		{aiPurposeMemory, "medium"},
-		{aiPurposeRecognition, "medium"},
-		{aiPurposeInstruction, "medium"},
-		// A purpose nobody listed still gets the card's model.
-		{aiPurpose("something new"), "medium"},
-	} {
-		model, effort := aiModelFor(c.purpose, card)
-		require.Equal(t, "chosen-model", model, c.purpose)
-		require.Equal(t, c.effort, effort, c.purpose)
-		require.Equal(t, aiSettings{ConnectionID: "conn-1", Model: "chosen-model", Effort: c.effort}, aiSettingsFor(c.purpose, card))
+	// Whatever the connection's provider is, every purpose but a spoken
+	// turn uses the model chosen on the card.
+	for _, provider := range []string{"anthropic", "openai", "ollama", ""} {
+		card := aiSettings{ConnectionID: "conn-1", Model: "chosen-model", Effort: "medium", Provider: provider}
+		for _, c := range []struct {
+			purpose aiPurpose
+			effort  string
+		}{
+			{aiPurposeChat, "medium"},
+			{aiPurposeTriage, "medium"},
+			{aiPurposeInvestigation, "medium"},
+			{aiPurposeNotification, "medium"},
+			// The one fixed effort: a description of footage is quick.
+			{aiPurposeFootage, "low"},
+			// The notes of a long conversation and a helper are given the
+			// conversation's own model and effort, never a fixed one.
+			{aiPurposeSummary, "medium"},
+			{aiPurposeHelper, "medium"},
+			// Merging learned notes, looking at a vehicle and carrying out
+			// a standing instruction use the card's model and effort.
+			{aiPurposeMemory, "medium"},
+			{aiPurposeRecognition, "medium"},
+			{aiPurposeInstruction, "medium"},
+			// A purpose nobody listed still gets the card's model.
+			{aiPurpose("something new"), "medium"},
+		} {
+			model, effort := aiModelFor(c.purpose, card)
+			require.Equal(t, "chosen-model", model, "%s on %q", c.purpose, provider)
+			require.Equal(t, c.effort, effort, "%s on %q", c.purpose, provider)
+			require.Equal(t, aiSettings{ConnectionID: "conn-1", Model: "chosen-model", Effort: c.effort}, aiSettingsFor(c.purpose, card))
+		}
 	}
+
+	// The one exception: a spoken turn at a camera, on an Anthropic
+	// connection, uses Anthropic's quickest model at low effort. On any
+	// other connection it uses the chosen model and the chosen effort.
+	card := aiSettings{ConnectionID: "conn-1", Model: "chosen-model", Effort: "medium", Provider: "anthropic"}
+	model, effort := aiModelFor(aiPurposeVoice, card)
+	require.Equal(t, "claude-haiku-5-5", model)
+	require.Equal(t, "low", effort)
+	require.Equal(t, aiSettings{ConnectionID: "conn-1", Model: "claude-haiku-5-5", Effort: "low"}, aiSettingsFor(aiPurposeVoice, card))
+	for _, provider := range []string{"openai", "ollama", ""} {
+		card.Provider = provider
+		model, effort = aiModelFor(aiPurposeVoice, card)
+		require.Equal(t, "chosen-model", model, provider)
+		require.Equal(t, "medium", effort, provider)
+		require.Equal(t, aiSettings{ConnectionID: "conn-1", Model: "chosen-model", Effort: "medium"}, aiSettingsFor(aiPurposeVoice, card))
+	}
+	// The provider is the recorder's own knowledge: it is never written
+	// into settings that are stored or sent.
+	raw, err := json.Marshal(card)
+	require.NoError(t, err)
+	require.NotContains(t, strings.ToLower(string(raw)), "provider")
+	var read aiSettings
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"m","Provider":"anthropic","provider":"anthropic"}`), &read))
+	require.Empty(t, read.Provider, "and it cannot be set from outside")
+
 	require.Equal(t, "low", footageDescribeEffort)
 
 	// No model on the card means no model: nothing is put in its place.
-	model, effort := aiModelFor(aiPurposeTriage, aiSettings{Effort: "high"})
+	model, effort = aiModelFor(aiPurposeTriage, aiSettings{Effort: "high"})
 	require.Empty(t, model)
 	require.Equal(t, "high", effort)
 	// An empty effort stays empty: the provider's own default.
@@ -220,6 +249,55 @@ func TestOneModelForEveryCall(t *testing.T) {
 		requireOnly(t, m, map[string]string{smartDecisionPrompt: "medium", smartGuardPrompt: "medium"})
 	})
 
+	// A spoken turn at a camera is the one call that may reach the
+	// provider with another model, and only on an Anthropic connection.
+	t.Run("a spoken turn on an Anthropic connection", func(t *testing.T) {
+		env := newVoiceEnv(t)
+		m := chooseModel(t, env.api)
+		ev := env.ring(t)
+		require.True(t, waitFor(func() bool { return len(m.calls(aiVoicePrompt)) == 1 }), "the spoken turn did not run")
+		env.listening(t, env.door)
+		require.True(t, env.api.voiceEnd(env.door, defs.ConversationEndedStopped))
+		env.over(t, env.door, ev.ID)
+		// And beside it, in the same recorder, a chat turn.
+		code, _, msg := env.chat(t, defs.AIChatRequest{Message: "hello"})
+		require.Equal(t, http.StatusOK, code, msg)
+		all := m.all()
+		require.Len(t, all, 2)
+		for _, cfg := range all {
+			if cfg.System == aiVoicePrompt {
+				require.Equal(t, "claude-haiku-5-5", cfg.Model)
+				require.Equal(t, "low", cfg.Effort)
+				continue
+			}
+			require.Equal(t, aiSystemPrompt, cfg.System)
+			require.Equal(t, "chosen-model", cfg.Model, "a call that is not a spoken turn used another model")
+			require.Equal(t, "medium", cfg.Effort)
+		}
+	})
+
+	t.Run("a spoken turn on another provider", func(t *testing.T) {
+		env := newVoiceEnv(t)
+		a := env.api
+		ctx := context.Background()
+		m := chooseModel(t, a)
+		ct, nonce, err := a.Vault.Encrypt([]byte("sk-other-provider-key-9876"))
+		require.NoError(t, err)
+		require.NoError(t, a.Store.AIConnections.Insert(ctx, &store.AIConnection{
+			ID: "conn-other", Name: "Other", Provider: "openai", KeyCiphertext: ct, KeyNonce: nonce, KeyLast4: "9876",
+		}))
+		_, _, err = a.Extensions.Update(ctx, aiExtensionID, defs.ExtensionUpdate{Settings: map[string]any{
+			"connection_id": "conn-other", "model": "chosen-model", "effort": "medium",
+		}})
+		require.NoError(t, err)
+		ev := env.ring(t)
+		require.True(t, waitFor(func() bool { return len(m.calls(aiVoicePrompt)) == 1 }), "the spoken turn did not run")
+		env.listening(t, env.door)
+		require.True(t, a.voiceEnd(env.door, defs.ConversationEndedStopped))
+		env.over(t, env.door, ev.ID)
+		requireOnly(t, m, map[string]string{aiVoicePrompt: "medium"})
+	})
+
 	t.Run("a footage description", func(t *testing.T) {
 		env := newFootageDescribeEnv(t)
 		env.assistantOn(t)
@@ -247,29 +325,53 @@ func TestNoSecondModelInTheSource(t *testing.T) {
 		"internal/defs/auto_investigations.go": true,
 		"internal/api/api_v1_incidents.go":     true,
 	}
+	// The one file that may name Anthropic's quick model: the place
+	// where a spoken turn is given it.
+	const quickModelFile = "internal/api/ai_model.go"
 	root := filepath.Join("..", "..")
-	checked := 0
-	for _, dir := range []string{"internal/api", "internal/ai", "internal/store", "internal/notifications"} {
-		entries, err := os.ReadDir(filepath.Join(root, filepath.FromSlash(dir)))
-		require.NoError(t, err)
-		for _, e := range entries {
+	checked, quick := 0, 0
+	for _, dir := range []string{
+		"internal/api", "internal/ai", "internal/store", "internal/notifications",
+		"internal/voice", "internal/listen", "internal/events",
+	} {
+		err := filepath.WalkDir(filepath.Join(root, filepath.FromSlash(dir)), func(path string, e os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
 			name := e.Name()
 			if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
-				continue
+				return nil
 			}
-			rel := dir + "/" + name
-			raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-			require.NoError(t, err)
+			inside, err := filepath.Rel(root, path)
+			if err != nil {
+				return err
+			}
+			rel := filepath.ToSlash(inside)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
 			checked++
 			if allowed[rel] {
-				continue
+				return nil
 			}
 			text := strings.ToLower(string(raw))
 			for _, word := range []string{"haiku", "triagemodels", "triage_model"} {
+				if word == "haiku" && rel == quickModelFile {
+					// Once, where the constant is, and nowhere else in the file.
+					require.Equal(t, 1, strings.Count(text, "haiku"), "%s names the quick model more than once", rel)
+					require.Equal(t, 1, strings.Count(string(raw), `aiVoiceModelAnthropic = "claude-haiku-5-5"`),
+						"%s must name the quick model in its one constant", rel)
+					quick++
+					continue
+				}
 				require.NotContains(t, text, word, "%s names a second model", rel)
 			}
-		}
+			return nil
+		})
+		require.NoError(t, err)
 	}
+	require.Equal(t, 1, quick, "%s was not found", quickModelFile)
 	require.Greater(t, checked, 100, "the source files were not found")
 	// The record itself is still there.
 	raw, err := os.ReadFile(filepath.Join(root, "internal", "defs", "auto_investigations.go"))

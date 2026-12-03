@@ -323,12 +323,14 @@ func oneAudit(t *testing.T, correlationID, action string) defs.AuditLogEntry {
 	return list[0]
 }
 
+// The guard tools are the last tools of every list. There were five
+// until talk_with joined them, right after speak.
 func TestGuardToolsAreTheLastFiveTools(t *testing.T) {
-	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, toolNames(aiToolDefsOf(guardTools, rbac.RoleAdmin)))
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, toolNames(aiToolDefsOf(guardTools, rbac.RoleAdmin)))
 	all := toolNames(aiToolDefs(rbac.RoleAdmin))
-	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, all[len(all)-5:])
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, all[len(all)-6:])
 	// The case chat and the jobs get them through the same list.
-	require.Subset(t, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"})
+	require.Subset(t, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"})
 	// The read tools were not changed by joining the lists.
 	require.Equal(t, "list_cameras", aiTools[0].def.Name)
 	// The memory tools and then delegate stand between the tools that
@@ -337,16 +339,18 @@ func TestGuardToolsAreTheLastFiveTools(t *testing.T) {
 	require.Equal(t, "remember", aiTools[len(aiReadTools)].def.Name)
 	require.Equal(t, aiDelegateToolName, aiTools[len(aiReadTools)+len(memoryTools)].def.Name)
 
-	// speak is the one tool that makes a sound with words, and the
-	// prompt says how to use it.
-	speaking := 0
+	// speak and talk_with are the two tools that make a sound with
+	// words, and the prompt says how to use them.
+	var speaking []string
 	for _, name := range all {
 		if strings.Contains(name, "speak") || strings.Contains(name, "talk") || strings.Contains(name, "say") {
-			speaking++
+			speaking = append(speaking, name)
 		}
 	}
-	require.Equal(t, 1, speaking)
+	require.Equal(t, []string{"speak", "talk_with"}, speaking)
 	require.Contains(t, aiSystemPrompt, "speak says a short sentence through a camera's loudspeaker")
+	require.Contains(t, aiSystemPrompt, "talk_with starts a short spoken conversation with whoever is at a camera")
+	require.Contains(t, aiSystemPrompt, "Six act on a camera right now")
 	require.NotContains(t, aiSystemPrompt, "cannot speak")
 }
 
@@ -356,15 +360,15 @@ func TestGuardToolsFollowThePersonsPermissions(t *testing.T) {
 	// A viewer may watch live, so may look; the rest is not shown.
 	viewer := toolNames(aiToolDefs(rbac.RoleViewer))
 	require.Contains(t, viewer, "look_live")
-	for _, name := range []string{"move_camera", "sound_siren", "set_light", "speak"} {
+	for _, name := range []string{"move_camera", "sound_siren", "set_light", "speak", "talk_with"} {
 		require.NotContains(t, viewer, name)
 	}
 	// Someone who reads the logs and may not watch gets none.
 	for _, name := range toolNames(aiToolDefs(rbac.RoleAudit)) {
-		require.NotContains(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, name)
+		require.NotContains(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, name)
 	}
 	for _, role := range []rbac.Role{rbac.RoleOperator, rbac.RoleAdmin, rbac.RoleOwner} {
-		require.Subset(t, toolNames(aiToolDefs(role)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, role)
+		require.Subset(t, toolNames(aiToolDefs(role)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, role)
 	}
 
 	// A model that asks for a tool it was not shown is refused, and
@@ -1711,7 +1715,7 @@ func TestGuardToolsInAHeadlessTurn(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "I switched the light on at the gate.", res.Text)
-	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, toolNames(env.provider.cfg.Tools))
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, toolNames(env.provider.cfg.Tools))
 	require.Equal(t, []string{"Looked at Gate live", "Switched the light on at Gate for 30 s", "Shed has no siren", "search_events"}, summaries)
 
 	// The picture reached the model; the camera without a siren was a

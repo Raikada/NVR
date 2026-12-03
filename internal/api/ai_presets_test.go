@@ -530,7 +530,7 @@ func TestAIModelFollowsTheConnection(t *testing.T) {
 	require.Equal(t, "gemini-3.6-flash", gem.DefaultModel)
 	_, settings, err = env.api.aiAssistantSettings(ctx)
 	require.NoError(t, err)
-	require.Equal(t, aiSettings{Model: "gemini-3.6-flash", Effort: "high"}, settings)
+	require.Equal(t, aiSettings{Model: "gemini-3.6-flash", Effort: "high", Provider: "gemini"}, settings)
 	require.Equal(t, defs.ExtensionStateRunning, get().Status.State)
 	code, _, msg = env.chat(t, defs.AIChatRequest{Message: "hello"})
 	require.Equal(t, http.StatusOK, code, msg)

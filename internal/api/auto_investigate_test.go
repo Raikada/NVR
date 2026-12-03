@@ -489,16 +489,19 @@ func TestAutoIncidentWaitingForAReviewedCaseOpensItsOwn(t *testing.T) {
 	}
 }
 
-// The job's tools can look, add to its case, and do the five things a
-// guard can do with a camera (look at it live, move it, switch its
-// light, sound its siren, speak through its loudspeaker). No other
-// tool speaks, and none removes, exports, changes a setting or notifies.
+// The job's tools can look, add to its case, and do the things a guard
+// can do with a camera (look at it live, move it, switch its light,
+// sound its siren, speak through its loudspeaker, start a spoken
+// conversation at it). No other tool speaks, and none removes, exports,
+// changes a setting or notifies.
 func TestAutoInvestigatorHasNoToolThatActsOutward(t *testing.T) {
 	guard := map[string]bool{}
 	for _, tool := range guardTools {
 		guard[tool.def.Name] = true
 	}
-	require.Equal(t, map[string]bool{"look_live": true, "move_camera": true, "sound_siren": true, "set_light": true, "speak": true}, guard)
+	require.Equal(t, map[string]bool{
+		"look_live": true, "move_camera": true, "sound_siren": true, "set_light": true, "speak": true, "talk_with": true,
+	}, guard)
 	for _, tool := range aiToolDefsOf(caseChatTools, aiServiceRole) {
 		name := tool.Name
 		if guard[name] {

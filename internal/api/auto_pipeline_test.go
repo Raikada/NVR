@@ -599,11 +599,15 @@ func TestAutoPumpDropsRecognitions(t *testing.T) {
 
 	send("ev-recognised", events.Recognised)
 	send("ev-recognised-again", events.Recognised)
+	// A line of a spoken conversation on an event is news of the same
+	// kind: not a report, so not triaged and not counted.
+	send("ev-talked", events.Talked)
+	send("ev-talked-again", events.Talked)
 	send("ev-created", events.Created)
 	require.True(t, waitFor(func() bool { return run.receivedEvents.Load() == 1 }), "the new event was not counted")
 	env.closeWindow(t)
 	list := env.settled(t, 1)
 	require.Equal(t, []string{"ev-created"}, list[0].EventIDs, "only the new event became an incident")
-	require.EqualValues(t, 1, run.receivedEvents.Load(), "a recognition is not counted as a report")
+	require.EqualValues(t, 1, run.receivedEvents.Load(), "a recognition or a conversation is not counted as a report")
 	require.Zero(t, run.droppedEvents.Load())
 }

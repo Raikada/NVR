@@ -6,6 +6,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/core"
 	"github.com/bluenviron/mediamtx/internal/detect/worker"
+	listenworker "github.com/bluenviron/mediamtx/internal/listen/worker"
 )
 
 func main() {
@@ -15,6 +16,12 @@ func main() {
 	if len(os.Args) >= 3 && os.Args[1] == "worker" && os.Args[2] == "detect" {
 		worker.LowerPriority()
 		os.Exit(worker.Main(os.Stdin, os.Stdout, os.Stderr))
+	}
+	// `raikada worker listen` is the speech worker: it hears one
+	// doorbell conversation. It runs at normal priority, because
+	// someone is waiting for an answer.
+	if len(os.Args) >= 3 && os.Args[1] == "worker" && os.Args[2] == "listen" {
+		os.Exit(listenworker.Main(os.Stdin, os.Stdout, os.Stderr))
 	}
 
 	s, ok := core.New(os.Args[1:])

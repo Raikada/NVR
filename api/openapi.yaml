@@ -245,12 +245,25 @@ tags:
       detection entries when Local detection is switched on, the two
       speech entries the first time the assistant speaks.
 
+      Two more entries are installed only when a person asks: `face`
+      (local face recognition) and `speech-en` (kind `speech`: what
+      lets the recorder hear a visitor, used by
+      `doorbell_conversation`). Installing `speech-en` is what switches
+      conversations at the doorbell on, and removing it is what
+      switches them off; there is no other switch. A conversation also
+      needs `onnxruntime`, `sherpa-tts` and `voice-en-us-ryan`, so
+      asking for `speech-en` also starts the install of whichever of
+      those three is missing (with `for`: `doorbell_conversation`),
+      and so does a doorbell press that finds one missing. See the AI
+      tag for the conversation itself.
+
       A finished install or removal is logged as `model.installed`
       (outcome `success` or `failure`) or `model.removed`, with
       resource kind `model`, the model's id as resource id, and the
       attributes `model`, `version`, `source`, `sha256`, `bytes`,
-      `for` (`local_detection` or `speak` when the recorder installed
-      it for that; absent when a person asked) and `error` on failure.
+      `for` (`local_detection`, `speak` or `doorbell_conversation`
+      when the recorder installed it for that; absent when a person
+      asked) and `error` on failure.
       The actor is the person for these routes, `system` / `recorder`
       when Local detection installed it, and the AI actor of the
       conversation when `speak` did.
@@ -344,7 +357,7 @@ tags:
       carries `label`, `helper` (the helper's session), `steps` and
       `frames`. The person sees one tool event for it.
 
-      Besides its reading tools the assistant has five that act on a
+      Besides its reading tools the assistant has six that act on a
       camera, in chat, in a case, in an automatic investigation and
       after an urgent smart notification. No setting switches them
       off. Their names appear as `tool.name` in an `AIChatEvent`:
@@ -399,6 +412,102 @@ tags:
         setting is on; `duration_ms` counts the silence too. A
         siren or light that is due to switch off does not wait for
         the sentence to end.
+      - `talk_with {camera, opening}`: starts a spoken conversation
+        (see "Conversations at the doorbell" below) with whoever is
+        at the camera. `opening` is the first thing said, at most 300
+        characters. Needs `camera.talk`. It answers as soon as the
+        conversation has started, with `{camera, started, event}`;
+        the conversation then runs on its own and its transcript is
+        kept on that event. When none can be held the answer is one
+        plain sentence saying why and nothing is said. After a
+        restart of the recorder a call that was cut is never made
+        again.
+
+      Conversations at the doorbell. When a doorbell is pressed, and
+      the speech model is installed, the assistant greets the visitor
+      through the camera's loudspeaker, listens through the camera's
+      microphone and answers, for a short spoken conversation. The
+      assistant can start one with `talk_with` and a person with
+      `POST /v1/cameras/{id}/conversation`. There is no setting:
+      installing `speech-en` in the model library is the switch.
+
+      Hearing runs on the recorder (a voice-activity model and a
+      speech-to-text model, English). The sound is never written to
+      disk by this and never leaves the recorder; only the words go
+      to the AI connection of the assistant. The answer is spoken
+      sentence by sentence with the voice `speak` uses, while the
+      rest of it is still arriving. The microphone is not listened to
+      while the loudspeaker plays. A conversation lasts at most 3
+      minutes and 12 things the visitor says, ends after 20 seconds
+      in which nobody speaks, and speaks at most 3 sentences per
+      reply. These are fixed.
+
+      A conversation can be held at a camera when the assistant is
+      on and has a model, the entries `speech-en`, `onnxruntime`,
+      `sherpa-tts` and `voice-en-us-ryan` are installed, the camera
+      has a loudspeaker the recorder can reach and a microphone
+      whose sound it can decode, and none is going on there. One is
+      held per camera, and it holds the loudspeaker for its whole
+      length, so `speak` and a person's talk get their "busy"
+      answers. A person always wins: opening the talk stream of the
+      camera ends the conversation as `operator`, and so does
+      `DELETE /v1/cameras/{id}/conversation` as `stopped`.
+
+      Live spoken turns are the one place where the model is not
+      always the one chosen on the AI assistant card: on an Anthropic
+      connection they use `claude-haiku-5-5` at effort `low`, because
+      a person is standing at the door waiting. On any other
+      connection they use the chosen model and effort. Nothing else
+      uses another model.
+
+      What the voice at the door can do is fixed by its tools, which
+      are not the assistant's other tools: `look_live` (only through
+      the camera it speaks through), `tell_owner {text, urgency?}`
+      (sends the owner a notification in its own words, at most 400
+      characters and at most 3 in one conversation; `urgency` is
+      `low`, `normal` or `high`, and anything else counts as
+      `normal`; it answers `{sent, targets}`, or `{sent: false,
+      note}` when no notification target is set up or the message
+      could not be queued; either way the words are kept on the
+      event as a `told_owner` line),
+      `instruction_done` (for a standing instruction the recorder
+      gave it for this visit) and, only when the person at the door
+      was recognised by face as a sure match, `recall`. It has no
+      tool that moves, switches, sounds or remembers anything, and
+      cannot start another conversation. For a visitor who was not
+      recognised, nothing from the assistant's memory is given to
+      the model at all. Who is at the door is decided once, before
+      the greeting.
+
+      While a conversation is going on for an event, the turn of a
+      standing instruction for that event has no `speak` and no
+      `talk_with`: the conversation does the speaking.
+
+      The conversation is kept as text, as `conversation` on the
+      event (`EventConversation`): on the doorbell event when a
+      press started it, otherwise on one `talk` event with source
+      `ai` and the payload `{by, actor, text, duration_ms: 0, audio:
+      false, conversation: true}`, where `by` is `assistant` or
+      `operator` and `text` the opening. Every line is written as it
+      is said, and each write is sent on `GET /v1/events/stream`
+      with `Change` `talked`. A message from `tell_owner` is
+      delivered like a smart notification (`raikada.notification.v1`,
+      `notification.smart`) with the title "Message from <camera>".
+      After a restart of the recorder a conversation is never taken
+      up again: it is marked as ended (`restart`) and the model says
+      nothing more.
+
+      Audit actions of a conversation, with resource kind `camera`
+      and the event's id as correlation id: `ai.conversation.started`
+      (`camera`, `event`, `started_by`, `model`, `listener`, `voice`;
+      the actor is `system` / `recorder` for a doorbell press, the AI
+      actor for `talk_with`, the person for the endpoint),
+      `ai.conversation.ended` (`camera`, `event`, `ended`, `seconds`,
+      `visitor_turns`), `ai.owner.told` (the text, the event and how
+      many targets it was queued for) and, for each reply spoken,
+      `ai.camera.spoke` with the attribute `conversation` holding
+      the event's id. A person ending one is also logged as
+      `camera.conversation.ended`.
 
       A siren or light is always switched off again by the recorder
       when its time is up, also after a restart. A switch-on the
@@ -555,7 +664,7 @@ tags:
       do not go through this.
 
       After a `send_now` with urgency `high` the assistant gets one
-      turn of at most 60 seconds, one at a time, with the five camera
+      turn of at most 60 seconds, one at a time, with the six camera
       tools (see the AI tag) to look and, if it would help, act. What
       it did is kept with the decision as `actions`.
 
@@ -2769,16 +2878,19 @@ components:
       description: One entry of the model library.
       required: [id, kind, name, summary, version, size_bytes, source, license, sha256, supported, state, used_by]
       properties:
-        id: { type: string, description: '`onnxruntime`, `yolo26n`, `sherpa-tts`, `voice-en-us-ryan` or `face`.' }
+        id: { type: string, description: '`onnxruntime`, `yolo26n`, `sherpa-tts`, `voice-en-us-ryan`, `face` or `speech-en`.' }
         kind:
           type: string
-          enum: [runtime, detector, voice, face]
+          enum: [runtime, detector, voice, face, speech]
           description: |
             `face` is local face recognition: one entry that holds two
             files (a face finder and a face embedder) and is shown as
             one model whose size is their sum. Installing it turns
             face recognition on and removing it turns it off; there is
-            no other switch.
+            no other switch. `speech` is what hears a visitor at the
+            doorbell: one entry that holds a speech-to-text model and
+            a voice-activity model. Installing it turns conversations
+            at the doorbell on and removing it turns them off.
         name: { type: string }
         summary: { type: string, description: 'One plain sentence saying what it is for.' }
         version: { type: string, description: 'For `face` it names both files: `2023mar-2021dec`.' }
@@ -2798,7 +2910,7 @@ components:
         used_by:
           type: array
           description: What uses it. Never null.
-          items: { type: string, enum: [local_detection, speak, face_recognition] }
+          items: { type: string, enum: [local_detection, speak, face_recognition, doorbell_conversation] }
 
     ModelList:
       type: object
@@ -2861,8 +2973,8 @@ components:
         several reports (see the Events tag). It can change after it
         was first listed: `type_id`, `source` and `payload` when a
         report upgrades it, and `label`, `last_at`, `reports`,
-        `steps`, `assistant`, `recognised` and `updated_at` at any
-        time. `id`, `occurred_at` and `received_at` never change.
+        `steps`, `assistant`, `recognised`, `conversation` and
+        `updated_at` at any time. `id`, `occurred_at` and `received_at` never change.
       required: [id, camera_id, type_id, source, occurred_at, received_at, severity, expires_at]
       properties:
         id: { type: string }
@@ -2904,13 +3016,16 @@ components:
           items: { $ref: '#/components/schemas/EventStep' }
         assistant: { $ref: '#/components/schemas/EventAssistant' }
         recognised: { $ref: '#/components/schemas/EventRecognition' }
+        conversation: { $ref: '#/components/schemas/EventConversation' }
         updated_at: { type: string, format: date-time, description: 'When the event last changed after it was stored. Absent when it never did.' }
         payload:
           description: |
             Depends on the source. With source `local_detection` it is
             a `LocalDetectionPayload`. On a `talk` event with source
             `ai` it is `{by: "assistant", actor, text, duration_ms,
-            audio}`. After an upgrade it is the payload of the report
+            audio}`, and for a spoken conversation that no doorbell
+            press started also `conversation: true`, with `by`
+            `assistant` or `operator`. After an upgrade it is the payload of the report
             that gave the event its present type.
           oneOf:
             - $ref: '#/components/schemas/LocalDetectionPayload'
@@ -2968,7 +3083,13 @@ components:
             scored the incident the event is part of). A recognition
             step says `face` (by `face_recognition`) or `vehicle` (by
             `assistant`); an event has at most one of each, and a
-            later look replaces the earlier one.
+            later look replaces the earlier one. A spoken
+            conversation held on the event is one step that says
+            `conversation` (by `assistant`), with the title
+            "Conversation" and a line such as "Talking with the
+            visitor.", "Talked with the visitor for 42 s." or "Spoke
+            to the visitor; nobody answered."; `at` is when it
+            started.
         label: { type: string, description: 'Local detection: the model''s word. A recognition step: the name of the person or vehicle, absent when nobody on file matched.' }
         score: { type: number, minimum: 0, maximum: 1, description: 'Local detection: how sure the model was. A face step: the similarity of the best face.' }
         track_id: { type: string, description: 'Local detection: the thing it was following.' }
@@ -3078,6 +3199,78 @@ components:
         description: { type: string, description: 'Colour and kind in a few words, such as "white pickup".' }
         model: { type: string, description: 'The model that looked: the one chosen on the AI assistant card.' }
 
+    EventConversation:
+      type: object
+      description: |
+        A spoken conversation held at a camera, as text. Absent on an
+        event nobody was spoken with. While `state` is `active` it
+        grows line by line; each change is sent on the event stream
+        with `Change` `talked`. Only text is kept: the sound is not.
+        An event that had more than one conversation (a second press
+        of the doorbell during the same occurrence) carries the lines
+        of the earlier ones in front, and the other fields are those
+        of the latest.
+      required: [state, started_by, started_at, lines]
+      properties:
+        state: { type: string, enum: [active, ended] }
+        started_by:
+          type: string
+          enum: [doorbell, assistant, operator]
+          description: 'A press of the doorbell, the assistant''s `talk_with` tool, or a person (`POST /v1/cameras/{id}/conversation`).'
+        started_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time, description: 'Present once it has ended.' }
+        ended:
+          type: string
+          enum: [goodbye, silence, time, stopped, operator, restart, failed]
+          description: |
+            Why it ended. `goodbye`: the assistant closed it.
+            `silence`: nobody spoke any more. `time`: it reached the
+            longest it may last, or the most turns. `stopped`: a
+            person ended it. `operator`: a person started talking
+            through the camera themselves. `restart`: the recorder
+            restarted or was stopped. `failed`: the loudspeaker, the
+            microphone, the hearing or the AI provider failed.
+        model: { type: string, description: 'The model that spoke.' }
+        lines:
+          type: array
+          description: 'Oldest first; never null. At most 60, the newest kept.'
+          items: { $ref: '#/components/schemas/EventConversationLine' }
+
+    EventConversationLine:
+      type: object
+      required: [at, by, text]
+      properties:
+        at: { type: string, format: date-time }
+        by:
+          type: string
+          enum: [visitor, assistant, told_owner]
+          description: |
+            `visitor`: what the recorder heard, as text; words may be
+            wrong. `assistant`: what was said through the loudspeaker.
+            `told_owner`: what the assistant passed on to the owner
+            with `tell_owner`; it was not said aloud.
+        text: { type: string, description: 'At most 500 characters. Plain text; show it as text.' }
+
+    CameraConversation:
+      type: object
+      description: Whether a conversation can be held at a camera, and the one going on.
+      required: [available, active, conversation]
+      properties:
+        available: { type: boolean, description: 'True when one can be started, and while one is going on.' }
+        reason: { type: string, description: 'When not available: why, in one plain sentence, such as "Conversations are off: the speech model is not installed (Extensions, Models)." or "This camera has no loudspeaker the recorder can reach."' }
+        active: { type: boolean, description: 'One is going on now.' }
+        event_id: { type: string, description: 'While active: the event the transcript is on.' }
+        conversation:
+          nullable: true
+          description: The one going on, current to the last line; null when none is.
+          allOf:
+            - $ref: '#/components/schemas/EventConversation'
+
+    CameraConversationStart:
+      type: object
+      properties:
+        opening: { type: string, maxLength: 300, description: 'What to say first. Left out or empty: "Hello. How can I help you?".' }
+
     EventStreamMessage:
       type: object
       description: |
@@ -3115,10 +3308,15 @@ components:
           description: As `recognised` on `StoredEvent`; null when nothing was recognised.
           allOf:
             - $ref: '#/components/schemas/EventRecognition'
+        Conversation:
+          nullable: true
+          description: As `conversation` on `StoredEvent`; null when nobody was spoken with.
+          allOf:
+            - $ref: '#/components/schemas/EventConversation'
         UpdatedAt: { type: string, format: date-time, description: 'The zero time when the event never changed.' }
         Change:
           type: string
-          enum: ['', upgraded, repeated, judged, recognised]
+          enum: ['', upgraded, repeated, judged, recognised, talked]
           description: |
             What the message is about. Empty: a new event. `upgraded`:
             a report gave an event a higher type (motion became
@@ -3127,8 +3325,12 @@ components:
             was attached. `recognised`: a face or a vehicle was
             recognised and `Recognised` and `Steps` were updated;
             nothing else about the event changed, and no
-            notification follows from it. The last four carry the
-            `ID` of an event sent before.
+            notification follows from it. `talked`: the spoken
+            conversation on the event changed (it started, a line was
+            added, or it ended) and `Conversation` and `Steps` were
+            updated; nothing else about the event changed, it is not
+            a report, and nothing follows from it. The last five
+            carry the `ID` of an event sent before.
 
     ExtensionRequirement:
       type: object
@@ -3414,7 +3616,7 @@ components:
           required: [id, name, state]
           properties:
             id: { type: string }
-            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the five that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`.' }
+            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the six that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`, `talk_with`. `tell_owner` is a tool of the voice at the door only and is never in a chat.' }
             state: { type: string, enum: [started, finished] }
             summary: { type: string, description: 'What it did, in a few words, such as "Switched the light on at Loading dock for 60 s" or "Loading dock has no siren".' }
             failed: { type: boolean, description: 'Not set when a camera simply lacks the ability asked for.' }
@@ -6425,8 +6627,9 @@ paths:
         `data:` line holding an `EventStreamMessage`, with no
         `event:` line, so an `EventSource`'s `onmessage` gets every
         one. `Change` says what the message is about: empty for a new
-        event, `upgraded`, `repeated` or `judged` for a change of an
-        event sent before, which carries the same `ID`. A client can
+        event, `upgraded`, `repeated`, `judged`, `recognised` or
+        `talked` for a change of an event sent before, which carries
+        the same `ID`. A client can
         treat any message as "this event is new or has changed" and
         read it again with `GET /v1/events/{id}`. Lines that begin
         with `:` are comments that keep the connection open (one at
@@ -7048,7 +7251,7 @@ paths:
       tags: [Cases]
       summary: Send a message to the assistant inside a case.
       description: |
-        Like `POST /v1/ai/chat`, with tools that add clips, snapshots, frame sequences, events, audit excerpts and notes to this case and write its summary. It also has the plain chat's five tools that act on a camera. It cannot remove items, export, change a setting or touch another case. `session_id` is ignored: the conversation belongs to the case and the asking user, and the turn is saved with the case. Needs `case.write`.
+        Like `POST /v1/ai/chat`, with tools that add clips, snapshots, frame sequences, events, audit excerpts and notes to this case and write its summary. It also has the plain chat's six tools that act on a camera. It cannot remove items, export, change a setting or touch another case. `session_id` is ignored: the conversation belongs to the case and the asking user, and the turn is saved with the case. Needs `case.write`.
 
         As in the plain chat, the conversation is kept on the recorder as text only and survives a failed or stopped turn and a restart of the recorder; it ends after two hours idle, when the user's role or the assistant's connection, model or effort changed, or on a refusal, and the next message then starts a new one from a description of the case. A turn the recorder restarted under is saved with the case with what had been written and the error "The assistant's answer was cut off before it finished. Ask it to continue." When older parts of a long conversation were summarised, the saved answer has a `note` part at that place.
       parameters:
@@ -7255,6 +7458,107 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /v1/cameras/{id}/conversation:
+    get:
+      tags: [AI]
+      summary: Whether a spoken conversation can be held at a camera, and the one going on.
+      description: |
+        Needs `camera.talk`. While a conversation is going on,
+        `active` is true and `conversation` is the live one, read from
+        memory, so it is current to the last line; a client may ask
+        once a second while it is active. Otherwise `available` says
+        whether one could be started now and `reason` why not (see
+        "Conversations at the doorbell" in the AI tag). Asking opens
+        the camera's microphone for a moment to see whether it sends
+        sound the recorder can decode. It downloads nothing: when the
+        voice, the speech engine or the speech runtime is missing,
+        `reason` says so, and the download begins with the next start
+        of a conversation.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '200':
+          description: The state of the camera's conversation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CameraConversation'
+        '403':
+          description: The caller may not talk through cameras. No body.
+        '404':
+          description: No such camera.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    post:
+      tags: [AI]
+      summary: Start a spoken conversation with whoever is at a camera.
+      description: |
+        Needs `camera.talk`. The recorder says `opening` through the
+        camera's loudspeaker, then listens and lets the assistant
+        answer, as after a doorbell press. The conversation is
+        started by `operator`, the person is the actor of
+        `ai.conversation.started`, and the visitor is treated as a
+        stranger. Its transcript goes on a new `talk` event, whose id
+        is `event_id`. The answer comes as soon as it has started; it
+        then runs on its own.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CameraConversationStart'
+      responses:
+        '201':
+          description: Started. `active` is true.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CameraConversation'
+        '400':
+          description: The body is not JSON, or `opening` is longer than 300 characters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The caller may not talk through cameras. No body.
+        '404':
+          description: No such camera.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'It cannot start, or one is going on. The error is the plain sentence saying why, such as "A conversation is already going on at this camera."; show it as it is.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: End the spoken conversation going on at a camera.
+      description: |
+        Needs `camera.talk`. Nothing more is said, and a sentence
+        that is playing is cut. The conversation ends as `stopped`.
+        Logged as `camera.conversation.ended`.
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        '204':
+          description: Ended.
+        '403':
+          description: The caller may not talk through cameras. No body.
+        '404':
+          description: No such camera, or no conversation is going on at it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /v1/models:
     get:
       tags: [Models]
@@ -7286,7 +7590,10 @@ paths:
         call while one is running joins it. The download is refused
         when its size or SHA-256 is not what the recorder expects, and
         then nothing is installed. A failed install is not retried by
-        itself here. Needs `system.settings.write`. Logged as
+        itself here. Installing `speech-en` also starts the install
+        of `onnxruntime`, `sherpa-tts` and `voice-en-us-ryan` when
+        they are missing, because a conversation at the doorbell
+        needs all four. Needs `system.settings.write`. Logged as
         `model.installed` when it ends.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
@@ -7331,8 +7638,10 @@ paths:
         error. A model Local detection uses cannot be removed while
         that extension is on. The assistant's voice can always be
         removed: it is downloaded again the next time the assistant
-        speaks. Needs `system.settings.write`. Logged as
-        `model.removed`.
+        speaks. The speech model (`speech-en`) can always be removed
+        too: that is how conversations at the doorbell are switched
+        off, and one that is going on is not cut short. Needs
+        `system.settings.write`. Logged as `model.removed`.
       parameters:
         - { name: id, in: path, required: true, schema: { type: string } }
       responses:
@@ -7603,9 +7912,9 @@ paths:
       summary: Send a message to the assistant and stream its answer.
       description: |
         Open to every signed-in user. Most of the assistant's tools
-        read; five act on a camera (look at it live, turn it, switch
-        its light, sound its siren, speak through its loudspeaker; see
-        the AI tag). Each tool checks
+        read; six act on a camera (look at it live, turn it, switch
+        its light, sound its siren, speak through its loudspeaker,
+        start a spoken conversation at it; see the AI tag). Each tool checks
         what the asking user may see and do, and the audit-log tools
         are for administrators. Nothing the assistant has deletes
         footage, changes a setting or exports. Leave `session_id` out

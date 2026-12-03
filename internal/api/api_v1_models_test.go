@@ -234,8 +234,8 @@ func TestModelsList(t *testing.T) {
 	require.Len(t, rt.SHA256, 64)
 	require.Positive(t, rt.SizeBytes)
 	require.Equal(t, defs.ModelStateAvailable, rt.State)
-	require.Equal(t, []string{defs.ModelUserLocalDetection}, rt.UsedBy)
-	require.Equal(t, []string{defs.ModelUserSpeak}, out.Items[1].UsedBy)
+	require.Equal(t, []string{defs.ModelUserLocalDetection, defs.ModelUserConversation}, rt.UsedBy)
+	require.Equal(t, []string{defs.ModelUserSpeak, defs.ModelUserConversation}, out.Items[1].UsedBy)
 
 	arm := out.Items[3]
 	require.False(t, arm.Supported)
@@ -254,11 +254,12 @@ func TestModelsList(t *testing.T) {
 
 func TestModelsFixedUsers(t *testing.T) {
 	require.Equal(t, map[string][]string{
-		modellib.IDOnnxRuntime:  {defs.ModelUserLocalDetection},
+		modellib.IDOnnxRuntime:  {defs.ModelUserLocalDetection, defs.ModelUserConversation},
 		modellib.IDDetector:     {defs.ModelUserLocalDetection},
-		modellib.IDSpeechEngine: {defs.ModelUserSpeak},
-		modellib.IDVoice:        {defs.ModelUserSpeak},
+		modellib.IDSpeechEngine: {defs.ModelUserSpeak, defs.ModelUserConversation},
+		modellib.IDVoice:        {defs.ModelUserSpeak, defs.ModelUserConversation},
 		modellib.IDFace:         {defs.ModelUserFaceRecognition},
+		modellib.IDSpeech:       {defs.ModelUserConversation},
 	}, modelUsers)
 	for _, e := range modellib.Builtin() {
 		require.NotEmpty(t, modelUsers[e.ID], "%s has no user", e.ID)
@@ -315,7 +316,7 @@ func TestModelInstallThenListShowsInstalled(t *testing.T) {
 	require.Equal(t, testModelRuntime, m.ID)
 	require.Equal(t, defs.ModelStateInstalling, m.State)
 	require.Equal(t, m.SizeBytes, m.TotalBytes)
-	require.Equal(t, []string{defs.ModelUserLocalDetection}, m.UsedBy)
+	require.Equal(t, []string{defs.ModelUserLocalDetection, defs.ModelUserConversation}, m.UsedBy)
 
 	// Asked again while it downloads: still one download.
 	status, _ = env.do(t, http.MethodPost, "/v1/models/"+testModelRuntime+"/install", nil)
@@ -581,4 +582,77 @@ func TestModelInstallBeforeRoutesIsAudited(t *testing.T) {
 	require.Equal(t, defs.AuditOutcomeFailure, failed[0].Outcome)
 	require.Equal(t, defs.AuditActorKindSystem, failed[0].ActorKind)
 	require.Equal(t, defs.ModelUserLocalDetection, failed[0].Attributes["for"])
+}
+
+// Installing the speech model is what switches conversations at the
+// doorbell on, so asking for it also asks for the three other things a
+// conversation needs. Installing anything else asks for nothing more.
+func TestInstallingTheSpeechModelAsksForTheRestOfAConversation(t *testing.T) {
+	if !modellib.Supported() {
+		t.Skip("there is no speech engine for this processor")
+	}
+	env := newModelsTestEnv(t, true)
+	env.api.SetModels(voiceLibrary(t, env.api))
+
+	list := env.list(t)
+	require.Len(t, list, 4)
+	for _, m := range list {
+		require.Equal(t, defs.ModelStateAvailable, m.State, m.ID)
+	}
+	require.Equal(t, defs.ModelKindSpeech, list[modellib.IDSpeech].Kind)
+	require.Equal(t, []string{defs.ModelUserConversation}, list[modellib.IDSpeech].UsedBy)
+	require.Equal(t, []string{defs.ModelUserLocalDetection, defs.ModelUserConversation}, list[modellib.IDOnnxRuntime].UsedBy)
+	require.Equal(t, []string{defs.ModelUserSpeak, defs.ModelUserConversation}, list[modellib.IDSpeechEngine].UsedBy)
+	require.Equal(t, []string{defs.ModelUserSpeak, defs.ModelUserConversation}, list[modellib.IDVoice].UsedBy)
+
+	// The voice alone: nothing else is asked for.
+	status, body := env.do(t, http.MethodPost, "/v1/models/"+modellib.IDVoice+"/install", nil)
+	require.Contains(t, []int{http.StatusOK, http.StatusAccepted}, status, string(body))
+	env.waitState(t, modellib.IDVoice, defs.ModelStateInstalled)
+	for _, id := range []string{modellib.IDSpeech, modellib.IDOnnxRuntime, modellib.IDSpeechEngine} {
+		require.Equal(t, defs.ModelStateAvailable, env.list(t)[id].State, id)
+	}
+
+	// The speech model: the runtime and the speech engine come with it.
+	status, body = env.do(t, http.MethodPost, "/v1/models/"+modellib.IDSpeech+"/install", nil)
+	require.Contains(t, []int{http.StatusOK, http.StatusAccepted}, status, string(body))
+	var m defs.Model
+	require.NoError(t, json.Unmarshal(body, &m))
+	require.Equal(t, modellib.IDSpeech, m.ID)
+	require.Equal(t, []string{defs.ModelUserConversation}, m.UsedBy)
+	for _, id := range []string{modellib.IDSpeech, modellib.IDOnnxRuntime, modellib.IDSpeechEngine, modellib.IDVoice} {
+		env.waitState(t, id, defs.ModelStateInstalled)
+	}
+
+	// The audit log says who asked and, for what came along, what for.
+	var installed []defs.AuditLogEntry
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		installed = auditActions(t)[auditActionModelInstalled]
+		if len(installed) >= 4 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Len(t, installed, 4)
+	why := map[string]string{}
+	for _, e := range installed {
+		require.Equal(t, "user-1", e.ActorID, e.ResourceID)
+		why[e.ResourceID] = e.Attributes["for"]
+	}
+	require.Equal(t, map[string]string{
+		modellib.IDVoice: "", modellib.IDSpeech: "",
+		modellib.IDOnnxRuntime: defs.ModelUserConversation, modellib.IDSpeechEngine: defs.ModelUserConversation,
+	}, why)
+
+	// Removing the speech model is how conversations are switched off,
+	// and is never refused.
+	require.False(t, env.api.modelInUse(context.Background(), modellib.IDSpeech))
+	status, body = env.do(t, http.MethodDelete, "/v1/models/"+modellib.IDSpeech, nil)
+	require.Equal(t, http.StatusNoContent, status, string(body))
+	require.Equal(t, defs.ModelStateAvailable, env.list(t)[modellib.IDSpeech].State)
+
+	// A request that fails asks for nothing.
+	status, _ = env.do(t, http.MethodPost, "/v1/models/nothing-like-it/install", nil)
+	require.Equal(t, http.StatusNotFound, status)
 }

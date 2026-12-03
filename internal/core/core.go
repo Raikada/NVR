@@ -1349,12 +1349,17 @@ func (p *Core) createResources(initial bool) error {
 		if err != nil {
 			return err
 		}
+		// A conversation at a camera hears the visitor through the
+		// camera's own stream, as one more reader of it.
+		if p.pathManager != nil {
+			i.MicPaths = p.pathManager
+		}
 		// The loops below belong to this API object. Closing the API
 		// stops them and waits, so a rebuilt API does not start a
 		// second set beside them.
 		loopCtx, loopCancel := context.WithCancel(p.fndCtx)
 		var loops sync.WaitGroup
-		loops.Add(5)
+		loops.Add(6)
 		// Switches off what the assistant switched on at a camera, and
 		// sends back a camera it turned, also after a restart.
 		go func() {
@@ -1385,6 +1390,13 @@ func (p *Core) createResources(initial bool) error {
 		go func() {
 			defer loops.Done()
 			i.RunWatch(loopCtx)
+		}()
+		// Holds the spoken conversations with visitors at cameras: it
+		// closes the ones a stop cut off, and ends those going on when
+		// the recorder stops.
+		go func() {
+			defer loops.Done()
+			i.RunVoice(loopCtx)
 		}()
 		// Writes a short description of footage that had something in
 		// it, while the AI assistant is on.

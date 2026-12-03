@@ -11,7 +11,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/modellib/modellibtest"
 )
 
-// TestRealCatalog downloads all five entries of the built-in catalog
+// TestRealCatalog downloads all six entries of the built-in catalog
 // for this machine into the shared test cache and checks that what the
 // catalog says about them is true: the addresses answer, the sizes and
 // checksums match, the archives unpack, and the files the features look
@@ -20,10 +20,11 @@ import (
 // It reaches the internet, so it runs only with RAIKADA_TEST_DOWNLOAD=1.
 func TestRealCatalog(t *testing.T) {
 	if os.Getenv(modellibtest.EnvDownload) != "1" {
-		t.Skipf("downloads about 170 MB; run with %s=1", modellibtest.EnvDownload)
+		t.Skipf("downloads about 280 MB; run with %s=1", modellibtest.EnvDownload)
 	}
 	dirs := modellibtest.Need(t,
-		modellib.IDOnnxRuntime, modellib.IDDetector, modellib.IDSpeechEngine, modellib.IDVoice, modellib.IDFace)
+		modellib.IDOnnxRuntime, modellib.IDDetector, modellib.IDSpeechEngine, modellib.IDVoice, modellib.IDFace,
+		modellib.IDSpeech)
 
 	lib := modellibtest.Library(t)
 	for _, m := range lib.List() {
@@ -71,4 +72,14 @@ func TestRealCatalog(t *testing.T) {
 	require.Equal(t, finder.Size, st.Size())
 	st = plainFile(modellib.FaceEmbedderModel(dirs[4]), 10<<20)
 	require.Equal(t, finder.With[0].Size, st.Size())
+
+	speech, ok := lib.Entry(modellib.IDSpeech)
+	require.True(t, ok)
+	encoder, decoder, speechTokens, vad, err := modellib.SpeechFiles(dirs[5])
+	require.NoError(t, err)
+	plainFile(encoder, 1<<20)
+	plainFile(decoder, 1<<20)
+	plainFile(speechTokens, 1<<10)
+	st = plainFile(vad, 1<<20)
+	require.Equal(t, speech.Files[modellib.PlatformAny].With[0].Size, st.Size())
 }

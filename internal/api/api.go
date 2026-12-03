@@ -25,6 +25,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/extensions"
 	"github.com/bluenviron/mediamtx/internal/identity"
+	"github.com/bluenviron/mediamtx/internal/listen"
 	"github.com/bluenviron/mediamtx/internal/localauth"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/mdns"
@@ -142,6 +143,12 @@ type API struct {
 	Vendors *camvendor.Registry
 	// talk is what two-way audio remembers between requests.
 	talk talkState
+	// MicPaths is the path manager: a conversation reads a camera's
+	// microphone from its stream through it. Nil means no camera can be
+	// listened to.
+	MicPaths listen.Paths
+	// voiceSt is what the spoken conversations at cameras keep (voice.go).
+	voiceSt voiceState
 
 	// EventMediaRoot is the directory event media (snapshots, talk
 	// audio) is written under. Nil disables keeping talk audio.
@@ -296,6 +303,9 @@ func (a *API) Initialize() error {
 
 	// Two-way audio: talk to a camera's loudspeaker.
 	a.registerV1Talk(group)
+
+	// Spoken conversations with a visitor at a camera.
+	a.registerV1Voice(group)
 
 	// Phase A B6: camera stats + per-user UI prefs.
 	a.registerV1StatsPrefs(group)

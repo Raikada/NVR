@@ -1648,3 +1648,101 @@ Where this differs from the design spec, by the owner's decisions:
   card (decision 17). The only other models are the two local face
   files, which are not language models and are in the model library.
 - No new permission, setting, Go module or npm package.
+
+### D38. Conversations at the doorbell: `/v1/cameras/{id}/conversation`, `conversation` on events, the `speech` model
+
+All additive on the wire and recorder-local; see ADR 0001 decision 22.
+
+- New routes, all with `camera.talk`:
+  `GET /v1/cameras/{id}/conversation` (`CameraConversation`:
+  `available`, `reason`, `active`, `event_id`, `conversation`),
+  `POST` (body `CameraConversationStart` with an optional `opening`
+  of at most 300 characters; 201, or 409 with the plain sentence
+  saying why not) and `DELETE` (204; ends it as `stopped`). None has
+  a canonical counterpart.
+- `StoredEvent` gains `conversation` (`EventConversation`: `state`
+  `active` or `ended`; `started_by` `doorbell`, `assistant` or
+  `operator`; `started_at`; `ended_at`; `ended`, one of `goodbye`,
+  `silence`, `time`, `stopped`, `operator`, `restart`, `failed`;
+  `model`; `lines`, each an `EventConversationLine` with `at`, `by`
+  (`visitor`, `assistant` or `told_owner`) and `text`). It is absent
+  when nobody was spoken with. It holds what a visitor said at the
+  door, as text, and is served to everyone who may read events. The
+  canonical Event has no such field; a transcript of a person who is
+  not a user of the system is a platform question, like the names of
+  D37.
+- `EventStep.said` gains `conversation` (by `assistant`); an event
+  has at most one such step.
+- The event stream's `Change` gains `talked`, and its message the
+  field `Conversation`. It is sent for every change of a
+  conversation: its start, each line and its end. A client that does
+  not know the value should treat it as a change to an event it
+  already has, as with `judged` and `recognised`. It is not a report:
+  nothing is triaged, decided or notified because of it.
+- A conversation that no doorbell press started leaves one `talk`
+  event with source `ai` and the payload `{by, actor, text,
+  duration_ms: 0, audio: false, conversation: true}`; `by` is
+  `assistant` or `operator`. Its sentences do not leave `talk`
+  events of their own.
+- `Model.kind` gains `speech` and `Model.used_by` gains
+  `doorbell_conversation`. The new entry is `speech-en`: one model
+  made of two downloads (speech to text, and voice activity).
+  `onnxruntime`, `sherpa-tts` and `voice-en-us-ryan` are now also
+  used by `doorbell_conversation`. `POST /v1/models/speech-en/install`
+  also starts the install of those three when they are missing; the
+  `model.installed` entries of those carry `for`:
+  `doorbell_conversation`.
+- Two new tool names. `talk_with {camera, opening}` is one of the
+  assistant's tools that act on a camera (now six), needs
+  `camera.talk`, and appears in `AIChatEvent.tool.name` and
+  `ai.tool.called`. `tell_owner {text, urgency?}` belongs only to
+  the voice at the door and appears only in `ai.tool.called`; its
+  text is cut to 400 characters and it sends at most 3 times in one
+  conversation.
+- New audit actions: `ai.conversation.started` (`camera`, `event`,
+  `started_by`, `model`, `listener`, `voice`),
+  `ai.conversation.ended` (`camera`, `event`, `ended`, `seconds`,
+  `visitor_turns`), `ai.owner.told` (`text`, `event`, `targets`),
+  and `camera.conversation.ended` when a person ends one. The
+  existing `ai.camera.spoke` is written for each reply, with the
+  added attribute `conversation` (the event's id). `ai.session.*`
+  entries of a conversation have the task `voice`. The words said to
+  and by a visitor are in the audit log and on the event on purpose.
+- A message from `tell_owner` is a notification of the existing
+  schema `raikada.notification.v1` (`notification.smart`, D32), with
+  the title "Message from <camera>", the assistant's words as the
+  summary and the event when there is one. It goes to every enabled
+  target, whatever its subscriptions. There is no new outbox kind
+  and no new webhook event name.
+- Migration 0042 adds two columns on `events` (`conversation_json`,
+  `conversation_active`) and one partial index. Going down drops
+  them. Nothing is backfilled. The assistant's journal gets a new
+  conversation kind, `voice`, with no migration.
+
+Where this differs from the design spec, by the owner's decisions:
+
+- **Live spoken turns may use another model than the chosen one.**
+  On an Anthropic connection they use `claude-haiku-5-5` at effort
+  `low`: the owner's own exception to "one model for everything"
+  (ADR 0001 decisions 17 and 22). It is the only one, and it is in
+  one function.
+- **Local speech, not a hosted voice, and not the model the spec
+  named.** The owner asked for the local version first. The spec
+  named Whisper; this uses Moonshine base with Silero VAD, because
+  it takes sound of any length. Sound never leaves the recorder; only
+  the words go to the owner's AI connection. A hosted voice would be
+  a second implementation behind the same seam and is not built.
+- **No settings and no limits as settings.** No switch per camera, no
+  lengths, no choice of voice or greeting. Installing the speech
+  model is the switch; every length and count is a constant.
+- **No cost tracking.** Spoken turns call the model without any
+  count, price or budget (ADR 0001 decision 9).
+- **The voice at the door is not the guard.** Decision 10 lets the
+  assistant do what a guard can. In a conversation it can only look
+  through its own camera, tell the owner, mark an instruction done
+  and, for a recognised person, recall. That is this step's rule: a
+  stranger is talking to it.
+- No new permission, setting, Go module or npm package. Two more
+  downloads through the model library (Moonshine base and Silero
+  VAD, the entry `speech-en`), each pinned by SHA-256; licences were
+  not a reason for or against them (personal use).

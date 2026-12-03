@@ -20,6 +20,10 @@ const (
 const (
 	EventSaidFace    = "face"
 	EventSaidVehicle = "vehicle"
+	// EventSaidConversation is the step of a spoken conversation held on
+	// the event (by the assistant); what was said is in the event's
+	// conversation, the step's Text only says that it took place.
+	EventSaidConversation = "conversation"
 )
 
 // How sure a face match is (EventFace.Match).
@@ -57,7 +61,7 @@ type EventStep struct {
 	// assistant it is the task: "notification" or "triage". A recognition
 	// step says "face" (by face_recognition) or "vehicle" (by the assistant);
 	// its Label is the name, Score the similarity of a face, and Text a
-	// plain sentence.
+	// plain sentence. A spoken conversation's step says "conversation".
 	Said string `json:"said"`
 	// Label, Score, TrackID and Box are local detection's: the model's word,
 	// its score 0..1, the track, and the box as fractions of the picture.

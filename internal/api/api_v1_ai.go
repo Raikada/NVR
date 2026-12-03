@@ -528,6 +528,10 @@ type aiSettings struct {
 	// when the connection has none either.
 	Model  string `json:"model"`
 	Effort string `json:"effort"`
+	// Provider is the provider of the connection the settings use
+	// ("anthropic", "openai", ...). The recorder fills it in; it is never
+	// stored and never sent.
+	Provider string `json:"-"`
 }
 
 // AIAssistantExtension is the AI assistant's card on the Extensions
@@ -681,6 +685,13 @@ func (a *API) aiAssistantSettings(ctx context.Context) (bool, aiSettings, error)
 		return false, s, err
 	}
 	a.aiResolveModel(ctx, &s)
+	// Which provider the connection is, whether or not a model is
+	// chosen. A connection that cannot be found leaves it empty.
+	if a.Store != nil {
+		if conn, cerr := a.aiConnectionFor(ctx, s.ConnectionID); cerr == nil {
+			s.Provider = conn.Provider
+		}
+	}
 	return ext.Enabled, s, nil
 }
 

@@ -217,6 +217,7 @@ func (s *Service) create(ctx context.Context, ev *Event, step defs.EventStep, ke
 	ev.UpdatedAt = time.Time{}
 	ev.Assistant = nil
 	ev.Recognised = nil
+	ev.Conversation = nil
 	ev.Change = Created
 	steps, _ := json.Marshal(ev.Steps)
 
@@ -595,7 +596,8 @@ func mergeStep(steps []defs.EventStep, step defs.EventStep) []defs.EventStep {
 		return append(steps, step)
 	}
 	for i := len(steps) - 1; i >= 0; i-- {
-		if steps[i].By == step.By {
+		// A conversation's step is not a report: nothing is counted into it.
+		if steps[i].By == step.By && steps[i].Said != defs.EventSaidConversation {
 			return count(i)
 		}
 	}
@@ -712,6 +714,7 @@ func rowToEvent(r *store.Event) *Event {
 		Reports:        r.Reports,
 		Assistant:      rowAssistant(r),
 		Recognised:     rowRecognised(r),
+		Conversation:   rowConversation(r),
 		UpdatedAt:      r.UpdatedAt,
 	}
 	if ev.Reports < 1 {

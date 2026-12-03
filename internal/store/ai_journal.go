@@ -17,6 +17,8 @@ const (
 	AIConvHelper        = "helper"
 	// AIConvJob is a background turn that is never continued and has no after-work.
 	AIConvJob = "job"
+	// AIConvVoice is a spoken conversation at a camera; never resumed.
+	AIConvVoice = "voice"
 
 	AIConvIdle        = "idle"
 	AIConvRunning     = "running"

@@ -166,6 +166,7 @@ var guardTools = []aiTool{
 		afterRestart: lightAfterRestart,
 	},
 	speakTool,
+	talkWithTool,
 }
 
 // guardState is what the guard tools keep in memory for one API: a

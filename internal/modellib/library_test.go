@@ -1005,7 +1005,7 @@ func TestListIsInCatalogOrder(t *testing.T) {
 	defer l2.Close()
 
 	items := l2.List()
-	require.Len(t, items, 5)
+	require.Len(t, items, 6)
 	var ids []string
 	for _, m := range items {
 		ids = append(ids, m.ID)
@@ -1014,7 +1014,7 @@ func TestListIsInCatalogOrder(t *testing.T) {
 		require.NotNil(t, m.UsedBy)
 		require.Empty(t, m.UsedBy)
 	}
-	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice, IDFace}, ids)
+	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice, IDFace, IDSpeech}, ids)
 	require.Equal(t, int64(21413529), items[0].SizeBytes)
 	require.Equal(t, "37c7dfe398550afdf9670a29315dbb88e49d8afc473ffaf1f410376efbb9c80a", items[0].SHA256)
 
@@ -1147,7 +1147,7 @@ func TestPathHelpers(t *testing.T) {
 func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 	hex64 := regexp.MustCompile(`^[0-9a-f]{64}$`)
 	catalog := Builtin()
-	require.Len(t, catalog, 5)
+	require.Len(t, catalog, 6)
 	seen := map[string]bool{}
 	var ids []string
 	for _, e := range catalog {
@@ -1160,7 +1160,7 @@ func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 			require.NotEmpty(t, s, e.ID)
 		}
 		require.True(t, strings.HasPrefix(e.Source, "https://"), e.ID)
-		require.Contains(t, []defs.ModelKind{defs.ModelKindRuntime, defs.ModelKindDetector, defs.ModelKindVoice, defs.ModelKindFace}, e.Kind)
+		require.Contains(t, []defs.ModelKind{defs.ModelKindRuntime, defs.ModelKindDetector, defs.ModelKindVoice, defs.ModelKindFace, defs.ModelKindSpeech}, e.Kind)
 
 		_, anyBuild := e.Files[PlatformAny]
 		_, amd := e.Files["linux/amd64"]
@@ -1208,7 +1208,7 @@ func TestBuiltinCatalogIsWellFormed(t *testing.T) {
 			require.Zero(t, e.InputSize)
 		}
 	}
-	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice, IDFace}, ids)
+	require.Equal(t, []string{IDOnnxRuntime, IDDetector, IDSpeechEngine, IDVoice, IDFace, IDSpeech}, ids)
 
 	// Spot checks against the contract.
 	det := catalog[1]

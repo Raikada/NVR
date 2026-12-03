@@ -11,6 +11,7 @@ const (
 	ModelKindDetector ModelKind = "detector"
 	ModelKindVoice    ModelKind = "voice"
 	ModelKindFace     ModelKind = "face"
+	ModelKindSpeech   ModelKind = "speech"
 )
 
 // ModelState says where a model library entry stands on this recorder.
@@ -29,6 +30,7 @@ const (
 	ModelUserLocalDetection  = "local_detection"
 	ModelUserSpeak           = "speak"
 	ModelUserFaceRecognition = "face_recognition"
+	ModelUserConversation    = "doorbell_conversation"
 )
 
 // Model is one entry of the model library.

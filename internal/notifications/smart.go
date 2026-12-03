@@ -259,6 +259,65 @@ func SmartLink(base string) (path, absolute string) {
 	return smartPath, base + "/" + smartPath
 }
 
+// smartItems builds the event items of a notification's body. It
+// remembers the cameras and event types it has read, so a notification
+// about many events of one camera reads that camera once.
+type smartItems struct {
+	d     *Dispatcher
+	loc   *time.Location
+	cams  map[string]*store.Camera
+	types map[string]*store.EventType
+}
+
+func (d *Dispatcher) newSmartItems(ctx context.Context) *smartItems {
+	return &smartItems{
+		d: d, loc: d.location(ctx),
+		cams: map[string]*store.Camera{}, types: map[string]*store.EventType{},
+	}
+}
+
+// item is one stored event as a notification carries it: the fields of
+// "event" in raikada.event.v1 with times in the recorder's zone, and
+// signed addresses of its pictures. ok is false when the event, its
+// camera or its type no longer exists.
+func (b *smartItems) item(ctx context.Context, eventID string) (item SmartEventItem, ok bool) {
+	d := b.d
+	row, err := d.store.Events.GetByID(ctx, eventID)
+	if err != nil || row == nil {
+		return SmartEventItem{}, false
+	}
+	cam, known := b.cams[row.CameraID]
+	if !known {
+		cam, _ = d.store.Cameras.GetByID(ctx, row.CameraID)
+		b.cams[row.CameraID] = cam
+	}
+	typ, known := b.types[row.TypeID]
+	if !known {
+		typ, _ = d.store.EventTypes.GetByID(ctx, row.TypeID)
+		b.types[row.TypeID] = typ
+	}
+	if cam == nil || typ == nil {
+		return SmartEventItem{}, false
+	}
+	ev := events.Event{
+		ID: row.ID, CameraID: row.CameraID, TypeID: row.TypeID, Source: row.Source,
+		OccurredAt: row.OccurredAt.In(b.loc), ReceivedAt: row.ReceivedAt.In(b.loc), Severity: row.Severity,
+		Label: row.Label,
+	}
+	if row.PayloadJSON != "" {
+		ev.PayloadJSON = json.RawMessage(row.PayloadJSON)
+	}
+	if row.RegionJSON != "" {
+		ev.RegionJSON = json.RawMessage(row.RegionJSON)
+	}
+	item = SmartEventItem{EventPayload: Build("", d.site, &ev, cam, typ).Event}
+	if d.signURL != nil {
+		item.SnapshotURL = d.signURL(row.ID, "full")
+		item.ThumbnailURL = d.signURL(row.ID, "thumb")
+	}
+	return item, true
+}
+
 // smartBody builds the body of a combined notification from what is
 // stored: the events it covers that still exist, with their cameras
 // and pictures.
@@ -267,47 +326,14 @@ func (d *Dispatcher) smartBody(ctx context.Context, n *store.SmartNotification) 
 	if err != nil {
 		return SmartBody{}, err
 	}
-	loc := d.location(ctx)
-	cams := map[string]*store.Camera{}
-	types := map[string]*store.EventType{}
+	build := d.newSmartItems(ctx)
 	items := make([]SmartEventItem, 0, len(decisions))
 	for _, dec := range decisions {
-		row, err := d.store.Events.GetByID(ctx, dec.EventID)
-		if err != nil || row == nil {
-			// Removed since (retention). The count still says it
-			// was part of this.
-			continue
+		// An event removed since (retention) is left out. The count
+		// still says it was part of this.
+		if item, ok := build.item(ctx, dec.EventID); ok {
+			items = append(items, item)
 		}
-		cam, ok := cams[row.CameraID]
-		if !ok {
-			cam, _ = d.store.Cameras.GetByID(ctx, row.CameraID)
-			cams[row.CameraID] = cam
-		}
-		typ, ok := types[row.TypeID]
-		if !ok {
-			typ, _ = d.store.EventTypes.GetByID(ctx, row.TypeID)
-			types[row.TypeID] = typ
-		}
-		if cam == nil || typ == nil {
-			continue
-		}
-		ev := events.Event{
-			ID: row.ID, CameraID: row.CameraID, TypeID: row.TypeID, Source: row.Source,
-			OccurredAt: row.OccurredAt.In(loc), ReceivedAt: row.ReceivedAt.In(loc), Severity: row.Severity,
-			Label: row.Label,
-		}
-		if row.PayloadJSON != "" {
-			ev.PayloadJSON = json.RawMessage(row.PayloadJSON)
-		}
-		if row.RegionJSON != "" {
-			ev.RegionJSON = json.RawMessage(row.RegionJSON)
-		}
-		item := SmartEventItem{EventPayload: Build("", d.site, &ev, cam, typ).Event}
-		if d.signURL != nil {
-			item.SnapshotURL = d.signURL(row.ID, "full")
-			item.ThumbnailURL = d.signURL(row.ID, "thumb")
-		}
-		items = append(items, item)
 	}
 	if len(items) > smartPayloadEvents {
 		items = items[len(items)-smartPayloadEvents:]

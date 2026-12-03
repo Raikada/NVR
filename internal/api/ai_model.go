@@ -5,8 +5,11 @@
 // incident, building a case, deciding about a notification and
 // describing footage, recognising a vehicle, carrying out a standing
 // instruction and tidying its own notes. Nothing else in the recorder
-// picks a model.
+// picks a model, with one exception that is written down below: a live
+// spoken turn at a camera.
 package api //nolint:revive
+
+import "github.com/bluenviron/mediamtx/internal/ai"
 
 // aiPurpose names what a call to a provider is for.
 type aiPurpose string
@@ -22,13 +25,25 @@ const (
 	aiPurposeMemory        aiPurpose = "memory"        // merging the notes the assistant learned into fewer
 	aiPurposeRecognition   aiPurpose = "recognition"   // looking at a vehicle: which one it is, and its plate
 	aiPurposeInstruction   aiPurpose = "instruction"   // carrying out a standing instruction
+	aiPurposeVoice         aiPurpose = "voice"         // one live spoken turn at a camera
+)
+
+// The one exception to "one model for everything" (owner, 2026-12-03:
+// "can you make the conversations use anthropics quickest modell too").
+// A person is standing at the door waiting for the answer, so a live
+// spoken turn on an Anthropic connection uses Anthropic's quickest
+// model. Nothing else may: no other purpose, and no other file.
+const (
+	aiVoiceModelAnthropic = "claude-haiku-5-5"
+	aiVoiceEffort         = "low"
 )
 
 // aiModelFor is the one place that says which model a provider call
 // uses and how hard it thinks. The model is always the one chosen on
 // the AI assistant card (assistant.Model, already resolved by
 // aiAssistantSettings to the connection's default while none is
-// chosen): the recorder never picks a second model. The effort is the
+// chosen): the recorder never picks a second model, except for a live
+// spoken turn on an Anthropic connection (see above). The effort is the
 // card's, except where a fixed lower effort keeps a background step
 // quick; those are listed here and nowhere else. The notes of a long
 // conversation and a helper are given the conversation's own model and
@@ -39,6 +54,11 @@ func aiModelFor(purpose aiPurpose, assistant aiSettings) (model, effort string) 
 		// One call for every stretch of footage, in the background:
 		// being quick matters more here than thinking long.
 		return assistant.Model, footageDescribeEffort
+	case aiPurposeVoice:
+		if assistant.Provider == string(ai.ProviderAnthropic) {
+			return aiVoiceModelAnthropic, aiVoiceEffort
+		}
+		return assistant.Model, assistant.Effort
 	default:
 		return assistant.Model, assistant.Effort
 	}

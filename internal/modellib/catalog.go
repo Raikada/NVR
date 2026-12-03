@@ -1,6 +1,6 @@
 // Package modellib is the recorder's model library: a fixed list of
-// downloads (a detection runtime, a detector, a speech engine, a voice
-// and the face models), each fetched from where its makers publish it, checked
+// downloads (a detection runtime, a detector, a speech engine, a voice,
+// the face models and the speech understanding models), each fetched from where its makers publish it, checked
 // against a pinned SHA-256 and unpacked under the data directory.
 package modellib
 
@@ -24,6 +24,7 @@ const (
 	IDSpeechEngine = "sherpa-tts"
 	IDVoice        = "voice-en-us-ryan"
 	IDFace         = "face"
+	IDSpeech       = "speech-en"
 )
 
 // Errors of the library.
@@ -111,7 +112,7 @@ var cocoLabels = []string{
 
 // Builtin returns the catalog compiled into the recorder. The values
 // were read from the hosts' own metadata on 2026-12-02 (the face
-// models' on 2026-12-03).
+// models' and the speech understanding models' on 2026-12-03).
 func Builtin() []Entry {
 	const ortMember = "onnxruntime/capi/libonnxruntime.so.1.31.0"
 	sherpaKeep := []string{"bin/sherpa-onnx-offline-tts", "lib/"}
@@ -248,6 +249,37 @@ func Builtin() []Entry {
 				},
 			},
 		},
+		{
+			ID:   IDSpeech,
+			Kind: defs.ModelKindSpeech,
+			Name: "Speech understanding (Moonshine base, English)",
+			Summary: "Lets the assistant hold a short spoken conversation at a doorbell: it hears what a " +
+				"visitor says and answers through the camera's loudspeaker. Installing this switches " +
+				"doorbell conversations on, and removing it switches them off. It runs on this recorder: " +
+				"the sound never leaves it, and only the words go to the AI provider you connected. English only.",
+			Version: "2026-02-27",
+			License: "MIT (Moonshine), MIT (Silero VAD)",
+			Source:  "https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models",
+			Files: map[string]File{
+				PlatformAny: {
+					URL: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/" +
+						"sherpa-onnx-moonshine-base-en-quantized-2026-02-27.tar.bz2",
+					SHA256: "43232c1d13013d37317163baec3135bd771a186a4356f28c889bab453bb0e891",
+					Size:   111266225,
+					Unpack: UnpackTarBz2,
+					Strip:  1,
+					Keep:   []string{speechEncoderName, speechDecoderName, speechTokensName},
+					With: []File{{
+						URL: "https://huggingface.co/onnx-community/silero-vad/resolve/" +
+							"e71cae966052b992a7eca6b17738916ce0eca4ec/onnx/model.onnx",
+						SHA256: "a4a068cd6cf1ea8355b84327595838ca748ec29a25bc91fc82e6c299ccdc5808",
+						Size:   2243022,
+						Unpack: UnpackNone,
+						As:     speechVADName,
+					}},
+				},
+			},
+		},
 	}
 }
 
@@ -275,6 +307,10 @@ const (
 	speechEngineName  = "sherpa-onnx-offline-tts"
 	voiceTokensName   = "tokens.txt"
 	voiceDataName     = "espeak-ng-data"
+	speechEncoderName = "encoder_model.ort"
+	speechDecoderName = "decoder_model_merged.ort"
+	speechTokensName  = "tokens.txt"
+	speechVADName     = "silero_vad.onnx"
 	manifestName      = "manifest.json"
 )
 
@@ -406,4 +442,27 @@ func VoiceFiles(dir string) (model, tokens, dataDir string, err error) {
 		return "", "", "", fmt.Errorf("the voice's %s folder is missing from %s", voiceDataName, dir)
 	}
 	return model, tokens, dataDir, nil
+}
+
+// SpeechFiles finds the files of an installed speech entry. The error is
+// one plain sentence naming what is missing.
+func SpeechFiles(dir string) (encoder, decoder, tokens, vad string, err error) {
+	parts := []struct {
+		name, what string
+		path       *string
+	}{
+		{speechEncoderName, "The speech model's encoder", &encoder},
+		{speechDecoderName, "The speech model's decoder", &decoder},
+		{speechTokensName, "The speech model's token list", &tokens},
+		{speechVADName, "The voice-activity file", &vad},
+	}
+	for _, p := range parts {
+		path := filepath.Join(dir, p.name)
+		st, statErr := os.Stat(path)
+		if statErr != nil || !st.Mode().IsRegular() {
+			return "", "", "", "", fmt.Errorf("%s (%s) is missing from the installed speech model.", p.what, p.name) //nolint:revive,staticcheck
+		}
+		*p.path = path
+	}
+	return encoder, decoder, tokens, vad, nil
 }

@@ -7,7 +7,9 @@
 // next depends on its kind. A chat waits for the person's next
 // message. A case chat gets the answer that was not saved. An
 // investigation is left for auto investigations to continue. A guard
-// turn, a helper and any other background turn are never continued.
+// turn, a helper and any other background turn are never continued. A
+// spoken conversation at a camera is ended whatever state it was left
+// in: nothing is run for it and nothing more is said.
 //
 // A sweep keeps the journal small afterwards: it is working state, not
 // a record. The record is the audit log, the case and its saved
@@ -67,6 +69,10 @@ func (a *API) aiToolboxOf(c *store.AIConversation) *aiToolbox {
 		tools = aiTools
 	case store.AIConvGuard:
 		tools = guardTools
+	case store.AIConvVoice:
+		// A spoken conversation is never settled through its tools
+		// (aiRecover ends it before that), so it is given none.
+		tools = nil
 	}
 	return &aiToolbox{
 		api:           a,
@@ -130,6 +136,14 @@ func (a *API) aiRecover(ctx context.Context) error {
 		return err
 	}
 	for _, c := range list {
+		if c.Kind == store.AIConvVoice {
+			// A spoken conversation is never resumed: the visitor is
+			// gone. It is ended as it is, in whatever state, without
+			// asking the model, without settling its open tool calls
+			// and without a word through the loudspeaker.
+			a.aiEndStored(ctx, c, aiCloseRestart)
+			continue
+		}
 		if c.State == store.AIConvRunning {
 			// One process, and recovery runs before any turn: a running
 			// row is a leftover.
@@ -163,6 +177,11 @@ func (a *API) aiRecover(ctx context.Context) error {
 // its open round is closed by rule, and then what its kind needs is
 // done. why is restart or stuck.
 func (a *API) aiSettleLeftover(ctx context.Context, c *store.AIConversation, why string) error {
+	if c.Kind == store.AIConvVoice {
+		// Never continued and never settled by rule: only ended.
+		a.aiEndStored(ctx, c, why)
+		return nil
+	}
 	if c.TurnEnded == "" {
 		if _, _, err := a.aiCloseRound(ctx, c, a.aiToolboxOf(c), aiCloseSpec{
 			Why: why, State: store.AIConvInterrupted,
@@ -341,6 +360,13 @@ func (a *API) aiSweep(ctx context.Context, now time.Time) {
 		switch {
 		case quiet > aiJournalBackstop:
 			a.aiEndAnywhere(ctx, c, "abandoned")
+		case c.Kind == store.AIConvVoice:
+			// A spoken conversation lasts a few minutes and removes its
+			// own row when it ends. One nothing in this process holds is
+			// a leftover in any state; it is ended, never continued.
+			if quiet > aiJournalSweep {
+				a.aiEndStored(ctx, c, "abandoned")
+			}
 		case c.State == store.AIConvRunning:
 			// Nothing in this process holds it: settled as after a
 			// restart, without one.

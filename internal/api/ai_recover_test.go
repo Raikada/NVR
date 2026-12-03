@@ -710,3 +710,106 @@ func TestAIRecoverySavesGuardActionsOnALaterPass(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"Looked at Front door live"}, d.Actions, "what the turn itself wrote is kept")
 }
+
+// voiceStored writes a spoken conversation's journal row by hand, as
+// the conversation at a camera opens it.
+func voiceStored(t *testing.T, env *voiceEnv, id, state, eventID string, quiet time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	_, assistant, err := env.api.aiAssistantSettings(ctx)
+	require.NoError(t, err)
+	model, effort := aiModelFor(aiPurposeVoice, assistant)
+	at := time.Now().Add(-quiet).UTC()
+	require.NoError(t, env.api.Store.AIConversations.Insert(ctx, &store.AIConversation{
+		ID: id, Kind: store.AIConvVoice, State: state, Task: aiTaskVoice, UserID: autoOnBehalfOf, Role: string(aiServiceRole),
+		ConnectionID: assistant.ConnectionID, Model: model, Effort: effort,
+		JobKey: "voice:" + eventID, CorrelationID: eventID, Subjects: eventID,
+		CreatedAt: at, UpdatedAt: at,
+	}))
+}
+
+// A spoken conversation at a camera is never taken up again. Whatever
+// state its row was left in, recovery only ends it: the model is not
+// asked, a tool call that was cut is not settled or run again, and
+// nothing is said through the loudspeaker.
+func TestAIRecoveryEndsASpokenConversationWithoutAWord(t *testing.T) {
+	env := newVoiceEnv(t)
+	a := env.api
+	ctx := context.Background()
+	convs := a.Store.AIConversations
+
+	voiceStored(t, env, "voice-idle", store.AIConvIdle, "ev-idle", 0)
+	_, _, err := convs.AppendUser(ctx, "voice-idle", "", "A visitor rang the doorbell.", 0)
+	require.NoError(t, err)
+	_, err = convs.AppendReply(ctx, "voice-idle", "Hello. How can I help you?", "", nil, 0, 0, store.AITurnAnswered)
+	require.NoError(t, err)
+
+	// Cut in the middle of a turn, with tell_owner started and no result.
+	voiceStored(t, env, "voice-running", store.AIConvRunning, "ev-running", 0)
+	_, _, err = convs.AppendUser(ctx, "voice-running", "", `The visitor said: "I have a parcel for you"`, 0)
+	require.NoError(t, err)
+	seq, err := convs.AppendReply(ctx, "voice-running", "", "", []store.AIToolCall{
+		{CallID: "t1", Name: "tell_owner", Acts: true, InputJSON: `{"text":"A courier has a parcel."}`},
+	}, 0, 0, "")
+	require.NoError(t, err)
+	require.NoError(t, convs.StartCall(ctx, "voice-running", seq, 0, time.Now()))
+
+	voiceStored(t, env, "voice-interrupted", store.AIConvInterrupted, "ev-interrupted", 0)
+	_, _, err = convs.AppendUser(ctx, "voice-interrupted", "", `The visitor said: "is anyone home"`, 0)
+	require.NoError(t, err)
+
+	restartRecorder(env.caseTestEnv)
+	require.NoError(t, a.aiRecoverOnce(ctx))
+
+	require.Empty(t, env.voiceRows(t), "a spoken conversation was kept to be continued")
+	ended := map[string]int{}
+	for _, e := range auditActions(t)[auditActionAISessionEnded] {
+		ended[e.ResourceID]++
+		require.Equal(t, "restart", e.Attributes["reason"], e.ResourceID)
+	}
+	require.Equal(t, map[string]int{"voice-idle": 1, "voice-running": 1, "voice-interrupted": 1}, ended)
+
+	env.talk.mu.Lock()
+	asked := len(env.talk.asks)
+	env.talk.mu.Unlock()
+	require.Zero(t, asked, "the model was asked something")
+	pcm, _, _ := env.session.heard()
+	require.Empty(t, pcm, "the loudspeaker was sent something")
+	require.Empty(t, env.voice.heard(), "something was made into speech")
+	require.Empty(t, env.outbox(t), "the owner was told again")
+	require.Empty(t, auditActions(t)[auditActionAIToolCalled], "a cut tool call was settled as if the conversation went on")
+	require.Empty(t, auditActions(t)[auditActionAIOwnerTold])
+	require.False(t, a.voiceLive(env.door))
+	require.True(t, env.free(env.door))
+
+	// The tidying between restarts does the same with a row nothing
+	// holds, in any state, once it has been quiet for one sweep's time.
+	// A fresh row is the one a conversation has just opened and is left.
+	voiceStored(t, env, "voice-left-idle", store.AIConvIdle, "ev-a", aiJournalSweep+time.Minute)
+	voiceStored(t, env, "voice-left-running", store.AIConvRunning, "ev-b", aiJournalSweep+time.Minute)
+	voiceStored(t, env, "voice-left-interrupted", store.AIConvInterrupted, "ev-c", aiJournalSweep+time.Minute)
+	voiceStored(t, env, "voice-fresh", store.AIConvIdle, "ev-d", 0)
+	a.aiSweep(ctx, time.Now())
+	rows := env.voiceRows(t)
+	require.Len(t, rows, 1)
+	require.Equal(t, "voice-fresh", rows[0].ID)
+	for _, id := range []string{"voice-left-idle", "voice-left-running", "voice-left-interrupted"} {
+		require.Equal(t, "abandoned", endedReason(t, id), id)
+	}
+	env.talk.mu.Lock()
+	asked = len(env.talk.asks)
+	env.talk.mu.Unlock()
+	require.Zero(t, asked)
+
+	// A leftover settled by rule (a running row found stuck) is ended
+	// too, never closed as a chat a person could continue.
+	setState(t, env.caseTestEnv, "voice-fresh", store.AIConvRunning)
+	fresh, err := convs.Get(ctx, "voice-fresh")
+	require.NoError(t, err)
+	require.NoError(t, a.aiSettleLeftover(ctx, fresh, aiCloseStuck))
+	require.Empty(t, env.voiceRows(t))
+	require.Equal(t, aiCloseStuck, endedReason(t, "voice-fresh"))
+
+	// Its toolbox has no tools: nothing can be run for it by name.
+	require.Empty(t, a.aiToolboxOf(&store.AIConversation{Kind: store.AIConvVoice}).tools)
+}

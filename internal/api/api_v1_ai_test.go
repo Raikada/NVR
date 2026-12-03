@@ -323,7 +323,7 @@ func TestAIChatLooksAtFramesAndIsAudited(t *testing.T) {
 	require.Equal(t, "high", schema.Properties["effort"]["default"])
 	_, settings, err := env.api.aiAssistantSettings(context.Background())
 	require.NoError(t, err)
-	require.Equal(t, aiSettings{Model: "claude-opus-5-5", Effort: "high"}, settings)
+	require.Equal(t, aiSettings{Model: "claude-opus-5-5", Effort: "high", Provider: "anthropic"}, settings)
 	res, body = env.do(t, http.MethodPatch, "/v1/extensions/"+aiExtensionID, defs.ExtensionUpdate{
 		Settings: map[string]any{"effort": "medium"},
 	})

@@ -68,6 +68,9 @@ type eventDBWire struct {
 	// Recognised is who and what was recognised on the event: faces
 	// of people on file, and a vehicle with its plate when one was read.
 	Recognised *defs.EventRecognition `json:"recognised,omitempty"`
+	// Conversation is the spoken conversation held at the camera for
+	// this event, as text; absent when nobody was spoken with.
+	Conversation *defs.EventConversation `json:"conversation,omitempty"`
 	// FaceSnapshotURL is the full-resolution picture the faces were
 	// found in; the boxes of recognised.faces are fractions of it.
 	FaceSnapshotURL string `json:"face_snapshot_url,omitempty"`
@@ -94,6 +97,7 @@ func (a *API) eventDBWireFromRow(ctx *gin.Context, ev *events.Event) eventDBWire
 		Steps:          ev.Steps,
 		Assistant:      ev.Assistant,
 		Recognised:     ev.Recognised,
+		Conversation:   ev.Conversation,
 	}
 	if ev.Reports > 1 {
 		w.Reports = ev.Reports

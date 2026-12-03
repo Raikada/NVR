@@ -46,6 +46,9 @@ type Event struct {
 	Known string
 	// Plate is the plate key (A-Z, 0-9) read on the event; empty when none was.
 	Plate string
+	// ConversationJSON is a defs.EventConversation: the spoken
+	// conversation held on the event. "" when there is none.
+	ConversationJSON string
 }
 
 // ListEventsFilter is the filter struct for EventsRepo.List.
@@ -73,8 +76,20 @@ type EventsRepo struct {
 var ErrEventNotFound = errors.New("event not found")
 
 // Insert adds a new event. Caller is responsible for materializing
-// ExpiresAt before calling.
+// ExpiresAt before calling. The row has no conversation, whatever
+// e.ConversationJSON holds.
 func (r *EventsRepo) Insert(ctx context.Context, e *Event) error {
+	return r.insert(ctx, e, "", false)
+}
+
+// InsertConversing adds a new event that is born with a conversation
+// (e.ConversationJSON), in one statement: there is never a row of it
+// without one. active says whether the conversation is still going on.
+func (r *EventsRepo) InsertConversing(ctx context.Context, e *Event, active bool) error {
+	return r.insert(ctx, e, e.ConversationJSON, active)
+}
+
+func (r *EventsRepo) insert(ctx context.Context, e *Event, conversationJSON string, active bool) error {
 	if e.ReceivedAt.IsZero() {
 		e.ReceivedAt = time.Now().UTC()
 	}
@@ -89,21 +104,28 @@ func (r *EventsRepo) Insert(ctx context.Context, e *Event) error {
 	if reports <= 0 {
 		reports = 1
 	}
+	on := 0
+	if active && conversationJSON != "" {
+		on = 1
+	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO events (
 			id, camera_id, type_id, source, occurred_at, received_at,
 			severity, payload_json, region_json,
 			acknowledged_at, acknowledged_by, expires_at,
-			label, steps_json, reports
+			label, steps_json, reports,
+			conversation_json, conversation_active
 		)
 		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?,
-		        NULLIF(?, ''), NULLIF(?, ''), ?)
+		        NULLIF(?, ''), NULLIF(?, ''), ?,
+		        NULLIF(?, ''), ?)
 	`,
 		e.ID, e.CameraID, e.TypeID, e.Source,
 		FormatTime(e.OccurredAt), FormatTime(e.ReceivedAt),
 		e.Severity, e.PayloadJSON, e.RegionJSON,
 		ackAt, ackBy, FormatTime(e.ExpiresAt),
 		e.Label, e.StepsJSON, reports,
+		conversationJSON, on,
 	)
 	return err
 }
@@ -278,6 +300,47 @@ func (r *EventsRepo) SetRecognised(ctx context.Context, id, recognisedJSON, know
 		return nil, ErrEventNotFound
 	}
 	return e, err
+}
+
+// SetConversation stores the conversation and the trail. active says
+// whether it is still going on. It sets updated_at and returns the row
+// as stored. Nothing else changes. ErrEventNotFound.
+func (r *EventsRepo) SetConversation(ctx context.Context, id, conversationJSON string, active bool, stepsJSON string) (*Event, error) {
+	on := 0
+	if active {
+		on = 1
+	}
+	row := r.db.QueryRowContext(ctx, `
+		UPDATE events SET
+			conversation_json = NULLIF(?, ''),
+			conversation_active = ?,
+			steps_json = NULLIF(?, ''),
+			updated_at = ?
+		WHERE id = ?
+		RETURNING `+eventRowColumns, conversationJSON, on, stepsJSON, Now(), id)
+	e, err := scanEvent(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrEventNotFound
+	}
+	return e, err
+}
+
+// ActiveConversationIDs lists the events whose conversation is marked as going on.
+func (r *EventsRepo) ActiveConversationIDs(ctx context.Context) ([]string, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id FROM events WHERE conversation_active = 1 ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // GetByID fetches an event by id.
@@ -457,7 +520,7 @@ const eventRowColumns = `id, camera_id, type_id, source, occurred_at, received_a
        COALESCE(acknowledged_at, ''), COALESCE(acknowledged_by, ''), expires_at,
        COALESCE(label, ''), COALESCE(last_at, ''), reports, COALESCE(steps_json, ''),
        COALESCE(assistant_json, ''), COALESCE(updated_at, ''),
-       COALESCE(recognised_json, ''), known, plate`
+       COALESCE(recognised_json, ''), known, plate, COALESCE(conversation_json, '')`
 
 const eventSelect = `
 SELECT ` + eventRowColumns + `
@@ -472,7 +535,7 @@ func scanEvent(row rowScanner) (*Event, error) {
 		&e.Severity, &e.PayloadJSON, &e.RegionJSON,
 		&ackAt, &e.AcknowledgedBy, &expiresAt,
 		&e.Label, &lastAt, &e.Reports, &e.StepsJSON, &e.AssistantJSON, &updatedAt,
-		&e.RecognisedJSON, &e.Known, &e.Plate,
+		&e.RecognisedJSON, &e.Known, &e.Plate, &e.ConversationJSON,
 	); err != nil {
 		return nil, err
 	}

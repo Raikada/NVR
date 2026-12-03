@@ -45,8 +45,9 @@ func insertCameras(t *testing.T, env *caseTestEnv) {
 }
 
 // The tools a background job gets by default can look, add to its one
-// case, and act on a camera the five ways a guard can (look live, move,
-// light, siren, speak through its loudspeaker). A tool that could
+// case, and act on a camera the ways a guard can (look live, move,
+// light, siren, speak through its loudspeaker, start a spoken
+// conversation at it). A tool that could
 // remove, export, change a setting or notify must not join this list
 // unnoticed.
 func TestAITaskToolsCannotChangeAnything(t *testing.T) {
@@ -55,7 +56,7 @@ func TestAITaskToolsCannotChangeAnything(t *testing.T) {
 		"search_audit", "audit_summary", "audit_anomalies", "verify_audit_chain",
 		"remember", "update_memory", "forget", "recall", "instruction_done",
 		"delegate",
-		"look_live", "move_camera", "sound_siren", "set_light", "speak",
+		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with",
 		"get_case", "add_clip", "add_snapshot", "add_frame_sequence", "add_event", "add_audit_excerpt", "add_note", "set_summary",
 	}, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)))
 }

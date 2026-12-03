@@ -21,10 +21,14 @@ const (
 
 // modelUsers says what uses each model. It is fixed.
 var modelUsers = map[string][]string{
-	modellib.IDOnnxRuntime:  {defs.ModelUserLocalDetection},
+	modellib.IDOnnxRuntime:  {defs.ModelUserLocalDetection, defs.ModelUserConversation},
 	modellib.IDDetector:     {defs.ModelUserLocalDetection},
-	modellib.IDSpeechEngine: {defs.ModelUserSpeak},
-	modellib.IDVoice:        {defs.ModelUserSpeak},
+	modellib.IDSpeechEngine: {defs.ModelUserSpeak, defs.ModelUserConversation},
+	modellib.IDVoice:        {defs.ModelUserSpeak, defs.ModelUserConversation},
+	// Installing the speech model switches conversations at the doorbell
+	// on and removing it switches them off, so removing it is never
+	// refused either.
+	modellib.IDSpeech: {defs.ModelUserConversation},
 	// Installing the face model turns face recognition on and removing
 	// it turns it off, so removing it is never refused (modelInUse).
 	modellib.IDFace: {defs.ModelUserFaceRecognition},
@@ -152,7 +156,8 @@ func (a *API) onV1ModelInstall(ctx *gin.Context) {
 	if lib == nil {
 		return
 	}
-	m, err := lib.Install(ctx.Param("id"), modelActor(ctx))
+	id := ctx.Param("id")
+	m, err := lib.Install(id, modelActor(ctx))
 	switch {
 	case errors.Is(err, modellib.ErrUnknown):
 		a.writeErrorNoLog(ctx, http.StatusNotFound, err)
@@ -163,6 +168,11 @@ func (a *API) onV1ModelInstall(ctx *gin.Context) {
 	case err != nil:
 		a.writeError(ctx, http.StatusServiceUnavailable, err)
 		return
+	}
+	if id == modellib.IDSpeech {
+		// The speech model alone holds no conversation: the runtime it
+		// runs on and the voice that answers are asked for with it.
+		a.voiceSpeechInstalled(modelActor(ctx))
 	}
 	status := http.StatusAccepted
 	if m.State == defs.ModelStateInstalled {

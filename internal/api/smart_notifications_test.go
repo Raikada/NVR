@@ -408,7 +408,13 @@ var smartSentID = regexp.MustCompile(`id ([0-9a-f-]{36}), sent`)
 
 func smartOneAudit(t *testing.T, eventID, action string) defs.AuditLogEntry {
 	t.Helper()
-	list := taskAudit(t, eventID)[action]
+	// The audit entry is written just after the decision the caller
+	// waited for, so it is waited for too.
+	var list []defs.AuditLogEntry
+	waitFor(func() bool {
+		list = taskAudit(t, eventID)[action]
+		return len(list) >= 1
+	})
 	require.Len(t, list, 1, "audit entries %s for %s", action, eventID)
 	return list[0]
 }
@@ -522,8 +528,9 @@ func TestSmartGuardTurnUsesTheGuardTools(t *testing.T) {
 	for _, tool := range newSmartWorker(&API{}).tools() {
 		names = append(names, tool.def.Name)
 	}
-	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, names)
-	require.Contains(t, smartGuardPrompt, "You have five tools")
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, names)
+	require.Contains(t, smartGuardPrompt, "You have six tools")
+	require.Contains(t, smartGuardPrompt, "- talk_with: start a short spoken conversation with whoever is at a camera")
 	require.Contains(t, smartGuardPrompt, "- speak: say a short sentence through a camera's loudspeaker.")
 	require.NotContains(t, smartGuardPrompt, "cannot speak")
 	require.Contains(t, smartGuardPrompt, "You cannot call anyone")
@@ -554,7 +561,7 @@ func TestSmartGuardTurnIsJournaledAsAGuardTurn(t *testing.T) {
 	env.model.mu.Lock()
 	names := toolNames(env.model.guards[0].Tools)
 	env.model.mu.Unlock()
-	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak"}, names)
+	require.Equal(t, []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"}, names)
 	require.NotContains(t, names, "delegate")
 
 	// Never kept: when the turn is over its conversation is gone.

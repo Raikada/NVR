@@ -69,7 +69,7 @@ func TestAIToolsOrderAndHelperTools(t *testing.T) {
 	}
 	require.Equal(t, looking, helper)
 	for _, name := range []string{
-		"delegate", "move_camera", "sound_siren", "set_light", "speak", "get_case", "add_note", "set_summary",
+		"delegate", "move_camera", "sound_siren", "set_light", "speak", "talk_with", "get_case", "add_note", "set_summary",
 		"remember", "update_memory", "forget", "recall", "instruction_done",
 	} {
 		require.NotContains(t, helper, name)

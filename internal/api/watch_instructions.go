@@ -43,6 +43,7 @@ The instruction is the owner's own request. Do exactly what it says and nothing 
 Your tools:
 - look_live: see what a camera shows at this moment.
 - speak: say a short sentence through a camera's loudspeaker.
+- talk_with: start a short spoken conversation with whoever is at a camera, when the instruction asks for more than one sentence to be said.
 - set_light: switch a camera's light on or off.
 - sound_siren: sound a camera's siren.
 - move_camera: turn a camera that can move, or send it to a preset.
@@ -342,10 +343,18 @@ func (a *API) instructionTurn(
 		box.observeFrames("ai_event_snapshot", ev.CameraID, ev.OccurredAt, ev.OccurredAt, 1)
 	}
 	brief := a.instructionBrief(ctx, in, ev, why, loc, len(images) > 0)
+	tools := instructionTools(acted)
+	if a.voiceOnEvent(ev.ID) {
+		// A conversation with the visitor is going on for this event,
+		// and it does the speaking: this turn keeps every tool but the
+		// ones that speak.
+		tools = withoutSpeaking(tools)
+		brief += "\n" + instructionWhileTalking + "\n"
+	}
 	_, err = a.runAITask(ctx, aiTaskSpec{
 		Task: aiTaskInstruction, ConnectionID: assistant.ConnectionID, Model: model, Effort: effort,
 		System: aiInstructionPrompt, Brief: brief, Images: images,
-		Tools: instructionTools(acted), OnBehalfOf: autoOnBehalfOf, CorrelationID: ev.ID,
+		Tools: tools, OnBehalfOf: autoOnBehalfOf, CorrelationID: ev.ID,
 		Timeout: instructionTurnTimeout, MaxRounds: instructionTurnRounds,
 		ExtraAudit: map[string]string{"event": ev.ID, "instruction": id},
 		// A job's conversation is never continued: after a stop of the
@@ -358,8 +367,34 @@ func (a *API) instructionTurn(
 	}
 }
 
-// instructionActs are the guard tools that act on a camera.
-var instructionActs = map[string]bool{"speak": true, "sound_siren": true, "set_light": true, "move_camera": true}
+// instructionWhileTalking is added to the brief of an instruction's turn
+// while a spoken conversation is going on for its event. It is fixed
+// text.
+const instructionWhileTalking = "A spoken conversation with the visitor is going on at this camera, and it was given this instruction too. " +
+	"Whatever the instruction asks to be said, the conversation says. " +
+	"Do only the parts that need something other than speaking, and call instruction_done only if you did such a part. " +
+	"If there is no such part, do nothing."
+
+// instructionSpeaks are the tools that say something through a camera.
+var instructionSpeaks = map[string]bool{"speak": true, "talk_with": true}
+
+// withoutSpeaking leaves the tools that speak out of a list.
+func withoutSpeaking(tools []aiTool) []aiTool {
+	out := make([]aiTool, 0, len(tools))
+	for _, tool := range tools {
+		if !instructionSpeaks[tool.def.Name] {
+			out = append(out, tool)
+		}
+	}
+	return out
+}
+
+// instructionActs are the guard tools that act on a camera. A
+// conversation that talk_with started counts: the instruction asked
+// for someone to be spoken with, and that was done.
+var instructionActs = map[string]bool{
+	"speak": true, "talk_with": true, "sound_siren": true, "set_light": true, "move_camera": true,
+}
 
 // instructionTools are the tools of an instruction's turn: the guard
 // tools, and from the memory tools recall, remember and

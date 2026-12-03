@@ -45,6 +45,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/camvendor"
 	"github.com/bluenviron/mediamtx/internal/camvendor/drivers"
+	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/rbac"
@@ -372,6 +373,11 @@ func (a *API) onV1TalkStream(ctx *gin.Context) {
 	if !found.ok || talker == nil {
 		a.writeError(ctx, http.StatusConflict, errors.New("this camera cannot be talked to"))
 		return
+	}
+	// A person always wins over the assistant: a spoken conversation
+	// going on at this camera is ended, and its loudspeaker handed over.
+	if a.voiceLive(id) {
+		a.voiceEnd(id, defs.ConversationEndedOperator)
 	}
 	if !a.talk.claim(id) {
 		a.writeError(ctx, http.StatusConflict, errors.New("someone else is talking through this camera"))

@@ -249,11 +249,18 @@ func (a *API) watchBus(ctx context.Context, bus <-chan events.Event) {
 
 // watchEvent decides what one message of the bus needs and starts it.
 // It never waits for a camera or a model. Only an event that reports
-// more than motion is looked at. News of a recognition or of the
-// assistant's judgement is not a report and starts nothing: a look
-// goes on to the standing instructions itself, never through the bus.
+// more than motion is looked at. News of a recognition, of the
+// assistant's judgement or of a spoken conversation is not a report and
+// starts nothing: a look goes on to the standing instructions itself,
+// never through the bus.
+//
+// A doorbell press is first offered to the conversations (voice.go),
+// and only then do the standing instructions get their turn: a turn
+// must find the conversation already going on, so that it leaves the
+// speaking to it. A press that joins an event that is already there
+// (Repeated) is offered too; the instructions run when they always did.
 func (a *API) watchEvent(ctx context.Context, ev events.Event) {
-	if ev.Change == events.Recognised || ev.Change == events.Judged {
+	if ev.Change == events.Recognised || ev.Change == events.Judged || ev.Change == events.Talked {
 		return
 	}
 	if !elevate.Event(ev.TypeID, ev.Source) {
@@ -261,11 +268,17 @@ func (a *API) watchEvent(ctx context.Context, ev events.Event) {
 	}
 	w := a.watch()
 	first := ev.Change == events.Created || ev.Change == events.Upgraded
-	if first {
+	doorbell := ev.TypeID == eventTypeDoorbell && (first || ev.Change == events.Repeated)
+	if first || doorbell {
 		w.work.Add(1)
 		go func() {
 			defer w.work.Done()
-			a.watchInstructions(ctx, &ev, false)
+			if doorbell {
+				a.voiceDoorbell(ctx, &ev)
+			}
+			if first {
+				a.watchInstructions(ctx, &ev, false)
+			}
 		}()
 	}
 	switch ev.TypeID {

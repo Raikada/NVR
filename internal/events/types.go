@@ -55,6 +55,9 @@ type Event struct {
 	// Recognised is who and what was recognised on the event; nil when
 	// nothing was.
 	Recognised *defs.EventRecognition
+	// Conversation is the spoken conversation held on the event, as
+	// text; nil when nobody was spoken with.
+	Conversation *defs.EventConversation
 	// UpdatedAt is zero when the event never changed after it was stored.
 	UpdatedAt time.Time
 	// Change says what this message on the bus, or the event Insert
@@ -76,6 +79,11 @@ const (
 	// picture because of it. The event stream sends it so that a client
 	// can show the name.
 	Recognised Change = "recognised"
+	// Talked: the spoken conversation on the event changed. It is not a
+	// report either: nobody notifies, triages, investigates, takes a
+	// picture or starts another conversation because of it. The event
+	// stream sends it so that a client can show what was said.
+	Talked Change = "talked"
 )
 
 // FirstBy reports whether exactly one report in the trail is by `by`

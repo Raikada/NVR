@@ -644,8 +644,9 @@ func (r *autoRun) pump(bus <-chan events.Event) {
 			switch ev.Change {
 			case events.Judged:
 				continue
-			case events.Recognised:
-				// A name put on an event is not a report: nothing is
+			case events.Recognised, events.Talked:
+				// A name put on an event, or a line of the spoken
+				// conversation on it, is not a report: nothing is
 				// triaged or investigated because of it.
 				continue
 			case events.Repeated:
