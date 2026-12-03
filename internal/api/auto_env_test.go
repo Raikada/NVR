@@ -325,8 +325,14 @@ func (e *autoEnv) tick(t *testing.T) {
 // and returns once the worker's pump has it.
 func (e *autoEnv) event(t *testing.T, camera, typ string) string {
 	t.Helper()
+	return e.eventFrom(t, camera, typ, "onvif")
+}
+
+// eventFrom is event with the event's source given.
+func (e *autoEnv) eventFrom(t *testing.T, camera, typ, source string) string {
+	t.Helper()
 	at := e.clock.Now().UTC()
-	ev := &events.Event{CameraID: camera, TypeID: typ, Source: "onvif", OccurredAt: at, ReceivedAt: at, Severity: "info", PayloadJSON: json.RawMessage(`{}`)}
+	ev := &events.Event{CameraID: camera, TypeID: typ, Source: source, OccurredAt: at, ReceivedAt: at, Severity: "info", PayloadJSON: json.RawMessage(`{}`)}
 	// The run first: it has to be listening before the event goes out.
 	run := e.run(t)
 	require.NoError(t, e.svc.Insert(context.Background(), ev))

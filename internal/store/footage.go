@@ -42,6 +42,10 @@ const (
 // moved".
 const FootageMotionEventType = "motion"
 
+// EventSourceAI is the source of an event the assistant made itself
+// (today: what it said through a camera, type "talk").
+const EventSourceAI = "ai"
+
 // FootageNeutralEventTypes are the event types that say nothing about
 // what the footage shows.
 var FootageNeutralEventTypes = []string{"camera_online", "camera_offline"}
@@ -128,6 +132,7 @@ type FootageMoment struct {
 // FootageEvent is what the footage records need of a row of events.
 type FootageEvent struct {
 	TypeID     string
+	Source     string // what made the event; "" when not known
 	OccurredAt time.Time
 }
 
@@ -257,14 +262,14 @@ func (r *FootageRepo) DeleteMinutesBefore(ctx context.Context, minute int64) (in
 // EventsIn returns a camera's events in [from, to), oldest first, at most 5000. An event
 // is in the span when its occurred_at is, or when the recorder received it then (see
 // footageEventInSpan); in the second case OccurredAt is the time it was received, so the
-// time returned is always inside the span.
+// time returned is always inside the span. Source is what made the event.
 func (r *FootageRepo) EventsIn(ctx context.Context, cameraID string, from, to time.Time) ([]FootageEvent, error) {
 	f, t := FormatTime(from), FormatTime(to)
 	args := []any{f, t, cameraID}
 	args = append(args, footageEventSpanArgs(from, to)...)
 	args = append(args, footageEventsLimit)
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT type_id,
+		SELECT type_id, source,
 		       CASE WHEN occurred_at >= ? AND occurred_at < ? THEN occurred_at ELSE received_at END AS at
 		FROM events
 		WHERE camera_id = ? AND `+footageEventInSpan("<")+`
@@ -279,7 +284,7 @@ func (r *FootageRepo) EventsIn(ctx context.Context, cameraID string, from, to ti
 			e  FootageEvent
 			at string
 		)
-		if err := rows.Scan(&e.TypeID, &at); err != nil {
+		if err := rows.Scan(&e.TypeID, &e.Source, &at); err != nil {
 			return nil, err
 		}
 		if e.OccurredAt, err = ParseTime(at); err != nil {
@@ -312,6 +317,25 @@ func (r *FootageRepo) CountInterestingEvents(ctx context.Context, cameraID strin
 		SELECT COUNT(*) FROM events
 		WHERE camera_id = ? AND `+footageEventInSpan("<=")+`
 		  AND type_id NOT IN (`+placeholders(len(dull))+`)`, args...).Scan(&n)
+	return n, err
+}
+
+// CountElevatedEvents counts the events in [from, to] that are more than
+// motion and were not made by the assistant: the SQL form of
+// elevate.Event. An event is in the span by the same test as
+// CountInterestingEvents.
+func (r *FootageRepo) CountElevatedEvents(ctx context.Context, cameraID string, from, to time.Time) (int, error) {
+	dull := footageDullEventTypes()
+	args := []any{cameraID}
+	args = append(args, footageEventSpanArgs(from, to)...)
+	args = append(args, dull...)
+	args = append(args, EventSourceAI)
+	var n int
+	err := r.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM events
+		WHERE camera_id = ? AND `+footageEventInSpan("<=")+`
+		  AND type_id NOT IN (`+placeholders(len(dull))+`)
+		  AND source <> ?`, args...).Scan(&n)
 	return n, err
 }
 

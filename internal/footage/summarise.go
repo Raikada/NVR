@@ -294,13 +294,3 @@ func nearAny(moments []store.FootageMoment, at time.Time) bool {
 	}
 	return false
 }
-
-// HadActivity reports whether a record is one to describe and to return
-// in a search: it has an active minute, a moving object, or an event
-// that is not neutral.
-func HadActivity(seg *store.FootageSegment) bool {
-	if seg == nil {
-		return false
-	}
-	return seg.ActiveMinutes > 0 || len(seg.Objects) > 0 || len(seg.Events) > 0
-}

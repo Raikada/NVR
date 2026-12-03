@@ -1,11 +1,15 @@
 // Package api: written descriptions of recorded footage.
 //
-// A segment that had activity waits for a description. While the AI
-// assistant is on, the recorder has its model look at up to six frames
-// of the segment and write what they show, one segment at a time, in
-// the background. The text is stored with the segment's record so
-// footage can be searched by words. There is no switch and no limit to
-// set: the numbers below are fixed.
+// A segment waits for a description only when it is more than motion
+// (package elevate): local detection followed a person, a vehicle or an
+// animal in it, or a camera reported more than motion (a doorbell
+// press, a line crossing, tampering). While the AI assistant is on, the
+// recorder has its model look at up to six frames of such a segment and
+// write what they show, one segment at a time, in the background. The
+// text is stored with the segment's record so footage can be searched
+// by words. Footage in which something only moved, or nothing happened,
+// is never sent. There is no switch and no limit to set: the numbers
+// below are fixed.
 package api //nolint:revive
 
 import (
@@ -17,6 +21,7 @@ import (
 	"time"
 
 	"github.com/bluenviron/mediamtx/internal/ai"
+	"github.com/bluenviron/mediamtx/internal/elevate"
 	"github.com/bluenviron/mediamtx/internal/frames"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/store"
@@ -92,7 +97,8 @@ func (a *API) newFootageDescriber() *footageDescriber {
 }
 
 // RunFootageDescriptions writes descriptions for the segments waiting for one, one at a
-// time, until ctx ends. It does nothing while the AI assistant is off or has no model.
+// time, until ctx ends. Nothing is sent while the AI assistant is off or has no model;
+// records that are not more than motion are taken out of the queue either way.
 func (a *API) RunFootageDescriptions(ctx context.Context) {
 	d := a.newFootageDescriber()
 	for {
@@ -133,6 +139,11 @@ func (a *API) StartFootageDescriptions() (stop func()) {
 
 // step does one piece of work, at most one description, and returns
 // how long to wait before the next step. Zero means go on at once.
+//
+// A waiting record is checked against the elevation rule before
+// anything else is done with it: one that is not more than motion is
+// taken out of the queue without a frame being read or a provider
+// being called, whether the assistant is on or off.
 func (d *footageDescriber) step(ctx context.Context) time.Duration {
 	a := d.api
 	if a.Store == nil || a.Store.Footage == nil {
@@ -149,17 +160,41 @@ func (d *footageDescriber) step(ctx context.Context) time.Duration {
 	}
 
 	enabled, settings, err := a.aiAssistantSettings(ctx)
-	if err != nil || !enabled || settings.Model == "" {
-		// Nothing is marked: the records wait until the assistant is on.
-		return d.waits.Backoff
-	}
+	ready := err == nil && enabled && settings.Model != ""
 
 	seg, err := repo.NextWanted(ctx)
 	if err != nil {
 		return d.waits.Backoff
 	}
 	if seg == nil {
+		if !ready {
+			return d.waits.Backoff
+		}
 		return d.waits.Idle
+	}
+
+	// The gate. A record with a moving object passes on that alone;
+	// otherwise the events table says whether anything in its span is
+	// more than motion and was not made by the assistant itself. The
+	// record's own event counts cannot say that: they do not tell who
+	// made an event.
+	elevated := 0
+	if seg.Class == store.FootageInteresting && len(seg.Objects) == 0 {
+		elevated, err = repo.CountElevatedEvents(ctx, seg.CameraID, seg.StartedAt, seg.EndedAt)
+		if err != nil {
+			// Not known: the record stays waiting and nothing is sent.
+			return d.waits.Backoff
+		}
+	}
+	if !elevate.Footage(seg, elevated) {
+		// Something only moved, nothing happened, or the assistant
+		// spoke: this is not footage to send. It also clears records
+		// that were queued before the rule existed.
+		return d.settle(repo.SetDescState(ctx, seg.ID, store.FootageDescSkipped), 0)
+	}
+	if !ready {
+		// Nothing is marked: the record waits until the assistant is on.
+		return d.waits.Backoff
 	}
 	segmentID := recordingSegmentIDFor(seg.CameraID, seg.Path)
 
@@ -255,10 +290,21 @@ func (d *footageDescriber) failed(ctx context.Context, seg *store.FootageSegment
 }
 
 // footageFrameTimes are the times to take frames at: the record's
-// moments, spread evenly when there are more than six. A record with
-// no moment gets six times spread over its span.
+// moments that are more than "something moved" (a person, a vehicle, a
+// doorbell press), or all its moments when it has no such moment,
+// spread evenly when there are more than six. A record with no moment
+// gets six times spread over its span.
 func footageFrameTimes(seg *store.FootageSegment) []time.Time {
-	n := len(seg.Moments)
+	moments := make([]store.FootageMoment, 0, len(seg.Moments))
+	for _, m := range seg.Moments {
+		if m.What != store.FootageMotionEventType {
+			moments = append(moments, m)
+		}
+	}
+	if len(moments) == 0 {
+		moments = seg.Moments
+	}
+	n := len(moments)
 	out := make([]time.Time, 0, footageDescribeFrames)
 	switch {
 	case n == 0:
@@ -267,12 +313,12 @@ func footageFrameTimes(seg *store.FootageSegment) []time.Time {
 			out = append(out, seg.StartedAt.Add(span*time.Duration(2*i+1)/time.Duration(2*footageDescribeFrames)))
 		}
 	case n <= footageDescribeFrames:
-		for _, m := range seg.Moments {
+		for _, m := range moments {
 			out = append(out, m.At)
 		}
 	default:
 		for i := 0; i < footageDescribeFrames; i++ {
-			out = append(out, seg.Moments[i*(n-1)/(footageDescribeFrames-1)].At)
+			out = append(out, moments[i*(n-1)/(footageDescribeFrames-1)].At)
 		}
 	}
 	return out

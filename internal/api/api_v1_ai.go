@@ -553,8 +553,10 @@ func (e *AIAssistantExtension) Info() extensions.Info {
 			"looks at frames from recordings and, for administrators, reads the audit log. It can also look at a camera live, move it, switch " +
 			"its light and sound its siren when you ask, and each such act is logged. It cannot delete anything or change a " +
 			"setting. Frames it looks at are sent to the provider you connect, under your own key. " +
-			"While it is on, the recorder also has it write a short description of recorded footage that had activity, so footage " +
-			"can be searched by words; the frames it looks at for that are sent to the provider you connect.",
+			"While it is on, the recorder also has it write a short description of recorded footage in which a person, a vehicle " +
+			"or an animal was seen, or a camera reported more than motion (a doorbell press, a line crossing, tampering), so " +
+			"footage can be searched by words; the frames it looks at for that are sent to the provider you connect. Footage " +
+			"in which something only moved, or nothing happened, is never sent.",
 		Schema: json.RawMessage(aiAssistantSchema),
 	}
 }

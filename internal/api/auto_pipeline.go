@@ -11,6 +11,10 @@
 // The pump only copies events off the bus, so slow model calls cannot
 // fill the bus's buffer. The grouper picks the events that count and groups
 // events into incidents; it touches the database but never a model.
+// Only an event that reports more than motion counts (elevate.Event,
+// and under it the fixed list autoEventKinds), and a camera that keeps
+// reporting the same kind of event starts one incident, not one for
+// every event: its repeats are debounced (elevate.Debouncer).
 // The triager makes one model call per incident. Investigations are
 // the slow part and at most two run at once. Neither queue ever makes
 // the step before it wait: a full one gives up an entry instead.
@@ -40,6 +44,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/elevate"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/notifications"
@@ -151,6 +156,15 @@ type autoRun struct {
 	// skip holds the events already in a stored incident when the run
 	// started; catching up must not triage them again.
 	skip map[string]bool
+	// unasked holds the events in skip whose incident ended without a
+	// score. They are not triaged again, but they start no occurrence
+	// either: the assistant gave no answer about them.
+	unasked map[string]bool
+	// debounce remembers, per camera and kind of event, the occurrence
+	// that already started an incident, so its repeats start no other.
+	// It begins empty with the run. The grouper keeps it; triage only
+	// forgets the occurrences of an incident that got no score.
+	debounce *elevate.Debouncer
 
 	// assistantOn caches whether the AI assistant is switched on, for
 	// the per-event check.
@@ -190,6 +204,8 @@ type autoGroup struct {
 	seen   map[string]bool
 	// more counts events past autoMaxIncidentEvents.
 	more int
+	// led holds the events of this group that started an occurrence.
+	led []string
 }
 
 // autoTriageQueue is the bounded queue of incidents waiting for
@@ -312,6 +328,8 @@ func (p *autoPipeline) start(s autoSettings) {
 		investigate: newAutoInvestigationQueue(autoInvestigationQueueMax),
 		house:       make(chan struct{}, 1),
 		skip:        map[string]bool{},
+		unasked:     map[string]bool{},
+		debounce:    elevate.NewDebouncer(),
 		caseBusy:    map[string]bool{},
 		casePending: map[string][]*store.AIIncident{},
 	}
@@ -542,10 +560,12 @@ func autoEventAt(ev *events.Event) time.Time {
 	return ev.OccurredAt
 }
 
-// autoKeeps says whether an event may start or join
-// an incident.
+// autoKeeps says whether an event may start or join an incident: it
+// is one of the fixed kinds, and it passes the rule every unasked call
+// to the assistant goes by (more than motion, and not made by the
+// assistant itself).
 func autoKeeps(ev *events.Event) bool {
-	return ev.ID != "" && ev.CameraID != "" && autoEventKinds[ev.TypeID]
+	return ev.ID != "" && ev.CameraID != "" && autoEventKinds[ev.TypeID] && elevate.Event(ev.TypeID, ev.Source)
 }
 
 func (r *autoRun) grouper(ticks <-chan time.Time) {
@@ -588,57 +608,119 @@ func (r *autoRun) drainEvents() {
 // among them: that incident itself is taken up again (see
 // resumeUnfinished). Older ones are left alone; an investigation of
 // something from hours ago would arrive as a surprise.
+//
+// The events of the elevate.Longest before those ten minutes are read
+// too, only to learn which occurrences were going on: an event that
+// was debounced as a repeat before the restart is still a repeat
+// after it, also when the event that led its occurrence is older than
+// ten minutes.
 func (r *autoRun) catchUp() {
 	p := r.p
 	now := p.now()
 	since := now.Add(-autoCatchUp)
+	primeFrom := since.Add(-elevate.Longest)
 	// An incident is stored after its events arrive, so looking back
-	// twice as far finds every incident that holds one of them, with
-	// room for a camera whose clock is ahead.
-	known, err := p.api.Store.AIIncidents.List(r.ctx, store.AIIncidentFilter{NotBefore: since.Add(-autoCatchUp)})
+	// that much further finds every incident that holds one of them,
+	// with room for a camera whose clock is ahead.
+	known, err := p.api.Store.AIIncidents.List(r.ctx, store.AIIncidentFilter{NotBefore: primeFrom.Add(-autoCatchUp)})
 	if err != nil {
 		p.log(logger.Warn, "recent incidents could not be read: %v", err)
 		return
 	}
 	for _, in := range known {
+		unasked := in.State == store.AIIncidentFailed && in.Score == nil
 		for _, id := range in.EventIDs {
 			r.skip[id] = true
+			if unasked {
+				r.unasked[id] = true
+			}
 		}
 	}
-	rows, _, err := p.api.Store.Events.List(r.ctx, store.ListEventsFilter{From: since, Limit: 500})
+	kinds := make([]string, 0, len(autoEventKinds))
+	for kind := range autoEventKinds {
+		kinds = append(kinds, kind)
+	}
+	rows, _, err := p.api.Store.Events.List(r.ctx, store.ListEventsFilter{From: primeFrom, TypeIDs: kinds, Limit: 500})
 	if err != nil {
 		p.log(logger.Warn, "recent events could not be read: %v", err)
 		return
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].ReceivedAt.Before(rows[j].ReceivedAt) })
 	for _, row := range rows {
-		if row.ReceivedAt.Before(since) && row.OccurredAt.Before(since) {
-			continue
-		}
-		r.handleEvent(&events.Event{
+		ev := &events.Event{
 			ID: row.ID, CameraID: row.CameraID, TypeID: row.TypeID, Source: row.Source,
 			OccurredAt: row.OccurredAt, ReceivedAt: row.ReceivedAt, Severity: row.Severity,
-		})
+		}
+		if row.ReceivedAt.Before(since) && row.OccurredAt.Before(since) {
+			r.primeWith(ev)
+			continue
+		}
+		r.handleEvent(ev)
 	}
 }
 
-func (r *autoRun) handleEvent(ev *events.Event) {
-	if r.skip[ev.ID] || !r.assistantOn.Load() {
+// primeWith counts an event from before the catch-up window toward the
+// occurrences that were going on, and starts no incident with it. An
+// event of a stored incident continues or starts its occurrence, as it
+// did when it arrived; any other only continues one.
+func (r *autoRun) primeWith(ev *events.Event) {
+	if !autoKeeps(ev) || r.unasked[ev.ID] {
 		return
 	}
+	at := autoEventAt(ev)
+	if _, ok := r.debounce.Repeat(ev.CameraID, ev.TypeID, at); !ok && r.skip[ev.ID] {
+		r.debounce.Start(ev.CameraID, ev.TypeID, ev.ID, at)
+	}
+}
+
+// handleEvent takes one event into the incident being collected, or
+// starts one with it. A repeat (the same kind of event on the same
+// camera within elevate.Quiet of the last one, for at most
+// elevate.Longest) may join an incident that is being collected, where
+// it is context for the one triage call that incident costs anyway,
+// but it never starts one: no incident, no triage call, no
+// investigation. The event itself stays in the events table. A
+// doorbell press is never a repeat.
+//
+// An occurrence stands for something the assistant gave an answer
+// about. When the incident its leader is in is not stored, or ends
+// without a score, the occurrence is forgotten (see closeGroup,
+// queueForTriage and failTriage) and the camera's next event leads.
+func (r *autoRun) handleEvent(ev *events.Event) {
 	if !autoKeeps(ev) {
 		return
 	}
 	at := autoEventAt(ev)
+	if r.skip[ev.ID] {
+		// Already in a stored incident. It still counts toward its
+		// occurrence, so after a restart its repeats are not triaged as
+		// new; unless that incident got no score.
+		if !r.unasked[ev.ID] {
+			r.primeWith(ev)
+		}
+		return
+	}
+	if !r.assistantOn.Load() {
+		return
+	}
+	_, repeat := r.debounce.Repeat(ev.CameraID, ev.TypeID, at)
 	if r.group != nil && !at.Before(r.group.first.Add(autoIncidentWindow)) {
 		// The event belongs to the next incident; the tick that would
 		// have closed this one has not come yet.
 		r.closeGroup()
 	}
 	if r.group == nil {
+		if repeat {
+			// A repeat never starts an incident.
+			return
+		}
 		r.group = &autoGroup{first: at, seen: map[string]bool{}}
 	}
 	g := r.group
+	if !repeat {
+		r.debounce.Start(ev.CameraID, ev.TypeID, ev.ID, at)
+		g.led = append(g.led, ev.ID)
+	}
 	if g.seen[ev.ID] {
 		// Caught up from the store and then delivered by the bus.
 		return
@@ -700,6 +782,8 @@ func (r *autoRun) closeGroup() {
 	in := g.incident(r.p.now())
 	if err := r.p.api.Store.AIIncidents.Insert(r.ctx, in); err != nil {
 		r.p.log(logger.Warn, "an incident of %d events could not be stored: %v", len(g.events), err)
+		// Nobody will look at it, so what follows is not a repeat.
+		r.debounce.Forget(g.led...)
 		return
 	}
 	r.queueForTriage(in)
@@ -725,6 +809,7 @@ func (r *autoRun) abandonGroup() {
 
 func (r *autoRun) queueForTriage(in *store.AIIncident) {
 	if dropped := r.triage.push(in); dropped != nil {
+		r.debounce.Forget(dropped.EventIDs...)
 		r.setState(dropped.ID, store.AIIncidentFailed,
 			fmt.Sprintf("Dropped before triage: more than %d incidents were waiting, and newer ones go first.", autoTriageQueueMax), "")
 	}
@@ -871,9 +956,9 @@ func (r *autoRun) housekeeper() {
 }
 
 // autoAnomalyKey identifies an audit anomaly across checks: its kind
-// and the audit entries behind it. A camera going offline has no
-// entries (it comes from events), so the camera and the moment stand
-// in for them.
+// and the audit entries behind it. An anomaly with no entries (a
+// camera going offline comes from events; checkAnomalies leaves it
+// out) is told apart by its camera and moment.
 func autoAnomalyKey(a *defs.AuditAnomaly) string {
 	ids := append([]string(nil), a.EntryIDs...)
 	sort.Strings(ids)
@@ -903,6 +988,15 @@ func (r *autoRun) checkAnomalies(from, to time.Time) {
 		// What the AI did is never a reason for the AI to investigate:
 		// its own entries would otherwise feed it for ever.
 		if item.ActorKind == string(defs.AuditActorKindAI) {
+			continue
+		}
+		// "Camera went offline" is built from nothing but
+		// camera-offline events, which are never shown to the assistant
+		// unasked (elevate.Event): a camera that drops in and out would
+		// otherwise be triaged every 15 minutes. The anomaly still
+		// appears in the audit analysis a person, or the assistant when
+		// asked, reads.
+		if item.Kind == defs.AuditAnomalyCameraOffline {
 			continue
 		}
 		raw, err := json.Marshal(item)

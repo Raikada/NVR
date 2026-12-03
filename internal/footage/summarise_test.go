@@ -69,24 +69,23 @@ func TestSummariseClasses(t *testing.T) {
 		watchedPct int
 		motionPct  int
 		active     int
-		activity   bool
 	}{
-		{"watched and quiet", hour(watchedMinutes(60)), store.FootageQuiet, 100, 0, 0, false},
-		{"one stray motion picture a minute stays quiet", hour(strayEveryMinute), store.FootageQuiet, 100, 0, 0, false},
-		{"two motion pictures in one minute", hour(twoInOne), store.FootageMotion, 100, 2, 1, true},
-		{"one motion picture on a 20-picture minute", hour(sparse), store.FootageMotion, 100, 2, 1, true},
-		{"one motion picture on a 31-picture minute", hour(thirtyOne), store.FootageQuiet, 100, 0, 0, false},
-		{"a moving object", hour(person), store.FootageInteresting, 100, 2, 1, true},
-		{"a stationary object alone", hour(parked), store.FootageQuiet, 100, 0, 0, false},
-		{"a person event with nothing watched", hour(nil, event("person", time.Minute)), store.FootageInteresting, 0, 0, 0, true},
-		{"a motion event with half watched", hour(half, event("motion", time.Minute)), store.FootageUnknown, 50, 0, 0, true},
-		{"a motion event, all watched", hour(watchedMinutes(60), event("motion", time.Minute)), store.FootageMotion, 100, 0, 0, true},
-		{"camera_offline alone", hour(watchedMinutes(60), event("camera_offline", time.Minute), event("camera_online", 2*time.Minute)), store.FootageQuiet, 100, 0, 0, false},
-		{"an unknown event type", hour(watchedMinutes(60), event("glass_break", time.Minute)), store.FootageInteresting, 100, 0, 0, true},
-		{"a bookmark", hour(watchedMinutes(60), event("bookmark", time.Minute)), store.FootageInteresting, 100, 0, 0, true},
-		{"nothing watched, no events", hour(nil), store.FootageUnknown, 0, 0, 0, false},
-		{"88 percent watched", hour(almost), store.FootageUnknown, 88, 0, 0, false},
-		{"90 percent watched", hour(enough), store.FootageQuiet, 90, 0, 0, false},
+		{"watched and quiet", hour(watchedMinutes(60)), store.FootageQuiet, 100, 0, 0},
+		{"one stray motion picture a minute stays quiet", hour(strayEveryMinute), store.FootageQuiet, 100, 0, 0},
+		{"two motion pictures in one minute", hour(twoInOne), store.FootageMotion, 100, 2, 1},
+		{"one motion picture on a 20-picture minute", hour(sparse), store.FootageMotion, 100, 2, 1},
+		{"one motion picture on a 31-picture minute", hour(thirtyOne), store.FootageQuiet, 100, 0, 0},
+		{"a moving object", hour(person), store.FootageInteresting, 100, 2, 1},
+		{"a stationary object alone", hour(parked), store.FootageQuiet, 100, 0, 0},
+		{"a person event with nothing watched", hour(nil, event("person", time.Minute)), store.FootageInteresting, 0, 0, 0},
+		{"a motion event with half watched", hour(half, event("motion", time.Minute)), store.FootageUnknown, 50, 0, 0},
+		{"a motion event, all watched", hour(watchedMinutes(60), event("motion", time.Minute)), store.FootageMotion, 100, 0, 0},
+		{"camera_offline alone", hour(watchedMinutes(60), event("camera_offline", time.Minute), event("camera_online", 2*time.Minute)), store.FootageQuiet, 100, 0, 0},
+		{"an unknown event type", hour(watchedMinutes(60), event("glass_break", time.Minute)), store.FootageInteresting, 100, 0, 0},
+		{"a bookmark", hour(watchedMinutes(60), event("bookmark", time.Minute)), store.FootageInteresting, 100, 0, 0},
+		{"nothing watched, no events", hour(nil), store.FootageUnknown, 0, 0, 0},
+		{"88 percent watched", hour(almost), store.FootageUnknown, 88, 0, 0},
+		{"90 percent watched", hour(enough), store.FootageQuiet, 90, 0, 0},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -97,9 +96,6 @@ func TestSummariseClasses(t *testing.T) {
 			if got.WatchedPct != tc.watchedPct || got.MotionPct != tc.motionPct || got.ActiveMinutes != tc.active {
 				t.Errorf("watched %d%%, motion %d%%, active %d; want %d, %d, %d",
 					got.WatchedPct, got.MotionPct, got.ActiveMinutes, tc.watchedPct, tc.motionPct, tc.active)
-			}
-			if HadActivity(&got) != tc.activity {
-				t.Errorf("HadActivity = %v, want %v", !tc.activity, tc.activity)
 			}
 			if got.CameraID != "cam" || got.Path != "/rec/cam/a.mp4" || !got.Final ||
 				!got.StartedAt.Equal(tc.in.Start) || !got.EndedAt.Equal(tc.in.End) {
@@ -281,12 +277,6 @@ func TestSummariseMoments(t *testing.T) {
 			t.Errorf("%d moments, want %d", len(got.Moments), maxMoments)
 		}
 	})
-}
-
-func TestHadActivityNil(t *testing.T) {
-	if HadActivity(nil) {
-		t.Error("no record had activity")
-	}
 }
 
 func TestSegmentEnd(t *testing.T) {

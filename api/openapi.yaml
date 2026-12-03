@@ -394,11 +394,18 @@ tags:
       summary, score, category and link as a message.
 
       With the `smart_notifications` extension on, an event that
-      matches a subscription is not sent at once. Its notifications
-      are stored with state `held` and the assistant's model is asked
-      about the event straight away, with its snapshot and what else
-      has just happened. The model answers `send_now`, `group` or
-      `suppress`:
+      matches a subscription and reports more than motion is not sent
+      at once. Its notifications are stored with state `held` and the
+      assistant's model is asked about the event straight away, with
+      its snapshot and what else has just happened. More than motion
+      is every event type except `motion`, `camera_online` and
+      `camera_offline`, and never an event the assistant made itself
+      (source `ai`). Notifications for `motion`, `camera_online` and
+      `camera_offline` are not held and not shown to the model: they
+      are stored and sent exactly as with the extension off, and the
+      decision log gets a `passed` entry that says so.
+
+      The model answers `send_now`, `group` or `suppress`:
 
       - `send_now`: one notification goes out at once. It may cover
         earlier events that were waiting.
@@ -416,6 +423,23 @@ tags:
       it replaces become `merged`, and those not sent `suppressed`.
       An email target gets the title, summary, the list of events and
       the link.
+
+      A repeat is not put to the model again. When an event of the
+      same type arrives from the same camera less than 3 minutes
+      after the last one, and less than 10 minutes after the event
+      the model decided about, it follows that decision: it is
+      `suppress` when that event was suppressed, and otherwise
+      `group`, joined to that event's notification, which keeps its
+      title, summary and urgency. If that notification has already
+      gone out, nothing more is sent, except to a target the first
+      message never reached. The decision of a repeat has no `model`,
+      no `title` and no `summary`, and the `urgency` of the decision
+      it follows. A repeat whose decision can no longer be found is
+      put to the model like any other event.
+      A `doorbell` event is never a repeat: every press is put to the
+      model. Only a decision the model made is followed; after a
+      `passed` the next event is put to the model again. The times
+      are fixed and are not settings.
 
       If the model has not answered within 15 seconds, fails, refuses,
       answers with anything but what was asked, or the assistant is
@@ -437,6 +461,12 @@ tags:
       `auto`: `ai.notification.suppressed`, `ai.notification.grouped`
       and `ai.notification.passed` on resource kind `event`, and
       `ai.notification.sent` on resource kind `smart_notification`.
+      The entry of a repeat has the actor id `notifications`, with no
+      model, and the attribute `repeat_of`: the id of the event whose
+      decision it followed. An event that was not shown to the model
+      because it is `motion`, `camera_online` or `camera_offline`
+      writes no audit entry: the notification went out as subscribed
+      and the decision log is the record.
   - name: Info
     description: Recorder identity and metadata.
   - name: Auth
@@ -2329,8 +2359,14 @@ components:
           type: string
           enum: [none, waiting, done, failed]
           description: |
-            `none`: no description is coming. `waiting`: one will be
-            written while the AI assistant is on. `done`: written
+            `none`: no description is coming. That is so for footage
+            in which something only moved or nothing happened, which
+            is never described and never sent to a provider. `waiting`:
+            one will be written while the AI assistant is on; only
+            footage in which local detection followed a moving person,
+            vehicle or animal, or in which an event other than
+            `motion`, `camera_online` and `camera_offline` fell, and
+            that ended within the last day, waits. `done`: written
             (`description` is empty when the model saw nothing
             happening). `failed`: tried and given up.
 
@@ -3064,9 +3100,12 @@ components:
       type: object
       required: [event_id, camera_id, event_kind, occurred_at, action, decided_at]
       description: |
-        What smart notifications decided about one event that would
-        have sent a notification, and why. Every decision is kept,
-        whether or not a notification followed.
+        What smart notifications did with one event that would have
+        sent a notification, and why. Every entry is kept, whether or
+        not a notification followed. An entry without `model` is one
+        the assistant's model was not asked about: the event was not
+        shown to it by rule, it repeats an event already decided, or
+        the assistant was off or too slow.
       properties:
         event_id: { type: string }
         camera_id: { type: string }
@@ -3079,14 +3118,19 @@ components:
             `send_now`: a notification went out at once. `group`: the
             event was put with a notification that was waiting or had
             already gone out. `suppress`: nothing was sent. `passed`:
-            the assistant did not decide (it was off, too slow, or its
-            answer could not be used), so the ordinary notification
-            was sent; `reason` says which.
+            the assistant did not decide, so the ordinary notification
+            was sent; `reason` says why. Either the event is one that
+            is not shown to the assistant by rule (`motion`,
+            `camera_online`, `camera_offline`), or the assistant was
+            off, too slow, or its answer could not be used. A `group`
+            or `suppress` without `model` is a repeat: the event
+            followed the decision made about an earlier event of the
+            same type on the same camera, and `reason` names it.
         urgency: { type: string, enum: [low, normal, high] }
-        title: { type: string, maxLength: 80, description: 'The title of the notification, as the model wrote it.' }
+        title: { type: string, maxLength: 80, description: 'The title of the notification, as the model wrote it. Absent on a repeat, which has no text of its own.' }
         summary: { type: string, maxLength: 300 }
         reason: { type: string, maxLength: 200, description: 'One sentence on why this action.' }
-        model: { type: string, description: 'The model that decided. Absent when none was asked.' }
+        model: { type: string, description: 'The model that decided. Absent when none was asked: the event was not shown to the assistant by rule, it is a repeat of one already decided, or the assistant was off or too slow.' }
         notification_id: { type: string, description: 'The combined notification the event ended in. Several decisions can share one.' }
         notification_state: { type: string, enum: [pending, sent], description: 'Where that notification stands now. `pending` is still waiting for related events.' }
         after_sent: { type: boolean, description: 'True when the event was put with a notification that had already gone out, so nothing was sent for this event and its title and summary reached nobody. Absent otherwise.' }
@@ -6864,7 +6908,12 @@ paths:
       summary: List the incidents auto investigations looked at.
       description: |
         The triage log, newest first: every incident with its score,
-        what followed and why, whether or not a case was opened. An
+        what followed and why, whether or not a case was opened. Only
+        person, vehicle, doorbell, line_cross and tamper events start
+        an incident; plain motion never does. When a camera reports
+        the same type again less than 3 minutes after the last one,
+        for at most 10 minutes, the repeat can join an incident being
+        collected but starts none (a doorbell press always can). An
         incident is kept for 90 days. Needs `case.read`.
       parameters:
         - name: state
@@ -6900,11 +6949,16 @@ paths:
       tags: [AI]
       summary: List what smart notifications decided about each event.
       description: |
-        The notification triage log, newest first: every event smart
-        notifications was asked about, with what was decided and why,
-        whether or not a notification followed. A decision is kept for
-        90 days; the log stays readable while the extension is off.
-        Needs `case.read`.
+        The notification triage log, newest first: every event that
+        matched a subscription while smart notifications was on, with
+        what was done about it and why, whether or not a notification
+        followed. That includes the events the assistant's model was
+        not asked about: `motion`, `camera_online` and
+        `camera_offline` events (`passed`, sent as usual) and repeats
+        of an event already decided; those have no `model`. Events
+        that matched no subscription, bookmarks and talk are not in
+        it. A decision is kept for 90 days; the log stays readable
+        while the extension is off. Needs `case.read`.
       parameters:
         - name: action
           in: query

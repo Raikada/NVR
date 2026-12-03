@@ -1015,3 +1015,106 @@ func TestFootage_EventsByReceivedTime(t *testing.T) {
 		t.Fatalf("interesting where the bookmark was saved: %d", n)
 	}
 }
+
+// EventsIn says what made each event, and CountElevatedEvents counts
+// what CountInterestingEvents does except the assistant's own events.
+func TestFootage_ElevatedEvents(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	cam := newCamera("elevated-cam")
+	mustInsertCamera(t, s, cam)
+	other := newCamera("elevated-other")
+	mustInsertCamera(t, s, other)
+	at := func(min int) time.Time { return footageT0.Add(time.Duration(min) * time.Minute) }
+
+	add := func(camID, typ, source string, min int) {
+		e := newEvent(camID, typ, at(min))
+		e.Source = source
+		mustInsertEvent(t, s, e)
+	}
+	add(cam.ID, "camera_online", "internal", 0)
+	add(cam.ID, "motion", "onvif", 1)
+	add(cam.ID, "person", "detect", 2)
+	add(cam.ID, "talk", EventSourceAI, 3)
+	add(cam.ID, "talk", "user", 4)
+	add(cam.ID, "person", EventSourceAI, 5)
+	add(cam.ID, "camera_offline", "internal", 6)
+	add(cam.ID, "doorbell", "onvif", 60)
+	add(other.ID, "person", "detect", 2)
+
+	evs, err := s.Footage.EventsIn(ctx, cam.ID, at(0), at(60))
+	if err != nil {
+		t.Fatalf("events in: %v", err)
+	}
+	var got []string
+	for _, e := range evs {
+		got = append(got, e.TypeID+"/"+e.Source)
+	}
+	want := []string{
+		"camera_online/internal", "motion/onvif", "person/detect", "talk/ai", "talk/user",
+		"person/ai", "camera_offline/internal",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("events with their source: %v", got)
+	}
+
+	// Both ends are in, as for CountInterestingEvents.
+	for _, c := range []struct {
+		from, to              int
+		elevated, interesting int
+	}{
+		{0, 59, 2, 4},   // person and the user's talk; not the assistant's two
+		{2, 60, 3, 5},   // the doorbell at the end is in
+		{0, 1, 0, 0},    // only online and motion
+		{3, 3, 0, 1},    // only the assistant's talk
+		{5, 6, 0, 1},    // the assistant's person event and offline
+		{61, 120, 0, 0}, // nothing
+	} {
+		n, err := s.Footage.CountElevatedEvents(ctx, cam.ID, at(c.from), at(c.to))
+		if err != nil || n != c.elevated {
+			t.Fatalf("elevated in [%d,%d]: n=%d err=%v, want %d", c.from, c.to, n, err, c.elevated)
+		}
+		if n, _ := s.Footage.CountInterestingEvents(ctx, cam.ID, at(c.from), at(c.to)); n != c.interesting {
+			t.Fatalf("interesting in [%d,%d]: %d, want %d (must not change)", c.from, c.to, n, c.interesting)
+		}
+	}
+	if n, _ := s.Footage.CountElevatedEvents(ctx, other.ID, at(0), at(100)); n != 1 {
+		t.Fatalf("the other camera: %d", n)
+	}
+}
+
+// The span test of CountElevatedEvents is that of CountInterestingEvents:
+// either of an event's times places it, a bookmark only by the moment
+// it marks.
+func TestFootage_ElevatedEventsByReceivedTime(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	cam := newCamera("elevated-skew-cam")
+	mustInsertCamera(t, s, cam)
+	at := func(min int) time.Time { return footageT0.Add(time.Duration(min) * time.Minute) }
+
+	skewed := newEvent(cam.ID, "tamper", at(70))
+	skewed.ReceivedAt = at(10)
+	mustInsertEvent(t, s, skewed)
+	bm := newEvent(cam.ID, "bookmark", at(20))
+	bm.ReceivedAt = at(500)
+	mustInsertEvent(t, s, bm)
+	mustInsertEvent(t, s, newEvent(cam.ID, "person", at(30)))
+	said := newEvent(cam.ID, "talk", at(75))
+	said.Source = EventSourceAI
+	said.ReceivedAt = at(12)
+	mustInsertEvent(t, s, said)
+
+	for _, c := range []struct{ from, to, want int }{
+		{0, 15, 1},    // the tamper event, by the time it was received
+		{0, 60, 3},    // tamper, bookmark, person; each once
+		{60, 120, 1},  // the tamper event again, by the camera's time
+		{480, 540, 0}, // when the bookmark was saved does not place it
+		{11, 13, 0},   // only the assistant's talk
+	} {
+		n, err := s.Footage.CountElevatedEvents(ctx, cam.ID, at(c.from), at(c.to))
+		if err != nil || n != c.want {
+			t.Fatalf("elevated in [%d,%d]: n=%d err=%v, want %d", c.from, c.to, n, err, c.want)
+		}
+	}
+}

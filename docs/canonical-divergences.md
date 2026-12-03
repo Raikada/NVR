@@ -1189,11 +1189,22 @@ when a clip or case holds the footage. See ADR 0001 decision 7.
 
 ### D30. Auto investigations: `/v1/ai/incidents`, case review, case notifications
 
-All additive and recorder-local; see ADR 0001 decision 8.
+All additive and recorder-local; see ADR 0001 decisions 8 and 16.
 
 - `AIIncident` (`internal/defs/auto_investigations.go`) and
   `GET /v1/ai/incidents` under `case.read`: the log of incidents the
   recorder scored. No canonical counterpart.
+- What starts an incident, and so a call to the provider: a person,
+  vehicle, doorbell, line_cross or tamper event that the assistant
+  did not make itself (source `ai`), and an audit anomaly other than
+  "a camera went offline". Plain motion and a camera going offline or
+  coming back never do. A repeat (the same event type on the same
+  camera less than 3 minutes after the last one, at most 10 minutes
+  after the first) can join an incident being collected but starts
+  none; a `doorbell` event is never a repeat. Both times are
+  constants (`internal/elevate`). A repeat that starts no incident
+  leaves no `AIIncident` row and no audit entry; the event itself is
+  in the events table as always. The wire shape did not change.
 - `Case` gains `origin`, `review`, `reviewed_by`, `reviewed_at`,
   `score` and `category`; `GET /v1/cases` gains the `review` filter;
   `POST /v1/cases/{id}/review` under `case.write`.
@@ -1243,13 +1254,31 @@ Recorder-local; see ADR 0001 decision 10. No route is added.
 
 ### D32. Smart notifications: `/v1/ai/notification-decisions`, `raikada.notification.v1`
 
-All additive and recorder-local; see ADR 0001 decision 11.
+All additive and recorder-local; see ADR 0001 decisions 11 and 16.
 
-- Extension `smart_notifications` (no settings). With it on, an event
-  notification is held until the assistant's model has decided to
-  send it, combine it with others or not send it; with no decision in
-  15 seconds it goes out unchanged. The platform's notification model
-  is subscription, then delivery, with nothing deciding in between.
+- Extension `smart_notifications` (no settings). With it on, the
+  notification of an event that reports more than motion is held
+  until the assistant's model has decided to send it, combine it with
+  others or not send it; with no decision in 15 seconds it goes out
+  unchanged. The platform's notification model is subscription, then
+  delivery, with nothing deciding in between.
+- What is and is not sent to the provider for this: the event, its
+  snapshot and the recent events that are more than motion, for every
+  event type except `motion`, `camera_online` and `camera_offline`,
+  and never for an event the assistant made itself (source `ai`).
+  Notifications for those three types are not held and not shown to
+  the model; they go out exactly as with the extension off, and the
+  decision log has a `passed` row for each with no `model`.
+  `bookmark` and `talk` events, which a person made in the client,
+  are not sent to the provider either: their notifications go out as
+  usual and they are not in the decision log.
+- A repeat (the same event type on the same camera less than 3
+  minutes after the last one, at most 10 minutes after the one the
+  model decided about) is not sent to the provider either. It follows
+  that decision: `suppress`, or `group` joined to that notification.
+  A `doorbell` event is never a repeat. Both times are constants.
+  The wire shape did not change: a `SmartDecision` without `model`
+  is one the model was not asked about.
 - `SmartDecision` and `SmartDecisionList`
   (`internal/defs/smart_notifications.go`) and
   `GET /v1/ai/notification-decisions` under `case.read`. No canonical
@@ -1263,6 +1292,9 @@ All additive and recorder-local; see ADR 0001 decision 11.
 - New audit actions `ai.notification.suppressed`, `.grouped`, `.sent`
   and `.passed`, on resource kinds `event` and `smart_notification`;
   AI actor id `notifications:<model>`, acting on behalf of `auto`.
+  The entry of a repeat has the actor id `notifications` (no model)
+  and the attribute `repeat_of`, the id of the event it followed. An
+  event not shown to the model by rule writes no audit entry.
 - Tables `smart_notifications` and `smart_notification_decisions`
   (migration 0036).
 
@@ -1324,7 +1356,7 @@ All additive and recorder-local; see ADR 0001 decisions 10 and 14.
 
 ### D34. Footage notes: `/v1/footage/search`, `retention_keep_interesting`
 
-All additive and recorder-local; see ADR 0001 decision 15.
+All additive and recorder-local; see ADR 0001 decisions 15 and 16.
 
 - `FootageMatch`, `FootageCount`, `FootageMoment` and
   `FootageSearchResult` (`internal/defs/footage.go`) and the route
@@ -1355,6 +1387,15 @@ All additive and recorder-local; see ADR 0001 decision 15.
   `frames.accessed` by the same actor with source
   `ai_footage_description`. The actions are the existing ones (D22,
   D28).
+- What is and is not sent to the provider for descriptions: up to six
+  frames of a segment classed `interesting` because local detection
+  followed a moving person, vehicle or animal in it, or because an
+  event other than `motion`, `camera_online` and `camera_offline`
+  fell in it. Footage classed `motion`, `quiet` or `unknown` is never
+  sent, and neither is a segment that is interesting only because the
+  assistant spoke in it. Such a record has `description_state`
+  `none`. The classes and retention are unchanged by this; search
+  still returns motion-only footage, without a description.
 - A new assistant tool that reads, `search_footage`, under
   `recording.playback`. It runs the same query as the route. What it
   hands the model is not the wire shape: times are in the recorder's

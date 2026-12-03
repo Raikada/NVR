@@ -274,11 +274,18 @@ columns are migration 0035.
 - **One setting**: `notify` (default on), whether a notification is
   sent when a case is opened. Everything else is fixed in the code:
   - the event kinds that count are person, vehicle, doorbell,
-    line_cross and tamper, on every camera, at every hour;
+    line_cross and tamper, on every camera, at every hour. Plain
+    motion never starts an incident, and neither does an event the
+    assistant made itself (decision 16);
   - events within 120 seconds of the first one are one incident, so a
     person crossing three cameras is triaged once;
+  - a camera that keeps reporting the same kind of event starts one
+    incident, not one per event: for up to ten minutes its repeats
+    can join an incident that is being collected but cannot start one
+    (decision 16). A doorbell press is never treated as a repeat;
   - anomalies found in the audit log (checked every 15 minutes) are
-    incidents too;
+    incidents too, except "a camera went offline", which is built
+    from nothing but camera-offline events (decision 16);
   - a score of 70 or more out of 100 starts an investigation;
   - a case nobody reviews is closed after 14 days. This, and the
     pruning of the incident log, go on while the card is switched
@@ -306,7 +313,12 @@ columns are migration 0035.
   writes the summary. At most two run at once, each for at most ten
   minutes. An incident that overlaps an automatic case still waiting
   for review, on a shared camera, is added to that case instead of
-  opening another. If the investigation stops early (time or steps),
+  opening another. A second incident of the same kind on the same
+  camera can only follow after three quiet minutes, or ten minutes
+  after the first event (decision 16); sooner than that the event is
+  a repeat and starts no incident. An incident of another kind, from
+  another camera, or a doorbell press can follow at once. If the
+  investigation stops early (time or steps),
   the case is kept with a note saying so.
 - **Nothing in it waits on a slow step.** One case is worked on by one
   investigator at a time. An incident that belongs with a case under
@@ -557,14 +569,23 @@ The code is `internal/api/smart_notifications*.go`,
 0036.
 
 - **Off**, event notifications work exactly as before, byte for byte.
-- **On**, an event that matches a subscription has its ordinary
-  notifications stored `held`, and the assistant's model (same
-  connection, model and effort as the assistant) is asked at once,
-  one event at a time: the event, its snapshot (waited for up to 2
-  seconds), the events of the last five minutes on all cameras, the
+- **On**, an event that matches a subscription and reports more than
+  motion (decision 16) has its ordinary notifications stored `held`,
+  and the assistant's model (same connection, model and effort as
+  the assistant) is asked at once, one event at a time: the event,
+  its snapshot (waited for up to 2 seconds), the events of the last
+  five minutes on all cameras that are more than motion, the
   notifications sent or waiting in the last ten, and what it recently
   chose not to send. Results of the recorder's own detection models
   are passed too once they exist; nothing fills them yet.
+- **Plain motion, and a camera going offline or coming back, are not
+  shown to it.** Their notifications are stored and sent exactly as
+  with smart notifications off: not held, not delayed, and nothing
+  in this feature can suppress them (decision 16).
+- **A repeat is not put to it again.** The same kind of event on the
+  same camera within three minutes of the last one follows the
+  decision the model already made, for up to ten minutes from the
+  first (decision 16).
 - **The answer** is structured: `action` (`send_now`, `group`,
   `suppress`), `urgency` (`low`, `normal`, `high`), `title`,
   `summary`, `reason` and the id of the notification the event
@@ -589,8 +610,10 @@ The code is `internal/api/smart_notifications*.go`,
   the same way: the ordinary notifications go out unchanged. An alert
   can be late; it is never lost because of the assistant. The model
   is also told to send when in doubt.
-- **A doorbell has no special case.** The model is told a press is
-  always urgent and sent now, and fail-open covers the rest.
+- **A doorbell press is always put to the model.** It is never
+  treated as a repeat (decision 16). Beyond that it has no special
+  case: the model is told a press is always urgent and sent now, and
+  fail-open covers the rest.
 - **What is sent** is one message per target, to every target whose
   subscription matched any event in it: webhook schema
   `raikada.notification.v1`, event name `notification.smart`, with
@@ -601,10 +624,15 @@ The code is `internal/api/smart_notifications*.go`,
   at a time: it is told to look first and to act only if that helps
   now. What it did is kept with the decision.
 - **Every decision is kept** for 90 days, including the ones that
-  fell through to an ordinary notification (`passed`), and read with
-  `GET /v1/ai/notification-decisions` (`case.read`); the client shows
-  it beside the incident log. Audit: `ai.notification.suppressed`,
-  `.grouped`, `.sent`, `.passed`, actor `notifications:<model>`.
+  fell through to an ordinary notification (`passed`), the ones the
+  model was not shown by rule (also `passed`, with the reason) and
+  repeats, and read with `GET /v1/ai/notification-decisions`
+  (`case.read`); the client shows it beside the incident log. A row
+  with no model is one the model was not asked about. Audit:
+  `ai.notification.suppressed`, `.grouped`, `.sent`, `.passed`, actor
+  `notifications:<model>`. A repeat's entry has the actor
+  `notifications` with no model and the attribute `repeat_of`; an
+  event not shown by rule writes no audit entry (decision 16).
 - **Separate from auto investigations.** That keeps its own 120
   second grouping for building cases; when a notification goes out
   does not depend on it, and a case notification is not filtered.
@@ -1163,12 +1191,19 @@ shows. The audit rule "retention changed shortly before footage was
 removed" counts switching this on as a retention change and
 `storage.tier_cleanup` as a removal.
 
-**Descriptions.** A segment that had activity (movement, a moving
-object, or any event other than online/offline) and ended within the
-last day waits for a description. While the AI assistant is on, the
-recorder has the assistant's model look at up to six frames of it,
-taken at its moments, and write two to four sentences about what they
-show (`internal/api/footage_describe.go`). The owner asked for as few
+**Descriptions.** A segment waits for a description when its class is
+`interesting`, because local detection followed a moving person,
+vehicle or animal in it or because an event that is more than motion
+fell in it, and it ended within the last day. A segment in which
+something only moved, or nothing happened, or that was not watched
+enough to say (`motion`, `quiet`, `unknown`), is never described and
+never sent; nor is one that is interesting only because the assistant
+spoke in it (decision 16; at first every segment that had any
+activity was described). While the AI assistant is on, the recorder
+has the assistant's model look at up to six frames of such a segment,
+taken at its moments (those of a person, vehicle, doorbell and the
+like before those of plain motion), and write two to four sentences
+about what they show (`internal/api/footage_describe.go`). The owner asked for as few
 settings as possible, so this has no switch and no card of its own:
 it runs whenever the assistant is on, and it stops when the assistant
 is switched off. The frames are sent to the provider the owner
@@ -1193,7 +1228,9 @@ a model and a model's mistake cannot delete footage.
 a "Footage" tab on the client's Search screen, and an assistant tool
 `search_footage` all read the same query: time range, cameras, kinds
 (person, vehicle, animal, motion or an event type), least movement,
-and words. Only segments that had activity are results. The
+and words. Only segments that had activity (movement, a moving
+object or an event) are results, described or not; decision 16 did
+not change search. The
 assistant's instructions now tell it to use this to find the time
 before it decodes frames.
 
@@ -1209,8 +1246,9 @@ vector index and no new dependency; and a result can show the
 sentence that matched, which a person can check. What a person types
 reaches the search only as quoted words, so search syntax in it does
 nothing. The cost is that footage is found by words only once it has
-been described, which needs the assistant on; kinds, events and
-movement are searchable without it.
+been described, which needs the assistant on and, since decision 16,
+more than motion in the footage; kinds, events and movement are
+searchable without it.
 
 **No new dependency.** No Go module and no npm package was added.
 FTS5 is compiled into the SQLite driver the recorder already uses;
@@ -1308,6 +1346,224 @@ nothing happening, the record is `done` with an empty description.
 - **Hooking the recorder's segment-complete callback.** Listing the
   disk finds closed files too, also after a crash.
 
+### 16. Only more than motion goes to the assistant; repeats are debounced (owner, 2026-12-03)
+
+The owner asked for it:
+
+> "We should only elevate footage to the assistant if it's flagged as
+> something more than motion to the camera and we should debounce the
+> events by a certain amount of time so cameras that issue hundreds of
+> motion events for bugs and shadows don't bother the AI assistant"
+
+This replaces "watches every event" in the spec, "every event that
+would send a notification" in decision 11 and "a segment that had
+activity is described" in decision 15.
+
+**Where the recorder calls a provider without being asked.** These
+are all of them, found by following every caller of `runAIStructured`
+and `runAITask`. A person's chat is not in scope: a person can still
+ask the assistant about motion.
+
+| # | Call | What was sent before | Now |
+|---|---|---|---|
+| 1 | Footage description (`footage_describe.go`, task `footage`) | up to six frames of every final segment that had any activity, including class `unknown` and `motion` | only elevated footage |
+| 2 | Triage (`auto_triage.go`, task `triage`) | every 120 second window with a person, vehicle, doorbell, line_cross or tamper event, and every audit anomaly, one of which is "a camera went offline" | the rule, then the debounce; the camera-offline anomaly is no longer triaged |
+| 3 | Investigation (`auto_investigate.go`, task `investigation`) | only incidents triage scored 70 or more | unchanged: it only follows 2 |
+| 4 | Smart notification decision (`smart_notifications.go`, task `notifications`) | every event with a matching subscription except bookmark and talk, motion included | the rule, then the debounce |
+| 5 | Guard turn after an urgent notification (`smart_notifications.go`) | only after the model decided `send_now` and `high` | unchanged: it only follows 4, and a repeat never starts one |
+
+Nothing else calls a provider on the recorder's own initiative. The
+connection check and the model list are a person's act on the
+Extensions page, and speech is made on the recorder.
+
+**The rule.** One small package, `internal/elevate`, holds it, and
+every call in the table uses it; none restates it.
+
+- An **event** is more than motion when its type is anything but
+  `motion`, `camera_online` and `camera_offline`, and the assistant
+  did not make it itself (source `ai`; today that is what it said
+  through a camera). The second half is there so the assistant cannot
+  set itself off. This is the test retention already used for
+  "interesting" (`store.FootageEventInteresting`) with the source
+  check added; `store.CountElevatedEvents` is the same rule in SQL,
+  and a test holds the two together.
+- A **segment** is elevated when its class is `interesting` and that
+  is so because local detection followed a moving person, vehicle or
+  animal in it, or because an event that passes the rule fell in it.
+  Class `motion`, `quiet` and `unknown` are never elevated. A segment
+  that is interesting only because the assistant spoke in it is not
+  elevated.
+
+The rule is a ceiling. A call may be narrower: auto investigations
+keeps its fixed list of five kinds (decision 8) and also requires the
+rule, and smart notifications still never holds a `bookmark` or a
+`talk`, which a person made in the client.
+
+Retention classes do not change in any case. A segment the assistant
+spoke in is still `interesting` and kept as long; it is only not
+sent.
+
+**The debounce.** `internal/elevate/debounce.go`. An *occurrence* is
+one thing going on at one camera: an event the assistant was asked
+about (the leader) and the repeats that follow it. The key is the
+camera and the event type. An event is a repeat when it arrives less
+than `Quiet` after the last event of the occurrence and less than
+`Longest` after its first. Times are the recorder's clock, never a
+camera's. Two fixed constants:
+
+- **`Quiet` = 3 minutes.** It bridges the pauses of someone who is
+  still there. Cameras re-arm 30 to 60 seconds after an event, and
+  local detection raises a new event when a person who stood still
+  for a minute moves again, or when its tracker loses and finds them.
+  A person at the door for five minutes, setting the camera off again
+  and again, is one occurrence and one call. A new visit four or ten
+  minutes later is more than three minutes after the last event, so
+  it is a new occurrence and is looked at afresh.
+- **`Longest` = 10 minutes.** It caps an occurrence. A camera that
+  never stops is looked at again every ten minutes: six calls an hour
+  per camera and kind in place of one per event. Someone still there
+  after ten minutes gets a second look. Without the cap, one decision
+  "not worth sending" could mute a camera for as long as it keeps
+  firing.
+
+What this costs, plainly: inside one occurrence a different visitor
+of the same kind at the same camera is not looked at separately. A
+shorter quiet period costs more calls; a longer one hides more. The
+cap bounds it.
+
+**A doorbell press is never debounced.** A person pressed it and is
+waiting. Because the key includes the type, a press is not swallowed
+by an occurrence of another kind (a person event a moment before);
+and because doorbell is exempt, it is not swallowed by an earlier
+press either. Two presses are two calls.
+
+**What changes at each call.**
+
+- *Footage descriptions* use the rule and are not debounced: one call
+  per elevated segment is already one per stretch of time. The
+  describer checks the rule again before it reads any frame; a record
+  that does not pass is marked as not to be described, with no frame
+  read, no provider call and no entry in the viewing log. That check
+  runs whether the assistant is on or off, and it is what clears the
+  records the version before had already queued (200 at most). The
+  six frames go to the moments of a person, vehicle, doorbell and the
+  like when there are any, before the moments of plain motion.
+- *Auto investigations.* The test is the fixed list of five kinds
+  and the rule (`autoKeeps`), so a person event with source `ai`
+  would not count either. A repeat that arrives while an incident is
+  being collected joins it, as context for the one triage call that
+  incident already costs. A repeat that would start a new incident
+  is dropped: no incident, no triage, no investigation. The event
+  itself stays in the events table. An event already in a stored
+  incident still counts towards its occurrence, so after a restart
+  its repeats are not triaged as new. Nothing is debounced while the
+  assistant is off, and the occurrences belong to one run of the
+  card: switching it off and on forgets them.
+- *Smart notifications.* The dispatcher holds only events that pass
+  the rule. An event that does not pass, with a matching
+  subscription, is stored and sent exactly as with smart
+  notifications off (the same bytes, at the same time), and the
+  decision log gets a `passed` row with no model and the reason
+  "Sent as usual: motion and camera online or offline events are not
+  shown to the assistant." No audit entry is written for it: the
+  assistant did nothing and the notification went as subscribed. The
+  worker checks the rule a second time, so an event offered to it
+  some other way still cannot reach the provider. A repeat follows
+  the leader's decision without a call, a snapshot read or a viewing
+  log entry: if the leader was suppressed, the repeat is suppressed;
+  if the leader was sent or is waiting, the repeat joins that
+  notification, which keeps its own title, summary, urgency and
+  model. If the notification has already gone out, nothing more is
+  sent, except to a target the first message never reached. The
+  repeat's row in the decision log has no model, no title and no
+  summary, the urgency of the decision it follows, and a reason that
+  names the leader's kind and time ("A repeat of the Person event at
+  14:02:11 on this camera; it joins that notification and the
+  assistant was not asked again."); its audit entry
+  (`ai.notification.suppressed` or `.grouped`) has the actor
+  `notifications` with no model and the attribute `repeat_of`, the
+  leader's event id. A repeat never starts a guard turn. Only a
+  decision the model made starts an occurrence: when the leader fell
+  through to the ordinary notification (the model failed, was late or
+  refused), the next event asks again. A repeat is checked before the
+  "waited too long" test, because joining needs no model time and a
+  repeat of something the model chose not to send must not go out
+  only because it queued. When the leader's decision or its
+  notification can no longer be found, the repeat is put to the model
+  like any other event. When the repeat's own held notifications had
+  already gone out at the 15 second limit, its row is `passed`.
+  The text the model gets changed to match: "Recent events" lists
+  only events that pass the rule (read in pages of 500, four at most,
+  so a flood of motion cannot push the last 30 elevated events out),
+  and "Not sent" lists only what the model itself suppressed, not the
+  repeats that followed.
+- *The prompts* say what the model is and is not shown. The triage
+  prompt no longer lists a camera going offline among the audit
+  anomalies and no longer tells the model how to treat plain motion;
+  both it and the notification prompt say that a camera's repeats
+  are shown once, so the model judges what is going on and not only
+  the first event. The three cards on the Extensions page say the
+  same in their summaries.
+
+**Fail safe.** A notification the owner subscribed to goes out unless
+a decision of the model, or a repeat following one inside its
+occurrence, says not to. Every failure still ends in the ordinary
+notification, and the 15 second release of decision 11 is untouched.
+Notifications for plain motion and for online and offline can no
+longer be suppressed or delayed by this feature at all. The
+occurrences are kept in memory: a restart, or switching the card off
+and on, forgets them, so the next event asks the model. That is one
+extra call and never one fewer notification.
+
+**The camera-offline anomaly is no longer triaged. The owner can
+reverse this.** The audit analysis reports "a camera went offline",
+and auto investigations used to triage every audit anomaly. That
+anomaly is built from nothing but camera-offline events, which the
+rule never elevates, and a camera that drops in and out would
+otherwise be triaged every 15 minutes. So the triage of it is
+skipped (`checkAnomalies`). The anomaly still appears in the audit
+analysis a person or the assistant's chat reads; only the unasked
+call goes. The other audit anomalies (sign-ins, bursts of failures,
+a retention change before footage was removed) are not camera
+activity and are triaged as before. The owner did not ask for this
+in so many words; it follows from his rule, and it is one condition
+to take out again.
+
+**No settings, no migration.** The kinds, the three minutes and the
+ten minutes are constants in one file. No table, column, index,
+endpoint or wire field was added; a `SmartDecision` without `model`
+already meant "the assistant was not asked", and now also covers
+"not shown by rule" and "a repeat". No Go module and no npm package
+was added.
+
+#### Deliberately left out
+
+- **A setting** for the kinds, the quiet period or the cap, and any
+  per-camera override. The owner wants the fewest settings.
+- **Stored debounce state.** Memory is enough: losing it costs one
+  extra call after a restart and can never lose a notification.
+- **A debounce in the dispatcher.** A burst larger than the worker's
+  queue (64) while the leader's call is still running goes out as
+  ordinary notifications, as before. Elevated kinds do not arrive at
+  that rate; local detection raises one event per camera and kind
+  per 10 seconds.
+- **A "repeated N times for M minutes" line** in the triage or
+  decision text. The decision text already lists the recent elevated
+  events.
+- **Collapsing ordinary motion notifications.** With a motion
+  subscription the owner gets what he subscribed to, exactly as with
+  smart notifications off. Subscriptions already have severity and
+  quiet-hours filters.
+- **Any change to the investigation step, the guard tools, a
+  person's chat, or search.** The investigation of an elevated
+  incident may look at whatever a guard would.
+- **A debounce or a smaller model for descriptions.**
+- **Animal and package events starting an incident.** The shared
+  rule allows them; the owner's fixed list for incidents does not,
+  and widening it would send more, not less.
+- `internal/stream`, `internal/recorder`, `internal/recordstore`,
+  retention and the class rules are untouched.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is
@@ -1324,10 +1580,12 @@ nothing happening, the record is `done` with an empty description.
   tools for are sent to that provider. The Extensions page says so
   under the connection list. Nothing is sent while the extension is
   off.
-- While the AI assistant is on, frames of recorded footage that had
-  activity are sent to the provider without anyone asking a question,
-  so that footage can be searched by words (decision 15). Switching
-  the assistant off stops it.
+- While the AI assistant is on, frames of recorded footage in which a
+  person, a vehicle or an animal was seen, or a camera reported more
+  than motion, are sent to the provider without anyone asking a
+  question, so that footage can be searched by words (decisions 15
+  and 16). Footage in which something only moved, or nothing
+  happened, is never sent. Switching the assistant off stops it.
 - With "Keep interesting footage longer" on, footage where local
   detection saw nothing is removed before its policy's retention is
   up. What detection missed is treated as nothing: a person it did
@@ -1339,12 +1597,27 @@ nothing happening, the record is `done` with an empty description.
   there (decision 9).
 - With auto investigations on, the recorder calls the provider without
   anyone asking: once for every incident, and at length for those
-  that score 70 or more. A busy camera means many triage calls.
+  that score 70 or more. A camera that keeps reporting the same kind
+  of event starts an incident, and so a triage call, every ten
+  minutes at most for that kind, not one per event (decision 16).
 - With smart notifications on, the assistant's own model (not the
-  small triage model) is called once for every event that matches a
-  notification subscription, with its snapshot. A notification is
-  delayed by the time that call takes, 15 seconds at most, and by up
-  to 60 more when the model chooses to hold it.
+  small triage model) is called, with the snapshot, for an event that
+  matches a notification subscription and reports more than motion,
+  unless it repeats one already decided (decision 16). Such a
+  notification is delayed by the time that call takes, 15 seconds at
+  most, and by up to 60 more when the model chooses to hold it. A
+  notification for plain motion, or for a camera going offline or
+  coming back, is not delayed at all.
+- Inside one occurrence (the same kind of event on the same camera,
+  each within three minutes of the last, ten minutes at most) the
+  assistant is asked once. A different visitor of the same kind at
+  the same camera inside it is not looked at separately: the repeat
+  joins the first notification, or is not sent if the first was
+  suppressed (decision 16).
+- A camera that drops off the network and comes back no longer starts
+  a triage on its own. The audit analysis still lists it for a person
+  or the assistant's chat to read (decision 16; the owner can
+  reverse this).
 - The assistant can now do things in the world without anyone asking:
   turn a camera, switch a light, sound a siren. Each is short, undone
   by the recorder, and in the audit log; none can be switched off by

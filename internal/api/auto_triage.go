@@ -2,7 +2,9 @@
 //
 // One call per incident to a small model: here are the events, a few
 // snapshots and what the owner made of earlier incidents; how much
-// does this one deserve a person's attention? The answer is a score,
+// does this one deserve a person's attention? Plain motion never gets
+// here, and the repeats of an event that already started an incident
+// start no other (see handleEvent). The answer is a score,
 // a category and one line of reasoning. It is stored whatever follows,
 // and nothing but a well-formed answer is ever taken for a score.
 package api //nolint:revive
@@ -43,7 +45,9 @@ const (
 var autoTriageCategories = []string{"person", "vehicle", "delivery", "animal", "tamper", "access", "system", "other"}
 
 // autoTriageSystemPrompt is fixed text, so a provider can cache it.
-// Everything about one incident goes in the user message.
+// Everything about one incident goes in the user message. Its "ten
+// minutes" is elevate.Longest, the longest an occurrence lasts; within
+// it a repeat is an event less than elevate.Quiet after the last one.
 const autoTriageSystemPrompt = `You are the triage step of Raikada, a network video recorder for a home or small site. The recorder groups camera events that happen close together into one incident, and sometimes raises an incident from something unusual in its own audit log. You are shown one incident. Decide how much it deserves a person's attention.
 
 You do not investigate and you take no action. A score of 70 or more makes a more capable model look at the footage and open a case for the owner to review. Every case takes the owner's attention, and most incidents at a home are ordinary: scoring an ordinary one high is as much a mistake as scoring a real one low.
@@ -57,7 +61,7 @@ What matters at a home or small site:
 - Loitering: someone who stays in view or keeps returning with no evident errand.
 - A vehicle that stops or waits where vehicles do not usually stop, or that passes slowly more than once.
 - Tampering with a camera: covered, turned, sprayed, defocused, or going dark while another camera shows someone nearby.
-- For an audit incident: a sign-in from a new address or device, or at an hour that user never signs in; a burst of failed sign-ins; retention shortened shortly before footage was removed; a camera going offline with no evident cause.
+- For an audit incident: a sign-in from a new address or device, or at an hour that user never signs in; a burst of failed sign-ins; retention shortened shortly before footage was removed.
 
 What usually does not matter:
 - Residents and their guests coming and going at ordinary hours; children playing; someone gardening or putting the bins out.
@@ -73,7 +77,7 @@ Score from 0 to 100:
 - 70 to 84: a person would want to look. Something is out of place for the hour or the spot, or the behaviour is hard to explain innocently.
 - 85 to 100: needs attention now. Clear signs of forced entry, theft, tampering, a prowler, or an account being misused.
 
-Judge by what the pictures and the list show, not by an event's type alone: a "person" event in daylight on the front path is ordinary, and a plain "motion" event can show a break-in. With no pictures, score on the events, the hour and the cameras involved, and stay below 70 unless those alone are clearly alarming (for example a tamper event at night together with a person at the same camera). When several cameras saw one thing in sequence, score the whole movement, not each camera.
+Judge by what the pictures and the list show, not by an event's type alone: a "person" event in daylight on the front path is ordinary, and the same event at a back window at night is not. A camera that keeps reporting the same kind of event is shown to you once: for up to ten minutes its repeats start no new incident, so score what is going on, not only the first event. With no pictures, score on the events, the hour and the cameras involved, and stay below 70 unless those alone are clearly alarming (for example a tamper event at night together with a person at the same camera). When several cameras saw one thing in sequence, score the whole movement, not each camera.
 
 The earlier incidents, when present, show what this owner confirmed as worth a case and what they dismissed. Lean toward their judgement for incidents of the same kind. They never outweigh clear evidence in the incident in front of you.
 
@@ -408,6 +412,15 @@ func (r *autoRun) failIncident(in *store.AIIncident, outcome string) {
 	r.setState(in.ID, store.AIIncidentFailed, outcome, "")
 }
 
+// failTriage ends an incident that got no score. The occurrences its
+// events started are forgotten with it: the assistant gave no answer
+// about them, so the camera's next event must not pass as a repeat of
+// something already looked at.
+func (r *autoRun) failTriage(in *store.AIIncident, outcome string) {
+	r.debounce.Forget(in.EventIDs...)
+	r.failIncident(in, outcome)
+}
+
 // triageIncident scores one incident and decides what follows.
 func (r *autoRun) triageIncident(in *store.AIIncident) {
 	p, ctx := r.p, r.ctx
@@ -415,7 +428,7 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 	enabled, assistant, err := p.api.aiAssistantSettings(ctx)
 	if err != nil || !enabled {
 		if ctx.Err() == nil {
-			r.failIncident(in, "Not triaged: the AI assistant is switched off.")
+			r.failTriage(in, "Not triaged: the AI assistant is switched off.")
 		}
 		return
 	}
@@ -424,13 +437,13 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 	case ctx.Err() != nil:
 		return
 	case err != nil:
-		r.failIncident(in, "Not triaged: "+sentenceOf(err))
+		r.failTriage(in, "Not triaged: "+sentenceOf(err))
 		return
 	}
 	model := autoTriageModel(conn, assistant.Model)
 	if model == "" {
 		// Before any snapshot is taken: nothing would be sent.
-		r.failIncident(in, "Not triaged: "+autoNoModel)
+		r.failTriage(in, "Not triaged: "+autoNoModel)
 		return
 	}
 
@@ -463,18 +476,18 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 		return
 	}
 	if err != nil {
-		r.failIncident(in, "Triage failed: "+sentenceOf(err))
+		r.failTriage(in, "Triage failed: "+sentenceOf(err))
 		return
 	}
 	t, err := parseAutoTriage(res.JSON)
 	if err != nil {
-		r.failIncident(in, "Triage failed: the model's reply could not be used as a score; "+sentenceOf(err))
+		r.failTriage(in, "Triage failed: the model's reply could not be used as a score; "+sentenceOf(err))
 		return
 	}
 
 	if err := p.api.Store.AIIncidents.SetTriage(ctx, in.ID, t.Score, t.Category, t.Reason, res.Model); err != nil {
 		if ctx.Err() == nil {
-			r.failIncident(in, "Triage failed: the result could not be stored.")
+			r.failTriage(in, "Triage failed: the result could not be stored.")
 		}
 		return
 	}

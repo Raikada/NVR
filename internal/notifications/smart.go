@@ -20,10 +20,13 @@ import (
 
 // Smart notifications, the dispatcher's side.
 //
-// With the switch on, an event's ordinary notifications are stored
-// held and the event is offered to the assistant (the SmartGate),
-// which decides: send now, hold briefly so related events go out as
-// one message, or do not send. This file holds what must work without
+// With the switch on, the ordinary notifications of an event that
+// reports more than motion (elevate.Event) are stored held and the
+// event is offered to the assistant (the SmartGate), which decides:
+// send now, hold briefly so related events go out as one message, or
+// do not send. Plain motion and a camera going offline or coming back
+// are never held or offered: their notifications go out as subscribed
+// and the triage log notes it (SmartPassedNotElevated). This file holds what must work without
 // the assistant: releasing held rows whose time has come, sending a
 // combined notification when it is due, and delivering it. All of it
 // reads the database, so it also puts right what a restart interrupted.
@@ -31,6 +34,10 @@ import (
 // SmartMaxWait is how long an event's notifications wait for the
 // assistant. After that they go out as ordinary notifications.
 const SmartMaxWait = 15 * time.Second
+
+// SmartPassedNotElevated is why an event with a subscription went out
+// without the assistant seeing it.
+const SmartPassedNotElevated = "Sent as usual: motion and camera online or offline events are not shown to the assistant."
 
 const (
 	// SmartPayloadSchema is the schema string of a combined notification.

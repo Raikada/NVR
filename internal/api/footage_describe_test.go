@@ -103,6 +103,32 @@ func (e *footageDescribeEnv) waiting(t *testing.T) *store.FootageSegment {
 	return footageSeed(t, e.api.Store, seg, "")
 }
 
+// event stores an event at the test camera, made by source.
+func (e *footageDescribeEnv) event(t *testing.T, typeID, source string, at time.Time) {
+	t.Helper()
+	require.NoError(t, e.api.Store.Events.Insert(context.Background(), &store.Event{
+		ID: fmt.Sprintf("ev-%s-%s-%d", typeID, source, at.UnixNano()), CameraID: e.cam, TypeID: typeID,
+		Source: source, OccurredAt: at, ExpiresAt: at.Add(30 * 24 * time.Hour),
+	}))
+}
+
+// requireNothingSent checks that no provider was asked, no picture was
+// handed over and nothing is in the viewing log or the audit log in
+// the assistant's name.
+func (e *footageDescribeEnv) requireNothingSent(t *testing.T) {
+	t.Helper()
+	require.Zero(t, e.provider.steps, "the provider was called")
+	require.Empty(t, e.provider.images, "pictures were handed to the provider")
+	require.Empty(t, e.provider.users)
+	acts := auditActions(t)
+	for _, entry := range acts[auditActionAISessionStarted] {
+		require.NotEqual(t, aiTaskFootage, entry.Attributes["task"], "a description was started")
+	}
+	for _, entry := range acts[auditActionFramesAccessed] {
+		require.NotEqual(t, defs.AuditActorKindAI, entry.ActorKind, "frames were logged as viewed")
+	}
+}
+
 func (e *footageDescribeEnv) record(t *testing.T) *store.FootageSegment {
 	t.Helper()
 	got, err := e.api.Store.Footage.GetByPath(context.Background(), e.path)
@@ -244,12 +270,14 @@ func TestFootageDescriptionNothingSeenAndLongText(t *testing.T) {
 	require.Empty(t, got.Description)
 	require.Empty(t, env.search(t, url.Values{"q": {"drive"}}).Items)
 
-	// An empty description is the same.
+	// An empty description is the same. This record is elevated by a
+	// person event in the events table, not by anything detection saw.
+	env.event(t, "person", "camera", env.at(2))
 	other := filepath.Join(env.dir, "cam1", "2026-12-01_14-00-00-000001.mp4")
 	second := store.FootageSegment{
 		CameraID: env.cam, Path: other, StartedAt: env.at(1), EndedAt: env.at(4), Final: true,
 		Kinds: []string{"motion"}, Moments: []store.FootageMoment{{At: env.at(2), What: "motion"}},
-		Class: store.FootageMotion, DescState: store.FootageDescWanted,
+		Class: store.FootageInteresting, DescState: store.FootageDescWanted,
 	}
 	footageSeed(t, env.api.Store, second, "")
 	env.reply(footageReply("   ", false))
@@ -330,10 +358,12 @@ func TestFootageDescriptionGivesUpAfterThreeFailures(t *testing.T) {
 	// A reply that is not the object asked for counts as a failure too.
 	useProvider(t, env.provider)
 	other := filepath.Join(env.dir, "cam1", "2026-12-01_14-00-00-000001.mp4")
+	env.event(t, "line_cross", "camera", env.at(2))
 	footageSeed(t, env.api.Store, store.FootageSegment{
 		CameraID: env.cam, Path: other, StartedAt: env.at(1), EndedAt: env.at(4), Final: true,
-		Kinds: []string{"motion"}, Moments: []store.FootageMoment{{At: env.at(2), What: "motion"}},
-		Class: store.FootageMotion, DescState: store.FootageDescWanted,
+		Events: []store.FootageCount{{Label: "line_cross", Count: 1}},
+		Kinds:  []string{"line_cross"}, Moments: []store.FootageMoment{{At: env.at(2), What: "line_cross"}},
+		Class: store.FootageInteresting, DescState: store.FootageDescWanted,
 	}, "")
 	env.reply(ai.Turn{Text: "A person walks by.", Stop: ai.StopEnd})
 	require.Equal(t, footageTestBackoff, env.d.step(ctx))
@@ -423,7 +453,8 @@ func TestFootageDescriptionSkipsFootageThatIsGone(t *testing.T) {
 	gone := store.FootageSegment{
 		CameraID: "no-such-camera", Path: "/recordings/gone/2026-12-01_09-00-00-000000.mp4",
 		StartedAt: env.at(-3600), EndedAt: env.at(-1800), Final: true,
-		Kinds: []string{"person"}, Moments: []store.FootageMoment{{At: env.at(-3000), What: "person"}},
+		Objects: []store.FootageCount{{Label: "person", Kind: "person", Count: 1}},
+		Kinds:   []string{"person"}, Moments: []store.FootageMoment{{At: env.at(-3000), What: "person"}},
 		Class: store.FootageInteresting, DescState: store.FootageDescWanted,
 	}
 	footageSeed(t, env.api.Store, gone, "")
@@ -448,7 +479,8 @@ func TestFootageDescriptionBacklogIsBounded(t *testing.T) {
 		paths = append(paths, p)
 		footageSeed(t, env.api.Store, store.FootageSegment{
 			CameraID: env.cam, Path: p, StartedAt: start, EndedAt: start.Add(time.Hour), Final: true,
-			Kinds: []string{"person"}, Class: store.FootageInteresting, DescState: store.FootageDescWanted,
+			Objects: []store.FootageCount{{Label: "person", Kind: "person", Count: 1}},
+			Kinds:   []string{"person"}, Class: store.FootageInteresting, DescState: store.FootageDescWanted,
 		}, "")
 	}
 
@@ -543,6 +575,248 @@ func TestStartFootageDescriptionsStopWaitsForTheLoop(t *testing.T) {
 	next()
 }
 
+// notElevated are records as v1.17.2 queued them and as nothing queues
+// them any more: each is of the real recorded segment, so a description
+// of it would work if it were tried.
+func (e *footageDescribeEnv) notElevated() map[string]store.FootageSegment {
+	base := store.FootageSegment{
+		CameraID: e.cam, Path: e.path, StartedAt: e.start, EndedAt: e.at(5), Final: true,
+		DescState: store.FootageDescWanted,
+	}
+	motion := base
+	motion.WatchedPct, motion.MotionPct, motion.ActiveMinutes = 100, 40, 1
+	motion.Events = []store.FootageCount{{Label: "motion", Count: 3}}
+	motion.Kinds = []string{"motion"}
+	motion.Moments = []store.FootageMoment{{At: e.at(1), What: "motion"}, {At: e.at(3), What: "motion"}}
+	motion.Class = store.FootageMotion
+
+	// Too little of it was watched to say; detection did see a person.
+	unknown := motion
+	unknown.WatchedPct = 50
+	unknown.Objects = []store.FootageCount{{Label: "person", Kind: "person", Count: 1}}
+	unknown.Class = store.FootageUnknown
+
+	quiet := base
+	quiet.WatchedPct = 100
+	quiet.Class = store.FootageQuiet
+
+	// Interesting for retention, with nothing in the events table that
+	// is more than motion.
+	bare := base
+	bare.WatchedPct = 100
+	bare.Events = []store.FootageCount{{Label: "talk", Count: 1}}
+	bare.Kinds = []string{"talk"}
+	bare.Moments = []store.FootageMoment{{At: e.at(2), What: "talk"}}
+	bare.Class = store.FootageInteresting
+	return map[string]store.FootageSegment{"motion": motion, "unknown": unknown, "quiet": quiet, "interesting without cause": bare}
+}
+
+// A record that is not more than motion never reaches the provider: it
+// is taken out of the queue before a frame is read. That is also what
+// clears the records an earlier version queued.
+func TestFootageNotElevatedIsNeverSent(t *testing.T) {
+	for _, assistant := range []bool{true, false} {
+		for name, seg := range newFootageDescribeEnv(t).notElevated() {
+			title := name + ", assistant on"
+			if !assistant {
+				title = name + ", assistant off"
+			}
+			t.Run(title, func(t *testing.T) {
+				env := newFootageDescribeEnv(t)
+				ctx := context.Background()
+				if assistant {
+					env.assistantOn(t)
+				}
+				seg.CameraID, seg.Path, seg.StartedAt, seg.EndedAt = env.cam, env.path, env.start, env.at(5)
+				// Motion and a camera dropping out are in the events
+				// table too; they elevate nothing.
+				env.event(t, "motion", "camera", env.at(1))
+				env.event(t, "camera_offline", "recorder", env.at(2))
+				env.event(t, "camera_online", "recorder", env.at(3))
+				footageSeed(t, env.api.Store, seg, "")
+				env.reply(footageReply("Should never be asked.", false))
+
+				require.Equal(t, time.Duration(0), env.d.step(ctx), "it goes on at once")
+				got := env.record(t)
+				require.Equal(t, store.FootageDescSkipped, got.DescState)
+				require.Zero(t, got.DescAttempts)
+				require.Empty(t, got.Description)
+				require.Equal(t, seg.Class, got.Class, "the class is retention's and is not touched")
+				env.requireNothingSent(t)
+				// Where a search shows the footage at all (a quiet stretch
+				// it does not), it is not shown as waiting.
+				for _, item := range env.search(t, url.Values{"camera_id": {env.cam}}).Items {
+					require.Equal(t, "none", item.DescriptionState)
+				}
+
+				// Nothing is left waiting.
+				next := footageTestIdle
+				if !assistant {
+					next = footageTestBackoff
+				}
+				require.Equal(t, next, env.d.step(ctx))
+				env.requireNothingSent(t)
+			})
+		}
+	}
+}
+
+// What the assistant said through a camera is an event of its own
+// making. It keeps the footage for retention and is no reason to send
+// the footage back to the assistant.
+func TestFootageAssistantTalkAloneIsNotDescribed(t *testing.T) {
+	env := newFootageDescribeEnv(t)
+	ctx := context.Background()
+	env.assistantOn(t)
+	env.event(t, "talk", store.EventSourceAI, env.at(2))
+	env.event(t, "motion", "camera", env.at(3))
+	seg := env.notElevated()["interesting without cause"]
+	footageSeed(t, env.api.Store, seg, "")
+	env.reply(footageReply("Should never be asked.", false))
+
+	require.Equal(t, time.Duration(0), env.d.step(ctx))
+	require.Equal(t, store.FootageDescSkipped, env.record(t).DescState)
+	env.requireNothingSent(t)
+
+	// The same words said by a person through the client are a person's
+	// act: that footage is described.
+	env.event(t, "talk", "user", env.at(4))
+	seg.Path = filepath.Join(env.dir, "cam1", "2026-12-01_14-00-00-000001.mp4")
+	footageSeed(t, env.api.Store, seg, "")
+	env.reply(footageReply("A man at the door looks up at the camera.", false))
+	require.Equal(t, footageTestPause, env.d.step(ctx))
+	rec, err := env.api.Store.Footage.GetByPath(ctx, seg.Path)
+	require.NoError(t, err)
+	require.Equal(t, store.FootageDescDone, rec.DescState)
+	require.Equal(t, 1, env.provider.steps)
+}
+
+// An event that is more than motion elevates footage in which
+// detection followed nothing.
+func TestFootageWithAnElevatedEventIsDescribed(t *testing.T) {
+	env := newFootageDescribeEnv(t)
+	ctx := context.Background()
+	env.assistantOn(t)
+	env.event(t, "person", "camera", env.at(2))
+	footageSeed(t, env.api.Store, store.FootageSegment{
+		CameraID: env.cam, Path: env.path, StartedAt: env.start, EndedAt: env.at(5), Final: true,
+		Events: []store.FootageCount{{Label: "motion", Count: 2}, {Label: "person", Count: 1}},
+		Kinds:  []string{"motion", "person"},
+		Moments: []store.FootageMoment{
+			{At: env.at(1), What: "motion"}, {At: env.at(2), What: "person"}, {At: env.at(4), What: "motion"},
+		},
+		Class: store.FootageInteresting, DescState: store.FootageDescWanted,
+	}, "")
+	env.reply(footageReply("A man in a dark coat walks up the path at 14:00.", false))
+
+	require.Equal(t, footageTestPause, env.d.step(ctx))
+	got := env.record(t)
+	require.Equal(t, store.FootageDescDone, got.DescState)
+	require.Equal(t, "A man in a dark coat walks up the path at 14:00.", got.Description)
+	require.Equal(t, 1, env.provider.steps)
+	// The one frame is the person's moment, not the movement around it.
+	require.Len(t, env.provider.images, 1)
+	require.Len(t, env.provider.images[0], 1)
+	text := env.provider.users[0]
+	require.Contains(t, text, "Frames:\n1. 14:00:02 (person)\n")
+	require.NotContains(t, text, "\n2. ")
+	require.Contains(t, text, "Events: motion ×2, person ×1\n")
+}
+
+// When the events cannot be counted the recorder does not know whether
+// the footage may be sent, so it sends nothing and asks again later.
+func TestFootageEventCountFailureLeavesTheRecordWaiting(t *testing.T) {
+	env := newFootageDescribeEnv(t)
+	ctx := context.Background()
+	env.assistantOn(t)
+	env.event(t, "person", "camera", env.at(2))
+	footageSeed(t, env.api.Store, store.FootageSegment{
+		CameraID: env.cam, Path: env.path, StartedAt: env.start, EndedAt: env.at(5), Final: true,
+		Events: []store.FootageCount{{Label: "person", Count: 1}}, Kinds: []string{"person"},
+		Moments: []store.FootageMoment{{At: env.at(2), What: "person"}},
+		Class:   store.FootageInteresting, DescState: store.FootageDescWanted,
+	}, "")
+	env.reply(footageReply("A man walks up the path.", false))
+
+	_, err := env.api.Store.DB.ExecContext(ctx, `ALTER TABLE events RENAME TO events_away`)
+	require.NoError(t, err)
+	require.Equal(t, footageTestBackoff, env.d.step(ctx))
+	require.Equal(t, footageTestBackoff, env.d.step(ctx))
+	got := env.record(t)
+	require.Equal(t, store.FootageDescWanted, got.DescState)
+	require.Zero(t, got.DescAttempts, "it is not the record's fault")
+	env.requireNothingSent(t)
+
+	// Once the events can be read again it is described.
+	_, err = env.api.Store.DB.ExecContext(ctx, `ALTER TABLE events_away RENAME TO events`)
+	require.NoError(t, err)
+	require.Equal(t, footageTestPause, env.d.step(ctx))
+	require.Equal(t, store.FootageDescDone, env.record(t).DescState)
+	require.Equal(t, 1, env.provider.steps)
+}
+
+// A queue of footage that is not more than motion, as an upgrade
+// leaves it, with one elevated record behind it: one call in all.
+func TestFootageBacklogOfMotionCostsNoCalls(t *testing.T) {
+	env := newFootageDescribeEnv(t)
+	ctx := context.Background()
+	env.assistantOn(t)
+	old := env.notElevated()
+	var stale []string
+	i := 0
+	for _, name := range []string{"motion", "unknown", "quiet", "interesting without cause", "motion", "motion"} {
+		i++
+		seg := old[name]
+		// Earlier than the real segment, so they are tried first.
+		seg.StartedAt = env.start.Add(-time.Duration(10-i) * time.Hour)
+		seg.EndedAt = seg.StartedAt.Add(time.Hour)
+		seg.Path = fmt.Sprintf("/recordings/cam1/stale-%d.mp4", i)
+		seg.Moments = nil
+		footageSeed(t, env.api.Store, seg, "")
+		stale = append(stale, seg.Path)
+	}
+	env.waiting(t)
+	env.reply(footageReply("A woman rings the bell.", false))
+
+	steps := 0
+	for {
+		wait := env.d.step(ctx)
+		steps++
+		require.Less(t, steps, 20, "the queue never emptied")
+		if wait == footageTestIdle {
+			break
+		}
+		require.NotEqual(t, footageTestBackoff, wait)
+	}
+	require.Equal(t, len(stale)+2, steps, "one step for each record and one that finds nothing")
+	for _, p := range stale {
+		rec, err := env.api.Store.Footage.GetByPath(ctx, p)
+		require.NoError(t, err)
+		require.Equal(t, store.FootageDescSkipped, rec.DescState, p)
+	}
+	require.Equal(t, store.FootageDescDone, env.record(t).DescState)
+	require.Equal(t, 1, env.provider.steps, "exactly one provider call")
+	require.Len(t, env.provider.images, 1)
+	var viewed int
+	for _, e := range auditActions(t)[auditActionFramesAccessed] {
+		if e.ActorKind == defs.AuditActorKindAI {
+			viewed++
+		}
+	}
+	require.Equal(t, 1, viewed, "one viewing-log entry, for the record that was described")
+	env.requireNoKey(t)
+}
+
+// The card on the Extensions page says what is sent and what is not.
+func TestAIAssistantSummarySaysWhatFootageIsSent(t *testing.T) {
+	summary := (&AIAssistantExtension{}).Info().Summary
+	require.True(t, strings.HasSuffix(summary, "While it is on, the recorder also has it write a short description of recorded "+
+		"footage in which a person, a vehicle or an animal was seen, or a camera reported more than motion (a doorbell press, "+
+		"a line crossing, tampering), so footage can be searched by words; the frames it looks at for that are sent to the "+
+		"provider you connect. Footage in which something only moved, or nothing happened, is never sent."), summary)
+	require.NotContains(t, summary, "had activity")
+}
+
 func TestFootageFrameTimes(t *testing.T) {
 	start := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 	seg := &store.FootageSegment{StartedAt: start, EndedAt: start.Add(time.Hour)}
@@ -558,15 +832,48 @@ func TestFootageFrameTimes(t *testing.T) {
 	}
 	require.Len(t, footageFrameTimes(seg), 4)
 
-	// More than six: the first, the last and four between them.
+	// Moments that only say something moved are left out while the
+	// record has any other: the frames go to the people.
 	for i := 4; i < 21; i++ {
 		seg.Moments = append(seg.Moments, store.FootageMoment{At: start.Add(time.Duration(i) * time.Minute), What: "motion"})
 	}
 	picked := footageFrameTimes(seg)
+	require.Len(t, picked, 4)
+	for i, at := range picked {
+		require.Equal(t, start.Add(time.Duration(i)*time.Minute), at)
+	}
+
+	// More than six that are not motion: the first, the last and four
+	// between them.
+	many := &store.FootageSegment{StartedAt: start, EndedAt: start.Add(time.Hour)}
+	for i := 0; i < 42; i++ {
+		what := "vehicle"
+		if i%2 == 1 {
+			what = "motion"
+		}
+		many.Moments = append(many.Moments, store.FootageMoment{At: start.Add(time.Duration(i) * time.Minute), What: what})
+	}
+	picked = footageFrameTimes(many)
+	require.Len(t, picked, footageDescribeFrames)
+	for i, at := range picked {
+		require.Equal(t, start.Add(time.Duration(i*8)*time.Minute), at)
+	}
+
+	// Only motion moments: they still give the times.
+	moved := &store.FootageSegment{StartedAt: start, EndedAt: start.Add(time.Hour)}
+	for i := 0; i < 21; i++ {
+		moved.Moments = append(moved.Moments, store.FootageMoment{At: start.Add(time.Duration(i) * time.Minute), What: "motion"})
+	}
+	picked = footageFrameTimes(moved)
 	require.Len(t, picked, footageDescribeFrames)
 	for i, at := range picked {
 		require.Equal(t, start.Add(time.Duration(i*4)*time.Minute), at)
 	}
+	require.Len(t, footageFrameTimes(&store.FootageSegment{
+		StartedAt: start, EndedAt: start.Add(time.Hour),
+		Moments: []store.FootageMoment{{At: start.Add(time.Minute), What: "motion"}},
+	}), 1)
+
 	require.Equal(t, "person", footageMomentNear(seg, start.Add(90*time.Second)))
 	require.Equal(t, "motion", footageMomentNear(seg, start.Add(30*time.Minute)))
 }

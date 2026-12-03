@@ -161,9 +161,15 @@ func (f *fixture) mustRecord(path string) *store.FootageSegment {
 
 func (f *fixture) event(cam, typeID string, at time.Time) {
 	f.t.Helper()
+	f.eventFrom(cam, typeID, "test", at)
+}
+
+// eventFrom stores an event with the source that made it.
+func (f *fixture) eventFrom(cam, typeID, source string, at time.Time) {
+	f.t.Helper()
 	err := f.st.Events.Insert(context.Background(), &store.Event{
 		ID: fmt.Sprintf("ev-%s-%s-%d", cam, typeID, at.UnixNano()), CameraID: "id-" + cam, TypeID: typeID,
-		Source: "test", OccurredAt: at, ExpiresAt: at.Add(30 * 24 * time.Hour),
+		Source: source, OccurredAt: at, ExpiresAt: at.Add(30 * 24 * time.Hour),
 	})
 	if err != nil {
 		f.t.Fatalf("insert event: %v", err)
@@ -316,20 +322,62 @@ func TestPassRecordsWritingAndClosedSegments(t *testing.T) {
 	}
 }
 
-func TestPassWantsDescriptionsOnlyForRecentActivity(t *testing.T) {
-	f := newFixture(t, "front")
-	quiet := f.segment("front", day, day.Add(time.Hour))
-	busy := f.segment("front", day.Add(time.Hour), day.Add(2*time.Hour))
-	f.watch(f.svc, "front", day, day.Add(2*time.Hour+time.Minute))
-	f.svc.Observe("id-front", day.Add(90*time.Minute), true, nil)
-	f.svc.Observe("id-front", day.Add(90*time.Minute+time.Second), true, nil)
-	f.setNow(day.Add(2*time.Hour + 5*time.Minute))
-	f.pass()
-	if rec := f.mustRecord(quiet); !rec.Final || rec.Class != store.FootageQuiet || rec.DescState != store.FootageDescNone {
-		t.Errorf("quiet: final %v, class %q, state %q", rec.Final, rec.Class, rec.DescState)
+// Only footage that is more than motion waits for a description. The
+// class, which retention goes by, is what it always was.
+func TestPassWantsDescriptionsOnlyForElevatedFootage(t *testing.T) {
+	cams := []string{"quiet", "moved", "partly", "walker", "event", "spoken", "marked"}
+	f := newFixture(t, cams...)
+	paths := map[string]string{}
+	for _, cam := range cams {
+		paths[cam] = f.segment(cam, day, day.Add(time.Hour))
+		if cam != "partly" {
+			f.watch(f.svc, cam, day, day.Add(time.Hour+time.Minute))
+		}
 	}
-	if rec := f.mustRecord(busy); !rec.Final || rec.Class != store.FootageMotion || rec.DescState != store.FootageDescWanted {
-		t.Errorf("movement: final %v, class %q, state %q", rec.Final, rec.Class, rec.DescState)
+	// Something moved, and detection made nothing of it.
+	f.svc.Observe("id-moved", day.Add(30*time.Minute), true, nil)
+	f.svc.Observe("id-moved", day.Add(30*time.Minute+time.Second), true, nil)
+	f.event("moved", "motion", day.Add(30*time.Minute))
+	// Half of it was watched, with movement and a motion event.
+	f.watch(f.svc, "partly", day, day.Add(30*time.Minute))
+	f.svc.Observe("id-partly", day.Add(10*time.Minute), true, nil)
+	f.svc.Observe("id-partly", day.Add(10*time.Minute+time.Second), true, nil)
+	f.event("partly", "motion", day.Add(10*time.Minute))
+	// Detection followed a person.
+	f.svc.Observe("id-walker", day.Add(20*time.Minute), true, person("p1", false))
+	// The camera reported a person.
+	f.event("event", "person", day.Add(10*time.Minute))
+	// The assistant spoke through the camera, and nothing else happened.
+	f.eventFrom("spoken", "talk", store.EventSourceAI, day.Add(10*time.Minute))
+	// A person set a bookmark.
+	f.eventFrom("marked", "bookmark", "user", day.Add(10*time.Minute))
+
+	f.setNow(day.Add(time.Hour + 5*time.Minute))
+	f.pass()
+	for _, tc := range []struct {
+		cam   string
+		class store.FootageClass
+		state string
+	}{
+		{"quiet", store.FootageQuiet, store.FootageDescNone},
+		{"moved", store.FootageMotion, store.FootageDescNone},
+		{"partly", store.FootageUnknown, store.FootageDescNone},
+		{"walker", store.FootageInteresting, store.FootageDescWanted},
+		{"event", store.FootageInteresting, store.FootageDescWanted},
+		{"spoken", store.FootageInteresting, store.FootageDescNone},
+		{"marked", store.FootageInteresting, store.FootageDescWanted},
+	} {
+		rec := f.mustRecord(paths[tc.cam])
+		if !rec.Final || rec.Class != tc.class || rec.DescState != tc.state {
+			t.Errorf("%s: final %v, class %q, state %q; want final, %q, %q",
+				tc.cam, rec.Final, rec.Class, rec.DescState, tc.class, tc.state)
+		}
+	}
+	if rec := f.mustRecord(paths["moved"]); rec.ActiveMinutes != 1 || len(rec.Events) != 1 {
+		t.Errorf("moved: %d active minutes, events %+v; the record itself is as before", rec.ActiveMinutes, rec.Events)
+	}
+	if rec := f.mustRecord(paths["partly"]); rec.ActiveMinutes != 1 || rec.WatchedPct >= watchedEnough {
+		t.Errorf("partly: %d active minutes, watched %d%%", rec.ActiveMinutes, rec.WatchedPct)
 	}
 
 	// Footage first seen more than a day after it ended is not queued.

@@ -62,8 +62,10 @@ func TestAutoTriageReplyThatCannotBeUsedFailsTheIncident(t *testing.T) {
 		{Stop: ai.StopRefusal},
 	}
 	env.model.triage = func(n int, _ string) ai.Turn { return replies[n] }
-	for range replies {
-		env.incidentWith(t, env.cam1, "person")
+	// One incident per reply. Each is of another kind: the same kind
+	// again on this camera would be a repeat and start no incident.
+	for i := range replies {
+		env.incidentWith(t, env.cam1, []string{"person", "vehicle", "line_cross", "tamper"}[i])
 	}
 	list := env.settled(t, len(replies))
 	for i, in := range list {

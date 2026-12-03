@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/bluenviron/mediamtx/internal/cameracred"
+	"github.com/bluenviron/mediamtx/internal/elevate"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/outbox"
@@ -167,14 +168,21 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
 		return
 	}
 	now := time.Now().UTC()
-	// With smart notifications on and ready, the rows are stored held:
-	// the assistant decides what becomes of them, and if it has not by
-	// releaseAt they go out as they are. A bookmark or a talk is made
-	// by a person in the client and is never held.
+	// With smart notifications on and ready, the rows of an event that
+	// reports more than motion are stored held: the assistant decides
+	// what becomes of them, and if it has not by releaseAt they go out
+	// as they are. A bookmark or a talk is made by a person in the
+	// client and is never held. Plain motion and a camera going offline
+	// or coming back are never shown to the assistant (elevate.Event):
+	// their rows are stored exactly as with smart notifications off.
 	gate := d.smartGate()
-	hold := gate != nil && ev.TypeID != "bookmark" && ev.TypeID != "talk" && gate.Active()
+	active := gate != nil && gate.Active()
+	personMade := ev.TypeID == "bookmark" || ev.TypeID == "talk"
+	elevated := elevate.Event(ev.TypeID, ev.Source)
+	hold := active && !personMade && elevated
 	releaseAt := now.Add(SmartMaxWait)
 	var heldTargets []string
+	queued := 0
 	for _, sub := range subs {
 		if !matches(sub, ev, now) {
 			continue
@@ -201,8 +209,20 @@ func (d *Dispatcher) handleEvent(ctx context.Context, ev events.Event) {
 			}
 			continue
 		}
+		queued++
 		if hold && !containsString(heldTargets, sub.TargetID) {
 			heldTargets = append(heldTargets, sub.TargetID)
+		}
+	}
+	if active && !personMade && !elevated && queued > 0 {
+		// The notification is already queued as usual. The triage log
+		// says why the assistant never saw the event; a failure to write
+		// that changes nothing about the notification.
+		if err := d.store.SmartNotifications.Pass(ctx, &store.SmartDecision{
+			EventID: ev.ID, CameraID: ev.CameraID, EventKind: ev.TypeID, OccurredAt: ev.OccurredAt,
+			Reason: SmartPassedNotElevated, DecidedAt: now,
+		}); err != nil && d.logger != nil {
+			d.logger.Log(logger.Warn, "[notifications] record an event not shown to the assistant: %v", err)
 		}
 	}
 	if hold && len(heldTargets) > 0 && !gate.Offer(SmartEvent{

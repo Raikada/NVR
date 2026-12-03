@@ -4,7 +4,9 @@
 // With it on, the recorder watches its own camera events, has a small
 // model score each incident (triage), and lets the assistant's model
 // open and build a case only for the ones that score high enough. A
-// person then confirms or dismisses the case. This file is the card:
+// person then confirms or dismisses the case. Only events that report
+// more than motion start an incident, and a camera that keeps
+// reporting the same thing is scored once, not once for every event. This file is the card:
 // its settings, what it needs, and its status. The work is in
 // auto_pipeline.go (events to incidents), auto_triage.go (the score)
 // and auto_investigate.go (the case).
@@ -55,9 +57,13 @@ const (
 )
 
 // autoEventKinds are the kinds of camera event that start or join an
-// incident. Events the recorder makes itself when a person acts in
-// the client (a bookmark, a talk) are not among them: an investigation
-// that bookmarks must not be able to start another.
+// incident. The list is fixed and is narrower than the shared rule,
+// elevate.Event, which an event must pass as well (see autoKeeps):
+// that rule also lets through an animal, a package and the like, and
+// adding them here would send more to the assistant, not less. Events
+// the recorder makes itself when a person acts in the client (a
+// bookmark, a talk) are not among them: an investigation that
+// bookmarks must not be able to start another.
 var autoEventKinds = map[string]bool{
 	"person": true, "vehicle": true, "doorbell": true, "line_cross": true, "tamper": true,
 }
@@ -147,7 +153,9 @@ func (e *AutoInvestigationsExtension) Info() extensions.Info {
 		Name:    "Auto investigations",
 		Summary: "The recorder watches its own events, has a small model score each incident, and lets the assistant's model " +
 			"open and build an investigation only when the score says it matters. You then confirm or dismiss it. Most incidents " +
-			"stop at the score and are only logged. While investigating it can look at a camera live, move it, switch its light, " +
+			"stop at the score and are only logged. Only events that report more than motion start an incident: a person, a vehicle, " +
+			"a doorbell press, a line crossing or tampering. Plain motion never does, and a camera that keeps reporting the same " +
+			"thing is scored once, not once for every event. While investigating it can look at a camera live, move it, switch its light, " +
 			"sound its siren and speak through a camera; each such act is logged, and a camera it moves goes back by itself. It never deletes, exports, " +
 			"or messages anyone but your notification targets. Snapshots and frames it looks at are sent to the provider you connect.",
 		Schema: json.RawMessage(autoInvestigationsSchema),

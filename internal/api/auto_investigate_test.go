@@ -172,9 +172,11 @@ func TestAutoOpensACaseAndAddsTheNextIncidentToIt(t *testing.T) {
 
 	// A second incident two minutes later, on the same camera: the
 	// same case, a new event in it, a revised summary, no second
-	// notification (78 is no more urgent than 82).
+	// notification (78 is no more urgent than 82). It is a doorbell
+	// press: another person event this soon would be a repeat of the
+	// first and start no incident.
 	env.clock.Advance(30 * time.Second)
-	second := env.incidentWith(t, env.cam1, "person")
+	second := env.incidentWith(t, env.cam1, "doorbell")
 	in2 := env.settled(t, 2)[1]
 	require.Equal(t, store.AIIncidentCaseOpened, in2.State, in2.Outcome)
 	require.Equal(t, "Added to an investigation that was already open.", in2.Outcome)
@@ -199,7 +201,7 @@ func TestAutoOpensACaseAndAddsTheNextIncidentToIt(t *testing.T) {
 	// A third that scores 91 makes the case more urgent: its score
 	// rises and the targets hear of it again, marked high.
 	env.clock.Advance(30 * time.Second)
-	env.incidentWith(t, env.cam1, "person")
+	env.incidentWith(t, env.cam1, "doorbell")
 	in3 := env.settled(t, 3)[2]
 	require.Equal(t, in.CaseID, in3.CaseID)
 	require.Equal(t, 91, env.detail(t, in.CaseID).Score)
@@ -218,7 +220,7 @@ func TestAutoOpensACaseAndAddsTheNextIncidentToIt(t *testing.T) {
 	code, body := env.review(t, in.CaseID, "confirm", nil)
 	require.Equal(t, http.StatusOK, code, body)
 	env.clock.Advance(30 * time.Second)
-	env.incidentWith(t, env.cam1, "person")
+	env.incidentWith(t, env.cam1, "doorbell")
 	in4 := env.settled(t, 4)[3]
 	require.NotEqual(t, in.CaseID, in4.CaseID)
 	require.Len(t, env.autoCases(t), 2)
@@ -306,8 +308,10 @@ func TestAutoBusyCaseDoesNotHoldTheOtherInvestigator(t *testing.T) {
 	first := env.incidentWith(t, env.cam1, "person")
 	require.True(t, waitFor(func() bool { _, _, running, _ := env.model.counts(); return running == 1 }))
 	// Two more on the same camera while the first is investigated.
-	second := env.incidentWith(t, env.cam1, "person")
-	third := env.incidentWith(t, env.cam1, "person")
+	// Doorbell presses: a press always starts an incident, where more
+	// person events this soon would be repeats of the first.
+	second := env.incidentWith(t, env.cam1, "doorbell")
+	third := env.incidentWith(t, env.cam1, "doorbell")
 	var caseID string
 	require.True(t, waitFor(func() bool {
 		list := env.incidents(t)
@@ -436,7 +440,7 @@ func TestAutoIncidentWaitingForAReviewedCaseOpensItsOwn(t *testing.T) {
 
 			first := env.incidentWith(t, env.cam1, "person")
 			require.True(t, waitFor(func() bool { _, _, running, _ := env.model.counts(); return running == 1 }))
-			second := env.incidentWith(t, env.cam1, "person")
+			second := env.incidentWith(t, env.cam1, "doorbell")
 			var caseID string
 			require.True(t, waitFor(func() bool {
 				list := env.incidents(t)

@@ -27,6 +27,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/elevate"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/recordstore"
 	"github.com/bluenviron/mediamtx/internal/store"
@@ -44,7 +45,7 @@ const (
 	maxBufferedMinutes = 180             // per camera, when the database cannot be written
 	maxMoments         = 8
 	momentGap          = 30 * time.Second
-	describeWithin     = 24 * time.Hour // only footage that ended this recently is queued for a description
+	describeWithin     = 24 * time.Hour // only elevated footage that ended this recently is queued for a description
 	minutesKeep        = 48 * time.Hour
 	recordsKeep        = 400 * 24 * time.Hour
 
@@ -582,7 +583,17 @@ func (s *Service) passCamera(ctx context.Context, cam *store.Camera, confs map[s
 			(!believed || s.lostIn(cam.ID, minuteOf(seg.Start), minuteCeil(end))) {
 			rec.Class = store.FootageUnknown
 		}
-		want := rec.Final && HadActivity(&rec) && now.Sub(rec.EndedAt) <= describeWithin
+		// Only footage that is more than motion waits for a description:
+		// a moving person, vehicle or animal, or an event that is more
+		// than motion and that the assistant did not make itself. The
+		// class above is for retention and is not changed by this.
+		elevated := 0
+		for _, ev := range events {
+			if elevate.Event(ev.TypeID, ev.Source) {
+				elevated++
+			}
+		}
+		want := rec.Final && elevate.Footage(&rec, elevated) && now.Sub(rec.EndedAt) <= describeWithin
 		if err := repo.Upsert(ctx, &rec, want); err != nil {
 			s.logf(logger.Warn, "%s: a footage record could not be written: %v", cam.Name, err)
 		}

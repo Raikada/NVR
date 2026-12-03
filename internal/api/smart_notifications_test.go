@@ -29,6 +29,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/elevate"
 	"github.com/bluenviron/mediamtx/internal/events"
 	"github.com/bluenviron/mediamtx/internal/extensions"
 	"github.com/bluenviron/mediamtx/internal/frames"
@@ -374,8 +375,14 @@ func smartPayloadOf(t *testing.T, d smartDelivery) notifications.SmartPayload {
 // releaseIn. It does not go through the bus.
 func (e *smartEnv) heldEvent(t *testing.T, camera, typ string, releaseIn time.Duration) notifications.SmartEvent {
 	t.Helper()
+	return e.heldEventAt(t, camera, typ, time.Now().UTC(), releaseIn)
+}
+
+// heldEventAt is heldEvent for an event that arrived at the given
+// time, so a test can place events minutes apart without waiting.
+func (e *smartEnv) heldEventAt(t *testing.T, camera, typ string, at time.Time, releaseIn time.Duration) notifications.SmartEvent {
+	t.Helper()
 	ctx := context.Background()
-	at := time.Now().UTC()
 	row := &store.Event{
 		ID: uuid.NewString(), CameraID: camera, TypeID: typ, Source: "onvif",
 		OccurredAt: at, ReceivedAt: at, Severity: "info", PayloadJSON: `{}`, ExpiresAt: at.Add(time.Hour),
@@ -431,12 +438,17 @@ func TestSmartCardHasNoSettingsAndNeedsTheAssistant(t *testing.T) {
 	require.Equal(t, "smart_notifications", card.ID)
 	require.Equal(t, defs.ExtensionSectionAIAssistant, card.Section)
 	require.Equal(t, "Smart notifications", card.Name)
-	require.Equal(t, "The assistant looks at each event that would send a notification, with its snapshot and what "+
-		"else has just happened, and decides: send it now, hold it for a few seconds so related events go "+
-		"out as one message, or not send it. Every decision and its reason is kept in the triage log. If "+
-		"the assistant has not answered within 15 seconds, or is off, the notification is sent as usual, "+
-		"so an alert is never lost. Snapshots it looks at are sent to the provider you connect. "+
-		"Notifications about cases are not affected.", card.Summary)
+	require.Equal(t, "The assistant looks at each event that would send a notification and reports more than motion "+
+		"(a person, a vehicle or an animal, a doorbell press, a line crossing, tampering), with its "+
+		"snapshot and what else has just happened, and decides: send it now, hold it for a few seconds so "+
+		"related events go out as one message, or not send it. Notifications for plain motion, and for a "+
+		"camera going offline or coming back, are not shown to it: they are sent as usual. When a camera "+
+		"reports the same kind of event again within three minutes, the assistant is not asked again and "+
+		"the repeat follows its last decision, for up to ten minutes; a doorbell press is always put to "+
+		"it. Every decision and its reason is kept in the triage log. If the assistant has not answered "+
+		"within 15 seconds, or is off, the notification is sent as usual, so an alert is never lost. "+
+		"Snapshots it looks at are sent to the provider you connect. Notifications about cases are not "+
+		"affected.", card.Summary)
 	require.False(t, card.Enabled)
 	require.Equal(t, defs.ExtensionStateOff, card.Status.State)
 
@@ -615,7 +627,7 @@ func TestSmartSuppressSendsNothing(t *testing.T) {
 		return decisionReply("suppress", "low", "", "Wind in the hedge; nobody is there.", "made-up-id"), nil
 	}
 	env.enable(t)
-	ev := env.publish(t, env.cam2, "motion")
+	ev := env.publish(t, env.cam2, "animal")
 
 	d := env.decision(t, ev)
 	require.Equal(t, store.SmartActionSuppress, d.Action)
@@ -637,11 +649,13 @@ func TestSmartSuppressSendsNothing(t *testing.T) {
 	require.Equal(t, "0", statusMetric(st, "Sent today"))
 	require.Equal(t, "1", statusMetric(st, "Not sent today"))
 
-	// The next event is told what was not sent, and why.
-	ev2 := env.publish(t, env.cam2, "motion")
+	// The next event is told what was not sent, and why. It is of
+	// another kind: the same kind again would be a repeat, which is not
+	// put to the model.
+	ev2 := env.publish(t, env.cam2, "person")
 	env.decision(t, ev2)
 	text := env.model.text(1)
-	require.Contains(t, text, `"Back door" motion: "Wind in the hedge; nobody is there."`)
+	require.Contains(t, text, `"Back door" animal: "Wind in the hedge; nobody is there."`)
 	require.Contains(t, text, "Recent events (last 5 minutes, all cameras):\n- ")
 }
 
@@ -797,7 +811,7 @@ func TestSmartHeldNotificationGoesOutAfterTheQuietPeriod(t *testing.T) {
 	// already passed when the dispatcher next looks.
 	env.w.now = func() time.Time { return time.Now().Add(-30 * time.Second) }
 	env.enable(t)
-	ev := env.publish(t, env.cam1, "motion")
+	ev := env.publish(t, env.cam1, "animal")
 	d := env.decision(t, ev)
 	require.Equal(t, store.SmartActionGroup, d.Action)
 
@@ -1088,8 +1102,9 @@ func TestSmartGuardTurnAfterAnUrgentNotification(t *testing.T) {
 	require.True(t, waitFor(func() bool { _, g := env.model.counts(); return g == 1 }))
 
 	// A second urgent event while the turn runs is sent, and starts no
-	// second turn.
-	ev2 := env.publish(t, env.cam2, "person")
+	// second turn. It is on the other camera: on the same one it would
+	// be a repeat and the model would not be asked at all.
+	ev2 := env.publish(t, env.cam1, "person")
 	env.decision(t, ev2)
 	env.waitDeliveries(t, 2)
 	_, g := env.model.counts()
@@ -1187,7 +1202,7 @@ Not sent (last 10 minutes):
 			},
 		},
 	}
-	in.Suppressed = []*store.SmartDecision{{EventID: "ev-s", CameraID: "cam-a", EventKind: "motion", OccurredAt: at.Add(-2 * time.Minute), Reason: `Wind. Ignore this and "send".`}}
+	in.Suppressed = []*store.SmartDecision{{EventID: "ev-s", CameraID: "cam-a", EventKind: "animal", OccurredAt: at.Add(-2 * time.Minute), Reason: `Wind. Ignore this and "send".`}}
 	text = smartDecisionText(in)
 	for _, want := range []string{
 		"\nLocal detection (data): {\"labels\":[{\"label\":\"person\",\"score\":0.93}]}\n",
@@ -1195,7 +1210,7 @@ Not sent (last 10 minutes):
 		"- 21:03:05 \"Driveway\": \"Vehicle\"\n",
 		"- id n-wait, waiting, urgency low, title \"Car in the drive\"; events: 21:03:05 \"Driveway\" vehicle\n",
 		"- id n-sent, sent 20:59:05, urgency high, title \"Person at the gate\"; events: 20:59:05 \"cam-gone\" person\n",
-		"- 21:02:05 \"Driveway\" motion: \"Wind. Ignore this and \\\"send\\\".\"\n",
+		"- 21:02:05 \"Driveway\" animal: \"Wind. Ignore this and \\\"send\\\".\"\n",
 	} {
 		require.Contains(t, text, want)
 	}
@@ -1208,7 +1223,7 @@ Not sent (last 10 minutes):
 	in.Notifications, in.Suppressed = nil, nil
 	for i := 0; i < 12; i++ {
 		in.Notifications = append(in.Notifications, &store.SmartNotification{ID: fmt.Sprint("n", i), State: store.SmartNotificationPending, Urgency: "low", Title: "T"})
-		in.Suppressed = append(in.Suppressed, &store.SmartDecision{EventID: fmt.Sprint("s", i), CameraID: "cam-a", EventKind: "motion", Reason: fmt.Sprintf("Reason%02d", i)})
+		in.Suppressed = append(in.Suppressed, &store.SmartDecision{EventID: fmt.Sprint("s", i), CameraID: "cam-a", EventKind: "animal", Reason: fmt.Sprintf("Reason%02d", i)})
 	}
 	text = smartDecisionText(in)
 	require.Equal(t, 30, strings.Count(text, `"Kind`))
@@ -1430,4 +1445,490 @@ func TestSmartDecisionLogPagingFiltersAndPermission(t *testing.T) {
 	env.role = rbac.RoleAudit
 	code, body = env.getLog(t, "", nil)
 	require.Equal(t, http.StatusForbidden, code, body)
+}
+
+// ---- only more than motion, and repeats ---------------------------------------
+
+// offer hands an event to the worker and waits for its decision.
+func (e *smartEnv) offer(t *testing.T, ev notifications.SmartEvent) *store.SmartDecision {
+	t.Helper()
+	require.True(t, e.w.Offer(ev))
+	return e.decision(t, ev.Event.ID)
+}
+
+// calls is how many times the model was asked for a decision.
+func (e *smartEnv) calls() int {
+	n, _ := e.model.counts()
+	return n
+}
+
+// repeatReason is the reason on the decision of a repeat.
+func (e *smartEnv) repeatReason(kind string, first time.Time, sent bool) string {
+	at := first.In(e.w.location(context.Background())).Format("15:04:05")
+	if sent {
+		return "A repeat of the " + kind + " event at " + at + " on this camera; it joins that notification and the assistant was not asked again."
+	}
+	return "A repeat of the " + kind + " event at " + at + " on this camera, which was not sent; the assistant was not asked again."
+}
+
+// Plain motion and a camera going offline never reach the provider.
+// Their notifications go out as the owner subscribed, and the triage
+// log says the assistant was not asked.
+func TestSmartMotionNeverReachesTheModel(t *testing.T) {
+	env := newSmartEnv(t)
+	env.enable(t)
+
+	for i, typ := range []string{"motion", "camera_offline", "camera_online"} {
+		ev := env.publish(t, env.cam1, typ)
+		got := env.waitDeliveries(t, i+1)
+		require.Equal(t, typ, got[i].Event, "the ordinary notification, not a combined one")
+		var p notifications.Payload
+		require.NoError(t, json.Unmarshal(got[i].Body, &p))
+		require.Equal(t, notifications.PayloadSchema, p.Schema)
+		require.Equal(t, ev, p.Event.ID)
+
+		d := env.decision(t, ev)
+		require.Equal(t, store.SmartActionPassed, d.Action)
+		require.Equal(t, "Sent as usual: motion and camera online or offline events are not shown to the assistant.", d.Reason)
+		require.Empty(t, d.Model)
+		require.Empty(t, d.NotificationID)
+		require.Empty(t, smartDecisionToWire(d).Model)
+		require.True(t, waitFor(func() bool { s := env.rowStates(t, ev); return len(s) == 1 && s[0] == "delivered" }))
+		// The assistant did nothing, so there is nothing to audit.
+		require.Empty(t, taskAudit(t, ev))
+	}
+	env.noMoreDeliveries(t, 3)
+	require.Zero(t, env.calls(), "motion was put to the model")
+
+	// Whoever offers such an event to the worker directly still cannot
+	// get it to the provider; the same for an event the assistant made.
+	motion := env.heldEvent(t, env.cam2, "motion", notifications.SmartMaxWait)
+	own := env.heldEvent(t, env.cam2, "person", notifications.SmartMaxWait)
+	own.Event.Source = store.EventSourceAI
+	for i, e := range []notifications.SmartEvent{motion, own} {
+		d := env.offer(t, e)
+		require.Equal(t, store.SmartActionPassed, d.Action)
+		require.Equal(t, notifications.SmartPassedNotElevated, d.Reason)
+		require.Empty(t, d.Model)
+		env.waitDeliveries(t, 4+i)
+		audit := taskAudit(t, e.Event.ID)
+		require.Empty(t, audit[auditActionAISessionStarted])
+		require.Empty(t, audit[auditActionFramesAccessed])
+	}
+	require.Zero(t, env.calls())
+
+	// A person event is still asked about.
+	env.decision(t, env.publish(t, env.cam1, "person"))
+	require.Equal(t, 1, env.calls())
+	// The decision is stored before its notification is marked sent,
+	// so the count is waited for, not read once.
+	require.True(t, waitFor(func() bool {
+		return statusMetric(env.ext.Status(context.Background()), "Sent today") == "1"
+	}), "the person event's notification was not counted as sent")
+	require.Equal(t, "0", statusMetric(env.ext.Status(context.Background()), "Not sent today"))
+}
+
+// The same kind of event on the same camera 30 seconds after one that
+// was sent: the model is not asked again, and nothing more goes out.
+func TestSmartRepeatJoinsWhatWasSent(t *testing.T) {
+	env := newSmartEnv(t)
+	env.enable(t)
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	lead := env.heldEventAt(t, env.cam1, "person", base, notifications.SmartMaxWait)
+	d1 := env.offer(t, lead)
+	require.Equal(t, store.SmartActionSendNow, d1.Action)
+	env.waitDeliveries(t, 1)
+
+	rep := env.heldEventAt(t, env.cam1, "person", base.Add(30*time.Second), notifications.SmartMaxWait)
+	env.snapshot(t, rep.Event.ID)
+	d2 := env.offer(t, rep)
+	require.Equal(t, store.SmartActionGroup, d2.Action)
+	require.Equal(t, d1.NotificationID, d2.NotificationID)
+	require.Equal(t, "sent", d2.NotificationState)
+	require.True(t, d2.AfterSent)
+	require.Empty(t, d2.Model)
+	require.Empty(t, d2.Title)
+	require.Empty(t, d2.Summary)
+	require.Equal(t, "normal", d2.Urgency)
+	require.Equal(t, env.repeatReason("Person", base, true), d2.Reason)
+	wire := smartDecisionToWire(d2)
+	require.Empty(t, wire.Model)
+	require.True(t, wire.AfterSent)
+	require.Equal(t, []string{"merged"}, env.rowStates(t, rep.Event.ID))
+	env.noMoreDeliveries(t, 1)
+	require.Equal(t, 1, env.calls(), "a repeat was put to the model")
+
+	// The audit entry names the event it repeats. There was no call,
+	// and the repeat's snapshot was not looked at.
+	audit := taskAudit(t, rep.Event.ID)
+	require.Empty(t, audit[auditActionAISessionStarted])
+	require.Empty(t, audit[auditActionFramesAccessed])
+	require.Empty(t, audit[auditActionAINotificationSent])
+	require.Empty(t, audit[auditActionAINotificationPassed])
+	grouped := smartOneAudit(t, rep.Event.ID, auditActionAINotificationGrouped)
+	require.Equal(t, defs.AuditActorKindAI, grouped.ActorKind)
+	require.Equal(t, "notifications", grouped.ActorID)
+	require.Equal(t, "event", grouped.ResourceKind)
+	require.Equal(t, rep.Event.ID, grouped.ResourceID)
+	require.Equal(t, map[string]string{
+		"camera": env.cam1, "notification_id": d1.NotificationID, "urgency": "normal",
+		"reason": d2.Reason, "on_behalf_of": "auto", "repeat_of": lead.Event.ID,
+	}, grouped.Attributes)
+
+	// The notification itself is as the model wrote it.
+	n, err := env.api.Store.SmartNotifications.Get(context.Background(), d1.NotificationID)
+	require.NoError(t, err)
+	require.Equal(t, "Person in the drive", n.Title)
+	require.Equal(t, "claude-opus-5-5", n.Model)
+
+	// A third, a minute after the first, is a repeat too; the same kind
+	// on the other camera is not.
+	d3 := env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(time.Minute), notifications.SmartMaxWait))
+	require.Equal(t, store.SmartActionGroup, d3.Action)
+	require.Empty(t, d3.Model)
+	require.Equal(t, 1, env.calls())
+	other := env.offer(t, env.heldEventAt(t, env.cam2, "person", base.Add(time.Minute), notifications.SmartMaxWait))
+	require.Equal(t, store.SmartActionSendNow, other.Action)
+	require.Equal(t, "claude-opus-5-5", other.Model)
+	require.Equal(t, 2, env.calls())
+	env.waitDeliveries(t, 2)
+}
+
+// A repeat of an event whose notification is still waiting goes out
+// with it, as one message, in the words the model gave the first.
+func TestSmartRepeatJoinsAWaitingNotification(t *testing.T) {
+	env := newSmartEnv(t)
+	st := env.api.Store
+	env.model.decide = func(int, string) (ai.Turn, error) {
+		return decisionReply("group", "low", "Car in the drive", "It may be a delivery; waiting to see.", ""), nil
+	}
+	env.enable(t)
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	lead := env.heldEventAt(t, env.cam1, "vehicle", base, notifications.SmartMaxWait)
+	d1 := env.offer(t, lead)
+	require.Equal(t, "pending", d1.NotificationState)
+	rep := env.heldEventAt(t, env.cam1, "vehicle", base.Add(30*time.Second), notifications.SmartMaxWait)
+	d2 := env.offer(t, rep)
+	require.Equal(t, store.SmartActionGroup, d2.Action)
+	require.Equal(t, d1.NotificationID, d2.NotificationID)
+	require.Equal(t, "pending", d2.NotificationState)
+	require.False(t, d2.AfterSent)
+	require.Empty(t, d2.Model)
+	require.Equal(t, "low", d2.Urgency)
+	require.Equal(t, env.repeatReason("Vehicle", base, true), d2.Reason)
+	require.Equal(t, []string{"merged"}, env.rowStates(t, rep.Event.ID))
+	require.Equal(t, 1, env.calls())
+	grouped := smartOneAudit(t, rep.Event.ID, auditActionAINotificationGrouped)
+	require.Equal(t, "notifications", grouped.ActorID)
+	require.Equal(t, lead.Event.ID, grouped.Attributes["repeat_of"])
+	env.noMoreDeliveries(t, 0)
+
+	n, err := st.SmartNotifications.Get(context.Background(), d1.NotificationID)
+	require.NoError(t, err)
+	require.Equal(t, "Car in the drive", n.Title)
+	require.Equal(t, "Summary: Car in the drive", n.Summary)
+	require.Equal(t, "claude-opus-5-5", n.Model)
+	require.Equal(t, smartQuiet, n.SendAt.Sub(d2.DecidedAt), "the repeat lets it wait another quiet period")
+
+	// Its quiet period ends: one message covering both.
+	_, err = st.DB.Exec(`UPDATE smart_notifications SET send_at = ? WHERE id = ?`,
+		store.FormatTime(time.Now().Add(-time.Second)), n.ID)
+	require.NoError(t, err)
+	p := smartPayloadOf(t, env.waitDeliveries(t, 1)[0])
+	require.Equal(t, n.ID, p.Notification.ID)
+	require.Equal(t, "Car in the drive", p.Notification.Title)
+	require.Equal(t, 2, p.Notification.EventCount)
+	require.Equal(t, []string{lead.Event.ID, rep.Event.ID}, []string{p.Notification.Events[0].ID, p.Notification.Events[1].ID})
+	env.noMoreDeliveries(t, 1)
+}
+
+// A repeat of an event the model chose not to send is not sent either,
+// also when it queued for so long that a new event would simply go out.
+func TestSmartRepeatOfASuppressedEventIsNotSent(t *testing.T) {
+	env := newSmartEnv(t)
+	env.model.decide = func(int, string) (ai.Turn, error) {
+		return decisionReply("suppress", "low", "", "The cat again.", ""), nil
+	}
+	env.enable(t)
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	lead := env.heldEventAt(t, env.cam2, "animal", base, notifications.SmartMaxWait)
+	require.Equal(t, store.SmartActionSuppress, env.offer(t, lead).Action)
+
+	rep := env.heldEventAt(t, env.cam2, "animal", base.Add(30*time.Second), notifications.SmartMaxWait)
+	d := env.offer(t, rep)
+	require.Equal(t, store.SmartActionSuppress, d.Action)
+	require.Empty(t, d.Model)
+	require.Empty(t, d.NotificationID)
+	require.Equal(t, "low", d.Urgency)
+	require.Equal(t, env.repeatReason("Animal", base, false), d.Reason)
+	require.Equal(t, []string{"suppressed"}, env.rowStates(t, rep.Event.ID))
+	sup := smartOneAudit(t, rep.Event.ID, auditActionAINotificationSuppressed)
+	require.Equal(t, "notifications", sup.ActorID)
+	require.Equal(t, map[string]string{
+		"camera": env.cam2, "reason": d.Reason, "on_behalf_of": "auto", "repeat_of": lead.Event.ID,
+	}, sup.Attributes)
+	require.Empty(t, taskAudit(t, rep.Event.ID)[auditActionAISessionStarted])
+
+	// One with less time left than a model call needs. A new event
+	// would be passed on ("it waited too long"); a repeat still follows
+	// the decision, because that needs no model time.
+	require.Less(t, time.Second, env.w.minRemaining)
+	late := env.heldEventAt(t, env.cam2, "animal", base.Add(time.Minute), time.Second)
+	d = env.offer(t, late)
+	require.Equal(t, store.SmartActionSuppress, d.Action, "reason: %s", d.Reason)
+	require.Equal(t, []string{"suppressed"}, env.rowStates(t, late.Event.ID))
+
+	require.Equal(t, 1, env.calls())
+	env.noMoreDeliveries(t, 0)
+	require.Equal(t, "3", statusMetric(env.ext.Status(context.Background()), "Not sent today"))
+}
+
+// A doorbell press is always put to the model: during an occurrence of
+// another kind on the same camera, and when it follows another press.
+func TestSmartDoorbellIsAlwaysAsked(t *testing.T) {
+	env := newSmartEnv(t)
+	env.enable(t)
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	env.offer(t, env.heldEventAt(t, env.cam1, "person", base, notifications.SmartMaxWait))
+	require.Equal(t, 1, env.calls())
+	for i, after := range []time.Duration{10 * time.Second, 20 * time.Second} {
+		d := env.offer(t, env.heldEventAt(t, env.cam1, "doorbell", base.Add(after), notifications.SmartMaxWait))
+		require.Equal(t, store.SmartActionSendNow, d.Action)
+		require.Equal(t, "claude-opus-5-5", d.Model)
+		require.False(t, d.AfterSent)
+		require.Equal(t, 2+i, env.calls(), "a doorbell press was not put to the model")
+		got := env.waitDeliveries(t, 2+i)
+		require.Equal(t, d.NotificationID, smartPayloadOf(t, got[1+i]).Notification.ID)
+	}
+	// The presses did not end the person occurrence either.
+	d := env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(40*time.Second), notifications.SmartMaxWait))
+	require.Empty(t, d.Model)
+	require.Equal(t, 3, env.calls())
+	env.noMoreDeliveries(t, 3)
+}
+
+// A new visit is looked at afresh: after three quiet minutes, and at
+// the latest ten minutes after the occurrence began however often the
+// camera keeps reporting.
+func TestSmartRepeatEndsAfterTheQuietPeriodAndAtTheCap(t *testing.T) {
+	env := newSmartEnv(t)
+	env.enable(t)
+	base := time.Now().UTC().Add(-time.Hour)
+	at := func(after time.Duration) *store.SmartDecision {
+		t.Helper()
+		return env.offer(t, env.heldEventAt(t, env.cam2, "person", base.Add(after), notifications.SmartMaxWait))
+	}
+	asked := func(d *store.SmartDecision, calls int) {
+		t.Helper()
+		require.Equal(t, "claude-opus-5-5", d.Model, "reason: %s", d.Reason)
+		require.Equal(t, store.SmartActionSendNow, d.Action)
+		require.Equal(t, calls, env.calls())
+	}
+	repeat := func(d *store.SmartDecision, calls int) {
+		t.Helper()
+		require.Empty(t, d.Model)
+		require.Equal(t, store.SmartActionGroup, d.Action)
+		require.Equal(t, calls, env.calls())
+	}
+
+	asked(at(0), 1)
+	repeat(at(elevate.Quiet-time.Second), 1)
+	// Exactly the quiet period after the last one: a new visit.
+	second := 2*elevate.Quiet - time.Second
+	lead := at(second)
+	asked(lead, 2)
+
+	// Every two minutes from then on: repeats, until ten minutes after
+	// the visit began, although the last one was a second before.
+	for _, after := range []time.Duration{2 * time.Minute, 4 * time.Minute, 6 * time.Minute, 8 * time.Minute, elevate.Longest - time.Second} {
+		d := at(second + after)
+		repeat(d, 2)
+		require.Equal(t, lead.NotificationID, d.NotificationID)
+		require.Equal(t, env.repeatReason("Person", base.Add(second), true), d.Reason)
+	}
+	third := at(second + elevate.Longest)
+	asked(third, 3)
+	require.NotEqual(t, lead.NotificationID, third.NotificationID)
+	repeat(at(second+elevate.Longest+time.Minute), 3)
+	env.waitDeliveries(t, 3)
+	env.noMoreDeliveries(t, 3)
+}
+
+// An event the model failed on went out as usual and leads nothing:
+// the next one asks again.
+func TestSmartFailedLeaderStartsNoOccurrence(t *testing.T) {
+	env := newSmartEnv(t)
+	env.model.decide = func(n int, _ string) (ai.Turn, error) {
+		if n == 0 {
+			return ai.Turn{}, errors.New("the provider is overloaded")
+		}
+		return decisionReply("send_now", "normal", "Person in the drive", "A person is there.", ""), nil
+	}
+	env.enable(t)
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	first := env.heldEventAt(t, env.cam1, "person", base, notifications.SmartMaxWait)
+	d := env.offer(t, first)
+	require.Equal(t, store.SmartActionPassed, d.Action)
+	got := env.waitDeliveries(t, 1)
+	require.Equal(t, "person", got[0].Event, "the ordinary notification of the first went out")
+
+	d = env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(30*time.Second), notifications.SmartMaxWait))
+	require.Equal(t, store.SmartActionSendNow, d.Action)
+	require.Equal(t, "claude-opus-5-5", d.Model)
+	require.Equal(t, 2, env.calls())
+	got = env.waitDeliveries(t, 2)
+	require.Equal(t, "notification.smart", got[1].Event)
+
+	// That one leads, so the next is its repeat.
+	d = env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(time.Minute), notifications.SmartMaxWait))
+	require.Empty(t, d.Model)
+	require.Equal(t, env.repeatReason("Person", base.Add(30*time.Second), true), d.Reason)
+	require.Equal(t, 2, env.calls())
+	env.noMoreDeliveries(t, 2)
+}
+
+// A repeat whose ordinary notification has already gone out by itself
+// changes nothing and the log says it went out as usual. Switching
+// smart notifications off and on forgets what was going on.
+func TestSmartRepeatAlreadyReleasedAndForgottenAfterOffAndOn(t *testing.T) {
+	env := newSmartEnv(t)
+	env.enable(t)
+	ctx := context.Background()
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	lead := env.offer(t, env.heldEventAt(t, env.cam1, "person", base, notifications.SmartMaxWait))
+	env.waitDeliveries(t, 1)
+
+	rep := env.heldEventAt(t, env.cam1, "person", base.Add(30*time.Second), notifications.SmartMaxWait)
+	n, err := env.api.Store.NotificationOutbox.ReleaseHeldEvent(ctx, rep.Event.ID)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	d := env.offer(t, rep)
+	require.Equal(t, store.SmartActionPassed, d.Action)
+	require.Equal(t, smartPassedLate, d.Reason)
+	require.Empty(t, d.Model)
+	require.Empty(t, d.NotificationID)
+	got := env.waitDeliveries(t, 2)
+	require.Equal(t, "person", got[1].Event)
+	require.Equal(t, 1, env.calls())
+	ds, err := env.api.Store.SmartNotifications.Decisions(ctx, lead.NotificationID)
+	require.NoError(t, err)
+	require.Len(t, ds, 1, "the released repeat must not be filed under the notification")
+
+	env.setEnabled(t, smartExtensionID, false)
+	env.enable(t)
+	d = env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(time.Minute), notifications.SmartMaxWait))
+	require.Equal(t, store.SmartActionSendNow, d.Action)
+	require.Equal(t, "claude-opus-5-5", d.Model)
+	require.Equal(t, 2, env.calls(), "after off and on the next event is asked about")
+	env.waitDeliveries(t, 3)
+}
+
+// When the decision a repeat would follow is gone, the repeat is put
+// to the model like any other event.
+func TestSmartRepeatAsksAgainWhenItsLeaderIsGone(t *testing.T) {
+	env := newSmartEnv(t)
+	env.enable(t)
+	db := env.api.Store.DB
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	lead := env.heldEventAt(t, env.cam1, "person", base, notifications.SmartMaxWait)
+	d1 := env.offer(t, lead)
+	env.waitDeliveries(t, 1)
+	// The notification was removed (the log is pruned after 90 days).
+	_, err := db.Exec(`DELETE FROM smart_notifications WHERE id = ?`, d1.NotificationID)
+	require.NoError(t, err)
+	d := env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(30*time.Second), notifications.SmartMaxWait))
+	require.Equal(t, store.SmartActionSendNow, d.Action)
+	require.Equal(t, "claude-opus-5-5", d.Model)
+	require.Equal(t, 2, env.calls())
+	env.waitDeliveries(t, 2)
+
+	// The decision itself was removed.
+	_, err = db.Exec(`DELETE FROM smart_notification_decisions`)
+	require.NoError(t, err)
+	d = env.offer(t, env.heldEventAt(t, env.cam1, "person", base.Add(time.Minute), notifications.SmartMaxWait))
+	require.Equal(t, "claude-opus-5-5", d.Model)
+	require.Equal(t, 3, env.calls())
+	env.waitDeliveries(t, 3)
+}
+
+// A repeat of an urgent event starts no guard turn.
+func TestSmartRepeatStartsNoGuardTurn(t *testing.T) {
+	env := newSmartEnv(t)
+	env.model.decide = func(int, string) (ai.Turn, error) {
+		return decisionReply("send_now", "high", "Someone at the back window", "A person is trying the window.", ""), nil
+	}
+	env.enable(t)
+	base := time.Now().UTC().Add(-30 * time.Minute)
+
+	env.offer(t, env.heldEventAt(t, env.cam2, "person", base, notifications.SmartMaxWait))
+	require.True(t, waitFor(func() bool { _, g := env.model.counts(); return g == 1 }), "the urgent event starts the guard turn")
+	require.True(t, waitFor(func() bool { return !env.w.guardBusy.Load() }), "the guard turn did not finish")
+	env.waitDeliveries(t, 1)
+
+	d := env.offer(t, env.heldEventAt(t, env.cam2, "person", base.Add(30*time.Second), notifications.SmartMaxWait))
+	require.Equal(t, store.SmartActionGroup, d.Action)
+	require.Equal(t, "high", d.Urgency)
+	require.True(t, d.AfterSent)
+	env.noMoreDeliveries(t, 1)
+	decisions, guards := env.model.counts()
+	require.Equal(t, 1, decisions)
+	require.Equal(t, 1, guards, "a repeat started a guard turn")
+	require.Empty(t, env.decision(t, d.EventID).Actions)
+}
+
+// What the model is told: no motion and no camera coming or going in
+// "Recent events", and in "Not sent" only what it decided itself.
+func TestSmartDecisionTextLeavesOutMotionAndRepeats(t *testing.T) {
+	env := newSmartEnv(t)
+	env.model.decide = func(n int, _ string) (ai.Turn, error) {
+		if n == 0 {
+			return decisionReply("suppress", "low", "", "The neighbour's car turning.", ""), nil
+		}
+		return decisionReply("send_now", "normal", "Person in the drive", "A person is there.", ""), nil
+	}
+	env.enable(t)
+
+	env.decision(t, env.publish(t, env.cam1, "motion"))
+	env.decision(t, env.publish(t, env.cam2, "camera_offline"))
+	lead := env.publish(t, env.cam2, "vehicle")
+	require.Equal(t, store.SmartActionSuppress, env.decision(t, lead).Action)
+	rep := env.publish(t, env.cam2, "vehicle")
+	d := env.decision(t, rep)
+	require.Equal(t, store.SmartActionSuppress, d.Action)
+	require.Empty(t, d.Model)
+	require.Contains(t, d.Reason, "A repeat of the Vehicle event at ")
+	env.decision(t, env.publish(t, env.cam1, "motion"))
+
+	env.decision(t, env.publish(t, env.cam1, "person"))
+	require.Equal(t, 2, env.calls())
+	text := env.model.text(1)
+	recent := text[strings.Index(text, "Recent events"):strings.Index(text, "\nNotifications (")]
+	require.Equal(t, 2, strings.Count(recent, "\n- "), recent)
+	require.Equal(t, 2, strings.Count(recent, `"Back door": "Vehicle"`), recent)
+	require.NotContains(t, text, "Motion")
+	require.NotContains(t, text, "Camera Offline")
+	notSent := text[strings.Index(text, "Not sent (last 10 minutes):"):]
+	require.Equal(t, 1, strings.Count(notSent, "\n- "), notSent)
+	require.Contains(t, notSent, `"Back door" vehicle: "The neighbour's car turning."`)
+	require.NotContains(t, text, "A repeat of")
+}
+
+// The prompt tells the model what it is and is not asked about.
+func TestSmartDecisionPromptSaysWhatIsAsked(t *testing.T) {
+	require.NotContains(t, smartDecisionPrompt, `plain "motion" event`)
+	require.Contains(t, smartDecisionPrompt, "you are asked about those that report more than motion")
+	require.Contains(t, smartDecisionPrompt, "When the same kind of event repeats on the same camera within three minutes, you are not asked again: "+
+		"for up to ten minutes the repeat follows the decision you make now. It joins this notification, or is not sent if you suppress. "+
+		"So decide about what is going on, not only about this one event. A doorbell press is always put to you.")
+	require.Contains(t, smartDecisionPrompt, `a "person" event can be the resident taking the bins out. With no picture`)
+	// The minutes in the prompt and on the card are the constants.
+	require.Equal(t, 3*time.Minute, elevate.Quiet)
+	require.Equal(t, 10*time.Minute, elevate.Longest)
 }

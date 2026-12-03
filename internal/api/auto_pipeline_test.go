@@ -19,14 +19,23 @@ import (
 // The kinds of event that count are fixed, and so is what never does.
 func TestAutoKeepsOnlyTheEventKindsThatCount(t *testing.T) {
 	ev := func(cam, typ string) *events.Event {
-		return &events.Event{ID: "e", CameraID: cam, TypeID: typ}
+		return &events.Event{ID: "e", CameraID: cam, TypeID: typ, Source: "onvif"}
 	}
+	require.Len(t, autoEventKinds, 5, "the list is the owner's and is not added to")
 	for _, kind := range []string{"person", "vehicle", "doorbell", "line_cross", "tamper"} {
-		require.True(t, autoKeeps(ev("cam-a", kind)), kind)
+		require.True(t, autoEventKinds[kind], kind)
 	}
-	// Plain motion is too frequent to triage, and events a person
-	// makes in the client must never start an investigation.
-	for _, kind := range []string{"motion", "bookmark", "talk", ""} {
+	for kind := range autoEventKinds {
+		require.True(t, autoKeeps(ev("cam-a", kind)), kind)
+		require.True(t, autoKeeps(&events.Event{ID: "e", CameraID: "cam-a", TypeID: kind, Source: "detect"}), kind)
+		// What the assistant made itself never starts an incident.
+		require.False(t, autoKeeps(&events.Event{ID: "e", CameraID: "cam-a", TypeID: kind, Source: store.EventSourceAI}), kind)
+	}
+	// Plain motion and a camera going offline are not more than motion,
+	// and events a person makes in the client must never start an
+	// investigation. Kinds the shared rule allows but the list does not
+	// (an animal, a package) do not either.
+	for _, kind := range []string{"motion", "camera_offline", "camera_online", "bookmark", "talk", "animal", "package", ""} {
 		require.False(t, autoKeeps(ev("cam-a", kind)), kind)
 	}
 	require.False(t, autoKeeps(ev("", "person")), "an event with no camera")
@@ -112,8 +121,10 @@ func TestAutoGroupsEventsIntoIncidentsAndScoresThem(t *testing.T) {
 	require.NotContains(t, text, "Garage")
 	require.NotContains(t, text, "Earlier incidents")
 
-	// An event after the window is a second incident.
-	third := env.incidentWith(t, env.cam1, "person")
+	// An event after the window is a second incident. It is on a
+	// camera that has reported nothing yet: a person at the driveway
+	// again this soon would be a repeat (see auto_elevate_test.go).
+	third := env.incidentWith(t, env.cam3, "person")
 	list = env.settled(t, 2)
 	require.Equal(t, []string{third}, list[1].EventIDs)
 	require.Equal(t, 31, *list[1].Score)
@@ -491,7 +502,9 @@ func TestAutoRestartTakesUpRecentLeftoversAndCatchesUp(t *testing.T) {
 	stored("ev-old", 20*time.Minute)   // before the catch-up window
 	stored("ev-known", 6*time.Minute)  // already in an incident
 	stored("ev-scored", 7*time.Minute) // in an incident that had its score
-	stored("ev-missed", 5*time.Minute) // arrived while the recorder was down
+	// Arrived while the recorder was down, more than the quiet period
+	// after the last event that is in an incident: a new visit.
+	stored("ev-missed", 2*time.Minute)
 	ninety := 90
 	for _, in := range []*store.AIIncident{
 		// A crash left these two as they were.

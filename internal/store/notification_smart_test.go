@@ -587,3 +587,233 @@ func TestSmart_RecentListCountPrune(t *testing.T) {
 		t.Errorf("a waiting notification was pruned")
 	}
 }
+
+// repeat carries out the decision about a repeat: an event that was
+// not shown to the assistant and follows what was decided about the
+// event it repeats. It carries no title, summary or model of its own.
+func (b *smartBench) repeat(eventID, action, group, shown string) (*SmartNotification, error) {
+	b.t.Helper()
+	return b.s.SmartNotifications.Apply(context.Background(), SmartApply{
+		Decision: SmartDecision{
+			EventID: eventID, CameraID: b.cam, EventKind: "person", OccurredAt: b.now,
+			Action: action, Reason: "A repeat.",
+		},
+		GroupID: group, GroupShown: shown, Repeat: true, Now: b.now, Quiet: b.quiet, MaxHold: b.maxHld,
+	})
+}
+
+// A repeat joining a waiting notification adds its event and targets
+// and lets it wait again; what the notification says stays.
+func TestSmartApplyRepeat_PendingGroupKeepsItsWords(t *testing.T) {
+	b := newSmartBench(t)
+	start := b.now
+	ev1 := b.heldEvent(b.tgtA)
+	p := b.mustApply(ev1, SmartActionGroup, SmartUrgencyNormal, "Car in the drive", "")
+
+	b.now = start.Add(10 * time.Second)
+	ev2 := b.heldEvent(b.tgtB)
+	got, err := b.repeat(ev2, SmartActionGroup, p.ID, SmartNotificationSent)
+	if err != nil {
+		t.Fatalf("repeat: %v", err)
+	}
+	if got.ID != p.ID || got.State != SmartNotificationPending || got.Title != "Car in the drive" ||
+		got.Summary != "Summary of Car in the drive" || got.Urgency != SmartUrgencyNormal || got.Model != "model-x" ||
+		!reflect.DeepEqual(got.TargetIDs, []string{b.tgtA, b.tgtB}) ||
+		!got.SendAt.Equal(b.now.Add(b.quiet)) || !got.HoldUntil.Equal(start.Add(b.maxHld)) || !got.UpdatedAt.Equal(b.now) {
+		t.Fatalf("a repeat changed more than targets and times: %+v", got)
+	}
+	d := b.decision(ev2)
+	if d.Action != SmartActionGroup || d.NotificationID != p.ID || d.Urgency != SmartUrgencyNormal ||
+		d.Model != "" || d.Title != "" || d.Summary != "" || d.Reason != "A repeat." || d.AfterSent {
+		t.Errorf("decision of the repeat: %+v", d)
+	}
+	if st := b.states(ev2); !reflect.DeepEqual(st, map[string]int{"merged": 1}) {
+		t.Errorf("outbox rows: %v", st)
+	}
+
+	// Joining late cannot push it past its limit.
+	b.now = start.Add(55 * time.Second)
+	ev3 := b.heldEvent(b.tgtA)
+	got, err = b.repeat(ev3, SmartActionGroup, p.ID, "")
+	if err != nil || !got.SendAt.Equal(start.Add(b.maxHld)) || got.Title != "Car in the drive" {
+		t.Fatalf("the hold limit was not kept: %+v %v", got, err)
+	}
+	if b.count("smart_notifications") != 1 {
+		t.Errorf("joining must not create notifications")
+	}
+	if ds, err := b.s.SmartNotifications.Decisions(context.Background(), p.ID); err != nil || len(ds) != 3 {
+		t.Errorf("want the three events in the notification, got %d (%v)", len(ds), err)
+	}
+}
+
+// A repeat of something already sent sends nothing more, unless it has
+// a target the sent message never reached: that target gets the sent
+// notification's words, never the repeat's (it has none).
+func TestSmartApplyRepeat_SentGroup(t *testing.T) {
+	b := newSmartBench(t)
+	ev1 := b.heldEvent(b.tgtA)
+	s := b.mustApply(ev1, SmartActionSendNow, SmartUrgencyHigh, "Person at the gate", "")
+	b.markSent(s)
+
+	// GroupShown "pending" would promise a model's event a message of
+	// its own. A repeat is never promised one.
+	for _, shown := range []string{SmartNotificationSent, SmartNotificationPending, ""} {
+		ev := b.heldEvent(b.tgtA)
+		got, err := b.repeat(ev, SmartActionGroup, s.ID, shown)
+		if err != nil {
+			t.Fatalf("shown %q: %v", shown, err)
+		}
+		if got.ID != s.ID || got.State != SmartNotificationSent || got.Title != "Person at the gate" {
+			t.Fatalf("shown %q: the sent notification must stay as it was: %+v", shown, got)
+		}
+		d := b.decision(ev)
+		if !d.AfterSent || d.NotificationID != s.ID || d.Urgency != SmartUrgencyHigh || d.Model != "" {
+			t.Errorf("shown %q: decision %+v", shown, d)
+		}
+		if st := b.states(ev); !reflect.DeepEqual(st, map[string]int{"merged": 1}) {
+			t.Errorf("shown %q: outbox rows %v", shown, st)
+		}
+	}
+	if b.count("smart_notifications") != 1 {
+		t.Fatalf("nothing more should be sent")
+	}
+
+	ev3 := b.heldEvent(b.tgtA, b.tgtB)
+	f, err := b.repeat(ev3, SmartActionGroup, s.ID, SmartNotificationSent)
+	if err != nil {
+		t.Fatalf("repeat with a new target: %v", err)
+	}
+	if f.ID == s.ID || f.Follows != s.ID || !reflect.DeepEqual(f.TargetIDs, []string{b.tgtB}) ||
+		f.State != SmartNotificationPending || !f.SendAt.Equal(b.now) || !f.HoldUntil.Equal(b.now) ||
+		f.Title != "Person at the gate" || f.Summary != "Summary of Person at the gate" ||
+		f.Urgency != SmartUrgencyHigh || f.Model != "model-x" {
+		t.Fatalf("follow-up for the new target: %+v", f)
+	}
+	if d := b.decision(ev3); d.NotificationID != f.ID || d.AfterSent || d.Model != "" {
+		t.Errorf("decision should name the follow-up, which is still to be sent: %+v", d)
+	}
+}
+
+// A target that got a follow-up is not sent another by each later
+// repeat, and neither is a target the notification the leader followed
+// had already reached.
+func TestSmartApplyRepeat_SentGroupFollowUpOnce(t *testing.T) {
+	b := newSmartBench(t)
+
+	// A target starts matching after the leader was sent.
+	s := b.mustApply(b.heldEvent(b.tgtA), SmartActionSendNow, SmartUrgencyHigh, "Person at the gate", "")
+	b.markSent(s)
+	first := b.heldEvent(b.tgtA, b.tgtB)
+	f, err := b.repeat(first, SmartActionGroup, s.ID, SmartNotificationSent)
+	if err != nil || f.Follows != s.ID || !reflect.DeepEqual(f.TargetIDs, []string{b.tgtB}) {
+		t.Fatalf("the first repeat should follow up to the new target: %+v %v", f, err)
+	}
+	// The follow-up counts while it is still to be sent, and after.
+	for _, sent := range []bool{false, true} {
+		if sent {
+			b.markSent(f)
+		}
+		ev := b.heldEvent(b.tgtA, b.tgtB)
+		got, err := b.repeat(ev, SmartActionGroup, s.ID, SmartNotificationSent)
+		if err != nil || got.ID != s.ID {
+			t.Fatalf("sent %v: a later repeat must join the sent notification: %+v %v", sent, got, err)
+		}
+		if d := b.decision(ev); !d.AfterSent || d.NotificationID != s.ID {
+			t.Errorf("sent %v: decision %+v", sent, d)
+		}
+		if st := b.states(ev); !reflect.DeepEqual(st, map[string]int{"merged": 2}) {
+			t.Errorf("sent %v: outbox rows %v", sent, st)
+		}
+	}
+	if n := b.count("smart_notifications"); n != 2 {
+		t.Fatalf("want the notification and one follow-up, got %d notifications", n)
+	}
+
+	// The leader was grouped into a sent notification that had reached
+	// one of its two targets, so its own notification names only the
+	// other. Its repeats send the first target nothing.
+	n0 := b.mustApply(b.heldEvent(b.tgtA), SmartActionSendNow, SmartUrgencyNormal, "Car in the drive", "")
+	b.markSent(n0)
+	n2 := b.mustApply(b.heldEvent(b.tgtA, b.tgtB), SmartActionGroup, SmartUrgencyNormal, "Car still there", n0.ID)
+	if n2.ID == n0.ID || n2.Follows != n0.ID || !reflect.DeepEqual(n2.TargetIDs, []string{b.tgtB}) {
+		t.Fatalf("the leader's notification: %+v", n2)
+	}
+	b.markSent(n2)
+	before := b.count("smart_notifications")
+	for i := 0; i < 3; i++ {
+		ev := b.heldEvent(b.tgtA, b.tgtB)
+		got, err := b.repeat(ev, SmartActionGroup, n2.ID, SmartNotificationSent)
+		if err != nil || got.ID != n2.ID {
+			t.Fatalf("repeat %d: %+v %v", i, got, err)
+		}
+		if d := b.decision(ev); !d.AfterSent || d.NotificationID != n2.ID {
+			t.Errorf("repeat %d: decision %+v", i, d)
+		}
+	}
+	if n := b.count("smart_notifications"); n != before {
+		t.Fatalf("repeats sent %d more notifications", n-before)
+	}
+}
+
+func TestSmartApplyRepeat_SuppressLateAndMistakes(t *testing.T) {
+	b := newSmartBench(t)
+	ctx := context.Background()
+
+	// Not sent, as a model's suppress.
+	ev := b.heldEvent(b.tgtA, b.tgtB)
+	n, err := b.repeat(ev, SmartActionSuppress, "", "")
+	if err != nil || n != nil {
+		t.Fatalf("suppress: %+v %v", n, err)
+	}
+	if st := b.states(ev); !reflect.DeepEqual(st, map[string]int{"suppressed": 2}) {
+		t.Errorf("outbox rows: %v", st)
+	}
+	if d := b.decision(ev); d.Action != SmartActionSuppress || d.NotificationID != "" || d.Model != "" || d.Reason != "A repeat." {
+		t.Errorf("decision: %+v", d)
+	}
+
+	// A repeat never starts a notification: these are programming
+	// mistakes and change nothing.
+	ev2 := b.heldEvent(b.tgtA)
+	lead := b.mustApply(b.heldEvent(b.tgtA), SmartActionGroup, SmartUrgencyLow, "Waiting", "")
+	for name, call := range map[string]func() (*SmartNotification, error){
+		"send_now":              func() (*SmartNotification, error) { return b.repeat(ev2, SmartActionSendNow, "", "") },
+		"send_now with group":   func() (*SmartNotification, error) { return b.repeat(ev2, SmartActionSendNow, lead.ID, "") },
+		"group without a group": func() (*SmartNotification, error) { return b.repeat(ev2, SmartActionGroup, "", "") },
+	} {
+		if _, err := call(); err == nil || errors.Is(err, ErrSmartLate) || errors.Is(err, ErrSmartUnknownGroup) {
+			t.Errorf("%s: err = %v, want a refusal", name, err)
+		}
+	}
+	if st := b.states(ev2); !reflect.DeepEqual(st, map[string]int{"held": 1}) {
+		t.Errorf("a refused repeat changed the held rows: %v", st)
+	}
+	if got, _ := b.s.SmartNotifications.Get(ctx, lead.ID); got == nil || got.Title != "Waiting" || !got.SendAt.Equal(lead.SendAt) {
+		t.Errorf("a refused repeat changed the notification: %+v", got)
+	}
+
+	// The notification it would join is gone: the rows stay held.
+	if _, err := b.repeat(ev2, SmartActionGroup, "no-such-notification", ""); !errors.Is(err, ErrSmartUnknownGroup) {
+		t.Errorf("unknown group: %v", err)
+	}
+	if st := b.states(ev2); !reflect.DeepEqual(st, map[string]int{"held": 1}) {
+		t.Errorf("held rows changed: %v", st)
+	}
+
+	// The ordinary notification has gone out already.
+	if _, err := b.s.NotificationOutbox.ReleaseHeldEvent(ctx, ev2); err != nil {
+		t.Fatal(err)
+	}
+	before := b.count("smart_notification_decisions")
+	for _, action := range []string{SmartActionGroup, SmartActionSuppress} {
+		if _, err := b.repeat(ev2, action, lead.ID, ""); !errors.Is(err, ErrSmartLate) {
+			t.Errorf("%s: err = %v, want ErrSmartLate", action, err)
+		}
+	}
+	if st := b.states(ev2); !reflect.DeepEqual(st, map[string]int{"pending": 1}) {
+		t.Errorf("outbox rows changed: %v", st)
+	}
+	if b.count("smart_notification_decisions") != before {
+		t.Errorf("a late repeat left a decision behind")
+	}
+}

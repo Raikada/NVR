@@ -9,13 +9,16 @@ const (
 	// SmartDecisionSendNow: a notification went out at once.
 	SmartDecisionSendNow SmartDecisionAction = "send_now"
 	// SmartDecisionGroup: the event was put with a notification that
-	// was waiting or had already gone out.
+	// was waiting or had already gone out. Without a model it is a
+	// repeat that joined the notification of the event it repeats.
 	SmartDecisionGroup SmartDecisionAction = "group"
-	// SmartDecisionSuppress: nothing was sent.
+	// SmartDecisionSuppress: nothing was sent. Without a model it is a
+	// repeat of an event the assistant decided not to send.
 	SmartDecisionSuppress SmartDecisionAction = "suppress"
-	// SmartDecisionPassed: the assistant did not decide (it was off,
-	// too slow, or its answer could not be used), so the ordinary
-	// notification was sent.
+	// SmartDecisionPassed: the assistant did not decide (the event is
+	// plain motion or a camera going offline or coming back, which it
+	// is never shown; or it was off, too slow, or its answer could not
+	// be used), so the ordinary notification was sent.
 	SmartDecisionPassed SmartDecisionAction = "passed"
 )
 
@@ -33,7 +36,12 @@ type SmartDecision struct {
 	Title   string `json:"title,omitempty"`
 	Summary string `json:"summary,omitempty"`
 	Reason  string `json:"reason,omitempty"`
-	Model   string `json:"model,omitempty"`
+	// Model is the model that was asked about this event. It is absent
+	// when none was asked: the event was not shown to the assistant by
+	// rule (plain motion, a camera going offline or coming back), it
+	// repeats an event already decided on and follows that decision, or
+	// the assistant was off or too slow.
+	Model string `json:"model,omitempty"`
 	// NotificationID is the combined notification the event ended in.
 	NotificationID string `json:"notification_id,omitempty"`
 	// NotificationState is where that notification stands now:

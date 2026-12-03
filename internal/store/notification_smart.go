@@ -20,9 +20,9 @@ const (
 	SmartActionSendNow  = "send_now"
 	SmartActionGroup    = "group"
 	SmartActionSuppress = "suppress"
-	// SmartActionPassed: the assistant did not decide (it was off,
-	// slow, or its answer could not be used), so the ordinary
-	// notification went out.
+	// SmartActionPassed: the assistant did not decide (the event is
+	// one it is never shown, or it was off, slow, or its answer could
+	// not be used), so the ordinary notification went out.
 	SmartActionPassed = "passed"
 
 	SmartUrgencyLow    = "low"
@@ -115,6 +115,12 @@ type SmartApply struct {
 	// to join it; MaxHold is the longest it is ever held.
 	Quiet   time.Duration
 	MaxHold time.Duration
+	// Repeat: the event repeats one the assistant already decided about
+	// and was not shown to it. Decision.Action is then suppress, or
+	// group with a GroupID. The notification it joins keeps its own
+	// title, summary, urgency and model whatever Decision carries, and
+	// the event is never promised a message of its own.
+	Repeat bool
 }
 
 // SmartNotificationsRepo stores combined notifications and the
@@ -269,6 +275,25 @@ func minusStrings(a, b []string) []string {
 	return out
 }
 
+// smartTargetsReached returns the targets that have, or are about to
+// have, a message about what the sent notification n covers: its own,
+// those of the notification it follows, and those of the notifications
+// that follow it.
+func smartTargetsReached(ctx context.Context, db queryer, n *SmartNotification) ([]string, error) {
+	lists, err := queryStrings(ctx, db, `
+		SELECT target_ids_json FROM smart_notifications
+		WHERE follows = ? OR (? <> '' AND id = ?)
+		ORDER BY created_at, id`, n.ID, n.Follows, n.Follows)
+	if err != nil {
+		return nil, err
+	}
+	reached := unionStrings(n.TargetIDs, nil)
+	for _, list := range lists {
+		reached = unionStrings(reached, decodeStrings(list))
+	}
+	return reached, nil
+}
+
 func getSmartNotification(ctx context.Context, db queryer, id string) (*SmartNotification, error) {
 	n, err := scanSmartNotification(db.QueryRowContext(ctx,
 		`SELECT `+smartNotificationCols+` FROM smart_notifications WHERE id = ?`, id))
@@ -328,6 +353,17 @@ func putSmartDecision(ctx context.Context, db execer, d *SmartDecision) error {
 //	                         meant the event to go out with it, but it went out meanwhile:
 //	                         a new notification that follows it, held for the quiet period
 //
+// A repeat (in.Repeat) was not shown to the assistant, so it changes
+// nothing a person reads:
+//
+//	suppress                 nothing is sent, as above
+//	group, pending group     the group gains this event and its targets and waits another
+//	                         quiet period (never past its limit); its title, summary,
+//	                         urgency and model stay
+//	group, sent group        nothing more is sent, unless this event has targets the sent
+//	                         one never went to: they get a notification that follows it,
+//	                         with the sent one's title, summary, urgency and model
+//
 // The decision row is written in every case and names the notification
 // the event ended in. Apply returns that notification, or nil when the
 // event was suppressed. "Sent now" means SendAt is Now: the caller
@@ -341,6 +377,9 @@ func (r *SmartNotificationsRepo) Apply(ctx context.Context, in SmartApply) (*Sma
 	}
 	if d.EventID == "" {
 		return nil, errors.New("a decision needs the id of its event")
+	}
+	if in.Repeat && (d.Action == SmartActionSendNow || (d.Action == SmartActionGroup && in.GroupID == "")) {
+		return nil, errors.New("a repeat joins a notification or is not sent; it never starts one")
 	}
 	now := in.Now.UTC()
 	d.DecidedAt = now
@@ -388,10 +427,17 @@ func (r *SmartNotificationsRepo) Apply(ctx context.Context, in SmartApply) (*Sma
 		}
 	}
 
+	// What a new notification says: the decision's words, or for a
+	// repeat those of the notification it joins.
+	said := SmartNotification{Urgency: d.Urgency, Title: d.Title, Summary: d.Summary, Model: d.Model}
+	if in.Repeat {
+		said = SmartNotification{Urgency: group.Urgency, Title: group.Title, Summary: group.Summary, Model: group.Model}
+		d.Urgency = group.Urgency
+	}
 	create := func(follows string, to []string, sendAt, holdUntil time.Time) (string, error) {
 		n := &SmartNotification{
-			ID: uuid.NewString(), State: SmartNotificationPending, Urgency: d.Urgency, Title: d.Title,
-			Summary: d.Summary, Follows: follows, Model: d.Model, TargetIDs: to,
+			ID: uuid.NewString(), State: SmartNotificationPending, Urgency: said.Urgency, Title: said.Title,
+			Summary: said.Summary, Follows: follows, Model: said.Model, TargetIDs: to,
 			SendAt: sendAt, HoldUntil: holdUntil, CreatedAt: now, UpdatedAt: now,
 		}
 		return n.ID, insertSmartNotification(ctx, tx, n)
@@ -399,6 +445,16 @@ func (r *SmartNotificationsRepo) Apply(ctx context.Context, in SmartApply) (*Sma
 
 	var id string
 	switch {
+	case in.Repeat && group.State == SmartNotificationPending:
+		id = group.ID
+		sendAt := now.Add(in.Quiet)
+		if sendAt.After(group.HoldUntil) {
+			sendAt = group.HoldUntil
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE smart_notifications SET target_ids_json = ?, send_at = ?, updated_at = ? WHERE id = ?`,
+			encodeStrings(unionStrings(group.TargetIDs, targets)), FormatTime(sendAt), FormatTime(now), group.ID)
+
 	case group == nil && d.Action == SmartActionSendNow:
 		id, err = create("", targets, now, now)
 
@@ -427,7 +483,7 @@ func (r *SmartNotificationsRepo) Apply(ctx context.Context, in SmartApply) (*Sma
 		// serious: a second message that points back at the first.
 		id, err = create(group.ID, targets, now, now)
 
-	case in.GroupShown == SmartNotificationPending:
+	case in.GroupShown == SmartNotificationPending && !in.Repeat:
 		// The assistant chose to add the event to a notification that
 		// was still waiting, and that one went out while it was
 		// deciding. The event was promised a message, so it gets one
@@ -437,10 +493,18 @@ func (r *SmartNotificationsRepo) Apply(ctx context.Context, in SmartApply) (*Sma
 	default:
 		// The group has gone out and this event adds nothing urgent.
 		// The log says so, because nothing is sent for this event
-		// unless a target the first message never reached needs one.
+		// unless a target needs one: a target reached neither by the
+		// first message, nor by the one that message follows, nor by
+		// one that already follows it. Without the last two every
+		// repeat would send such a target the same words again.
 		id = group.ID
 		d.AfterSent = true
-		if fresh := minusStrings(targets, group.TargetIDs); len(fresh) > 0 {
+		var reached []string
+		reached, err = smartTargetsReached(ctx, tx, group)
+		if err != nil {
+			return nil, err
+		}
+		if fresh := minusStrings(targets, reached); len(fresh) > 0 {
 			id, err = create(group.ID, fresh, now, now)
 			d.AfterSent = false
 		}
