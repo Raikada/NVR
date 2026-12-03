@@ -211,7 +211,7 @@ func TestSmartFailingJudgeDoesNotStopTheNotification(t *testing.T) {
 	require.Len(t, asked, 1)
 	require.Equal(t, events.Judgement{
 		Task: defs.EventTaskNotification, Model: "claude-opus-5-5", Title: "Person in the drive",
-		Summary: "Summary: Person in the drive", Urgency: "normal",
+		Summary: "Summary: Person in the drive", Urgency: "normal", Alert: true,
 	}, asked[0])
 	require.Nil(t, env.storedEvent(t, id).Assistant)
 }

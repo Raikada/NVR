@@ -677,6 +677,28 @@ func TestJudge_TriageOnly(t *testing.T) {
 	}
 }
 
+// Once the assistant has said an event deserves attention, a later
+// judgement does not take that back.
+func TestJudge_AlertSticks(t *testing.T) {
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.report("cam-1", "person", "amcrest", "", 0)
+	high, low := 80, 15
+	got, err := h.svc.Judge(ctx, ev.ID, Judgement{Task: defs.EventTaskTriage, Model: "m", Summary: "Someone at the window.", Score: &high, Alert: true})
+	if err != nil || !got.Assistant.Alert {
+		t.Fatalf("flagged: %+v err %v", got.Assistant, err)
+	}
+	got, err = h.svc.Judge(ctx, ev.ID, Judgement{Task: defs.EventTaskTriage, Model: "m", Summary: "They left.", Score: &low})
+	if err != nil || !got.Assistant.Alert || *got.Assistant.Score != 15 {
+		t.Fatalf("after a lower score: %+v err %v", got.Assistant, err)
+	}
+	other := h.report("cam-2", "person", "amcrest", "", 0)
+	got, err = h.svc.Judge(ctx, other.ID, Judgement{Task: defs.EventTaskTriage, Model: "m", Summary: "A neighbour.", Score: &low})
+	if err != nil || got.Assistant.Alert {
+		t.Fatalf("let go: %+v err %v", got.Assistant, err)
+	}
+}
+
 func TestJudge_Errors(t *testing.T) {
 	h := newOneHarness(t)
 	ctx := context.Background()

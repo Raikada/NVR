@@ -523,6 +523,7 @@ func (r *autoRun) triageIncident(in *store.AIIncident) {
 		score := t.Score
 		p.api.judgeEvent(ctx, p.judge, id, events.Judgement{
 			Task: defs.EventTaskTriage, Model: res.Model, Summary: t.Reason, Score: &score, Category: t.Category,
+			Alert: score >= autoThreshold,
 		})
 	}
 	p.api.emitAudit(defs.AuditLogEntryInput{

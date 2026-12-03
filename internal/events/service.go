@@ -380,11 +380,20 @@ func (s *Service) Judge(ctx context.Context, eventID string, j Judgement) (*Even
 	stepsJSON, _ := json.Marshal(steps)
 
 	assistantJSON := ""
-	if had := rowAssistant(stored); j.Task == defs.EventTaskNotification || had == nil || had.Task == defs.EventTaskTriage {
+	had := rowAssistant(stored)
+	alert := j.Alert || (had != nil && had.Alert)
+	if j.Task == defs.EventTaskNotification || had == nil || had.Task == defs.EventTaskTriage {
 		raw, _ := json.Marshal(defs.EventAssistant{
 			Task: j.Task, Title: j.Title, Summary: j.Summary, Urgency: j.Urgency,
-			Score: j.Score, Category: j.Category, Model: j.Model, At: at,
+			Score: j.Score, Category: j.Category, Alert: alert, Model: j.Model, At: at,
 		})
+		assistantJSON = string(raw)
+	} else if alert && !had.Alert {
+		// What was said about the one event is kept; that an incident it
+		// belongs to is worth attention is added to it.
+		kept := *had
+		kept.Alert = true
+		raw, _ := json.Marshal(kept)
 		assistantJSON = string(raw)
 	}
 
@@ -681,6 +690,7 @@ func (s *Service) List(ctx context.Context, f ListFilter) ([]*Event, string, err
 		To:        f.To,
 		MinSev:    f.MinSev,
 		OnlyUnack: f.OnlyUnack,
+		Alerts:    f.Alerts,
 		Cursor:    f.Cursor,
 		Limit:     f.Limit,
 	}

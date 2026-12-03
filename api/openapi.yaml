@@ -3180,6 +3180,7 @@ components:
         summary: { type: string, description: 'A sentence or two.' }
         urgency: { type: string, enum: [low, normal, high], description: 'From a notification decision.' }
         score: { type: integer, minimum: 0, maximum: 100, description: 'From triage.' }
+        alert: { type: boolean, description: 'The assistant decided this event deserves the owner\'s attention: triage scored it 70 or more, or a notification decision did not suppress it. Once true it stays true. Absent when false.' }
         category: { type: string, description: 'From triage.' }
         model: { type: string, description: 'The model that judged it: the one chosen on the AI assistant card.' }
         at: { type: string, format: date-time }
@@ -6845,6 +6846,22 @@ paths:
             matches. Only a recorder with its event store takes it.
           schema:
             type: string
+        - name: alerts
+          in: query
+          required: false
+          description: |
+            `true` lists only what deserves the owner's attention.
+            While the assistant reviews events (auto investigations or
+            smart notifications is on) that is: a camera going
+            offline, tampering and audio alarms, any event whose
+            severity is above `info`, and the events the assistant
+            flagged (`assistant.alert`, a triage score of 70 or more,
+            or high urgency). An event the assistant looked at and let
+            go, and one it never looked at, is left out; both remain
+            in the list without this parameter. While the assistant
+            reviews nothing the parameter changes nothing.
+          schema:
+            type: boolean
         - name: profile_id
           in: query
           required: false

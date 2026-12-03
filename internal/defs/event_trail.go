@@ -98,14 +98,17 @@ type EventStep struct {
 
 // EventAssistant is what the assistant made of an event.
 type EventAssistant struct {
-	Task     string    `json:"task"`               // notification | triage
-	Title    string    `json:"title,omitempty"`    // a few words; from a notification decision
-	Summary  string    `json:"summary"`            // a sentence or two
-	Urgency  string    `json:"urgency,omitempty"`  // low | normal | high; from a notification decision
-	Score    *int      `json:"score,omitempty"`    // 0..100; from triage
-	Category string    `json:"category,omitempty"` // from triage
-	Model    string    `json:"model"`
-	At       time.Time `json:"at"`
+	Task     string `json:"task"`               // notification | triage
+	Title    string `json:"title,omitempty"`    // a few words; from a notification decision
+	Summary  string `json:"summary"`            // a sentence or two
+	Urgency  string `json:"urgency,omitempty"`  // low | normal | high; from a notification decision
+	Score    *int   `json:"score,omitempty"`    // 0..100; from triage
+	Category string `json:"category,omitempty"` // from triage
+	// Alert: the assistant found the event worth the owner's attention
+	// (a notification it sent, or a triage score at the threshold).
+	Alert bool      `json:"alert,omitempty"`
+	Model string    `json:"model"`
+	At    time.Time `json:"at"`
 }
 
 // EventRecognition is who and what was recognised on an event.

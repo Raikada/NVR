@@ -9,6 +9,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -192,6 +193,10 @@ func (a *API) onV1EventsListDB(ctx *gin.Context) {
 		filter.MinSev = v
 	}
 	filter.OnlyUnack = ctx.Query("unacknowledged") == "true"
+	// alerts=true asks for what belongs in alerts. While the assistant
+	// reviews events that is what it found worth attention and what
+	// nobody should miss; while it does not, it is every event.
+	filter.Alerts = ctx.Query("alerts") == "true" && a.assistantReviewsEvents(ctx.Request.Context())
 	filter.Cursor = ctx.Query("cursor")
 	if v := ctx.Query("items_per_page"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -298,4 +303,21 @@ func (a *API) onV1CameraBookmarkPost(ctx *gin.Context) {
 	})
 	w := a.eventDBWireFromRow(ctx, ev)
 	ctx.JSON(http.StatusCreated, &w)
+}
+
+// assistantReviewsEvents reports whether the assistant looks at events
+// as they come in: auto investigations or smart notifications is on.
+func (a *API) assistantReviewsEvents(ctx context.Context) bool {
+	a.mutex.RLock()
+	reg := a.Extensions
+	a.mutex.RUnlock()
+	if reg == nil {
+		return false
+	}
+	for _, id := range []string{autoExtensionID, smartExtensionID} {
+		if ext, err := reg.Get(ctx, id); err == nil && ext.Enabled {
+			return true
+		}
+	}
+	return false
 }

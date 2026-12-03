@@ -765,6 +765,7 @@ func (w *smartWorker) handle(r *smartRun, e notifications.SmartEvent) {
 	judgeCtx, cancelJudge := r.writeCtx()
 	a.judgeEvent(judgeCtx, w.judge, e.Event.ID, events.Judgement{
 		Task: defs.EventTaskNotification, Model: model, Title: dec.Title, Summary: summary, Urgency: dec.Urgency,
+		Alert: dec.Action != store.SmartActionSuppress,
 	})
 	cancelJudge()
 

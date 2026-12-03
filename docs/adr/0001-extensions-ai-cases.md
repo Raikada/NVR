@@ -3660,6 +3660,38 @@ The chat stream now writes a comment line (`: waiting`) every three
 seconds while it has nothing else to send. A turn ended this way is
 recorded as stopped, so it still has no `error`.
 
+### 27. Alerts are what the assistant flagged (owner, 2026-12-03)
+
+The owner: "If AI reviews a bunch of events and decides none of them
+are worth my attention then they shouldn't be in alerts." Until now
+the Alerts page listed every event, so a day of people walking past
+filled it whatever the assistant thought.
+
+An event and an alert are now two things. Every event is still
+stored and found in Search. `GET /v1/events?alerts=true` lists the
+alerts, and while the assistant reviews events (auto investigations
+or smart notifications is on) an alert is:
+
+- a camera going offline, tampering or an audio alarm, and any event
+  with a severity above `info`: these never wait for a model;
+- an event the assistant flagged: triage scored its incident at the
+  investigation threshold (70) or more, or a notification decision
+  did anything but suppress it. The verdict is kept on the event as
+  `assistant.alert` and is sticky: a later, lower judgement does not
+  take an alert back.
+
+An event the assistant never looked at is not an alert. Motion that
+never became a person or a vehicle is not sent to the model at all,
+and counting it would refill the page with exactly what the owner
+asked to be rid of. The cost: if the assistant cannot review (no
+connection, provider down), ordinary events do not reach Alerts until
+it can; critical ones still do. With the assistant reviewing nothing
+the parameter changes nothing and Alerts lists every event as before.
+
+The threshold is one constant (`store.AlertScore`), shared by the
+query and by auto investigations. No setting, no migration: events
+judged before this change count by their stored score and urgency.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is

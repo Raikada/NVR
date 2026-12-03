@@ -63,8 +63,12 @@ type ListEventsFilter struct {
 	To        time.Time // zero = unbounded
 	MinSev    string    // empty = any
 	OnlyUnack bool
-	Cursor    string // id of the last event seen
-	Limit     int    // capped at 500
+	// Alerts keeps only what an owner should look at when the assistant
+	// reviews events: the types nobody should miss, anything above info,
+	// and what the assistant found worth attention.
+	Alerts bool
+	Cursor string // id of the last event seen
+	Limit  int    // capped at 500
 }
 
 // EventsRepo provides CRUD over events.
@@ -417,6 +421,17 @@ func (r *EventsRepo) List(ctx context.Context, f ListEventsFilter) ([]*Event, st
 	if f.OnlyUnack {
 		sb.WriteString(" AND acknowledged_at IS NULL")
 	}
+	if f.Alerts {
+		// The score and the urgency stand in for "alert" on events
+		// judged before that was recorded.
+		sb.WriteString(` AND (type_id IN ('camera_offline', 'tamper', 'audio_alarm')
+			OR severity IN ('warning', 'critical')
+			OR (assistant_json IS NOT NULL AND assistant_json <> '' AND (
+				json_extract(assistant_json, '$.alert') = 1
+				OR json_extract(assistant_json, '$.score') >= ?
+				OR json_extract(assistant_json, '$.urgency') = 'high')))`)
+		args = append(args, AlertScore)
+	}
 	if f.Cursor != "" {
 		// Everything after the cursor's event in (occurred_at, id) order.
 		sb.WriteString(` AND (occurred_at < (SELECT occurred_at FROM events WHERE id = ?)
@@ -594,3 +609,8 @@ func (r *EventsRepo) AcknowledgeAll(ctx context.Context, cameraID string, before
 	n, err := res.RowsAffected()
 	return int(n), err
 }
+
+// AlertScore is the triage score from which an event is worth the
+// owner's attention. The assistant opens an investigation at the same
+// score.
+const AlertScore = 70

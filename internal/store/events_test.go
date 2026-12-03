@@ -694,3 +694,51 @@ func TestEvents_JoinUpgradesOnlyMotion(t *testing.T) {
 		t.Fatalf("an upgrade of a missing event: got %v, want ErrEventNotFound", err)
 	}
 }
+
+// The alerts filter keeps the types nobody should miss and what the
+// assistant found worth attention, and nothing it looked at and let go.
+func TestEventsListAlerts(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	if err := s.Cameras.Insert(ctx, &Camera{ID: "cam-a", Name: "a", SourceType: "rtsp", SourceURL: "rtsp://x/s", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	add := func(id, typeID, assistant string) {
+		t.Helper()
+		if err := s.Events.Insert(ctx, &Event{
+			ID: id, CameraID: "cam-a", TypeID: typeID, Source: "detect", OccurredAt: now, Severity: "info",
+			PayloadJSON: `{}`, ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if assistant != "" {
+			if _, err := s.Events.SetAssistant(ctx, id, assistant, `[]`); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	add("plain", "motion", "")
+	add("dismissed", "person", `{"task":"triage","summary":"x","score":20,"model":"m"}`)
+	add("scored", "person", `{"task":"triage","summary":"x","score":70,"model":"m"}`)
+	add("flagged", "vehicle", `{"task":"notification","summary":"x","alert":true,"model":"m"}`)
+	add("quiet", "vehicle", `{"task":"notification","summary":"x","urgency":"low","model":"m"}`)
+	add("offline", "camera_offline", "")
+	rows, _, err := s.Events.List(ctx, ListEventsFilter{Alerts: true, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, r := range rows {
+		got[r.ID] = true
+	}
+	want := map[string]bool{"scored": true, "flagged": true, "offline": true}
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for id := range want {
+		if !got[id] {
+			t.Fatalf("missing %s in %v", id, got)
+		}
+	}
+}

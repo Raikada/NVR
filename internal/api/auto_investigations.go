@@ -21,6 +21,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/extensions"
+	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 const (
@@ -41,7 +42,7 @@ const (
 const (
 	// autoThreshold: an incident that triage scores at or above this
 	// (out of 100) is investigated.
-	autoThreshold = 70
+	autoThreshold = store.AlertScore
 	// autoIncidentWindow: events on any camera within this long of the
 	// first one are one incident, so a person crossing three cameras
 	// is triaged once.

@@ -112,7 +112,10 @@ type Judgement struct {
 	Urgency  string
 	Score    *int
 	Category string
-	At       time.Time // zero: now
+	// Alert: the event is worth the owner's attention. Once true on an
+	// event it stays true, whatever a later judgement says.
+	Alert bool
+	At    time.Time // zero: now
 }
 
 // Recognition is what was recognised on an event.
@@ -138,6 +141,9 @@ type ListFilter struct {
 	From, To  time.Time
 	MinSev    string
 	OnlyUnack bool
-	Cursor    string
-	Limit     int
+	// Alerts: only what belongs in alerts once the assistant reviews
+	// events (store.ListEventsFilter.Alerts).
+	Alerts bool
+	Cursor string
+	Limit  int
 }

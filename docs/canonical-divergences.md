@@ -1880,3 +1880,8 @@ by the owner's decisions:
   turns call the model without any count, price or budget (ADR 0001
   decision 9).
 - No new permission, setting, Go module or npm package.
+- **Alerts are a subset of events while the assistant reviews them.**
+  `GET /v1/events?alerts=true` and `assistant.alert` are not in the
+  spec. With auto investigations or smart notifications on, the
+  Alerts page lists only critical events and those the assistant
+  flagged; every event stays in Search (ADR 0001 decision 27).
