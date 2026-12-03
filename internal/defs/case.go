@@ -273,6 +273,8 @@ type CaseMessage struct {
 
 // CaseMessagePart is a run of text, one tool call (without its
 // thumbnails) or a note. A part has exactly one of Text, Tool, Note.
+// A kept conversation read back (AIChatMessage.Parts) uses it too:
+// there a tool call carries the ids of its stored pictures.
 type CaseMessagePart struct {
 	Text string      `json:"text,omitempty"`
 	Tool *AIChatTool `json:"tool,omitempty"`

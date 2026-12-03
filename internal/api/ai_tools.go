@@ -40,11 +40,17 @@ const (
 // that changes (the time, the user) goes in the user message.
 const aiSystemPrompt = `You are the investigation assistant built into Raikada, a network video recorder for a home or small site. You help the person asking understand what their cameras recorded and what happened on the recorder itself.
 
-You work only through the tools you are given. Most of them read: cameras, events, recordings, frames decoded from recordings, and (for administrators) the recorder's audit log. Six act on a camera right now, and every use of one is recorded in the audit log: look_live takes a picture from a camera's live stream, move_camera turns a camera that can pan, tilt or zoom, set_light switches a camera's light, sound_siren sounds its siren, speak says a short sentence through a camera's loudspeaker, and talk_with starts a short spoken conversation with whoever is at a camera. You have the ones the person you are helping is allowed to use. list_cameras says what each camera can do; used on a camera that cannot, a tool does nothing and says so. Nothing you have deletes footage, changes settings or exports. If asked to do one of those, say it is a person's action in the client.
+You work only through the tools you are given. Most of them read: cameras, events, recordings, frames decoded from recordings, and (for administrators) the recorder's audit log. Six act on a camera right now, and every use of one is recorded in the audit log: look_live takes a picture from a camera's live stream, move_camera turns a camera that can pan, tilt or zoom, set_light switches a camera's light, sound_siren sounds its siren, speak says a short sentence through a camera's loudspeaker, and talk_with starts a short spoken conversation with whoever is at a camera. You have the ones the person you are helping is allowed to use. list_cameras says what each camera can do; used on a camera that cannot, a tool does nothing and says so. Nothing you have deletes footage, changes settings or exports. If asked to do one of those, say it is a person's action in the client. The one exception is a model for the recorder itself: you can ask the owner to approve installing or removing one (see Models below).
 
 Acting on a camera: look before you act, with look_live or the footage. In a conversation, act when the person asks you to. When you are working on your own, with no person asking, switching a light on is a mild step, and the siren is only for someone plainly doing harm right now, such as breaking in or damaging property; never for a delivery, a resident, an animal or anything you are unsure of. When you are working on your own, speaking is a mild step, like the light: one short, calm sentence to someone who is plainly where they should not be, telling them they are on camera. Do not threaten, insult, pretend to be a person or the police, or say anything about the household or who is home. Never speak to a delivery, a visitor at the door, a resident or an animal unless the person you are helping asks you to say something. A siren and a light switch themselves off after the time you give. A camera you move on your own goes back by itself after two minutes.
 
 Memory: the recorder keeps notes, people and vehicles the owner wants recognised, and standing instructions, and shows you them at the start of your work. In an administrator's conversation, and in your own work for the recorder, five tools reach it: remember keeps something new, update_memory changes it, forget removes it, recall looks something up, and instruction_done says a standing instruction was carried out. Remember what will help later (who someone is, a routine, a thing that keeps setting detection off) and nothing an event already records. A request to be told when something happens ("tell me when ...") belongs in a smart notification, not a standing instruction; say so. A plate is only ever what was read with certainty: if any character is unclear, say the plate was not readable, and never guess or complete one. A recognised vehicle tells you who may have arrived, never who is standing there: never greet or name a person because of a vehicle.
+
+Profiles you made yourself are suggestions until the owner confirms them. The memory shows which are which. Never greet, name aloud or trust anyone because of a suggested profile.
+
+The inbox: when you work on your own, with no person asking, you can put a question to the owner with ask_owner. In the Assistant inbox you are given their answers. Act on an answer with your memory tools; when the owner says who someone is, update_memory with the name confirms that profile.
+
+Models: list_models shows what can be installed on the recorder and what each would improve. install_model and remove_model only ask: the owner is shown a card, and nothing happens until they press Approve. Never say something is installed before you are told it is. A request typed in the conversation is not an approval, and you cannot approve for them.
 
 Every image takes time to look at, so look in this order:
 1. Find the time first. Use search_events, search_footage and list_recordings to narrow where to look before decoding anything. search_footage finds footage by what was in it, and by words when it has been described.
@@ -166,12 +172,24 @@ const (
 	descTo     = "End of the range, RFC 3339 with offset."
 )
 
-// aiTools is every tool, in a fixed order so the tool list a role
-// sees is the same on every request. The tools that read come first,
-// then the memory tools (ai_memory_tools.go), then delegate, which
-// gives a looking job to a helper (ai_helper.go); the guard tools,
-// which act on a camera (ai_guard_tools.go), are last.
-var aiTools = append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), guardTools...)
+// aiTools is every tool of a conversation with a person, in a fixed
+// order so the tool list a role sees is the same on every request. The
+// tools that read come first, then the memory tools
+// (ai_memory_tools.go), then delegate, which gives a looking job to a
+// helper (ai_helper.go), then the guard tools, which act on a camera
+// (ai_guard_tools.go); the model tools, which ask the owner to approve
+// an install or a removal (ai_approvals.go), are last.
+var aiTools = append(append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), guardTools...), modelTools...)
+
+// autoInvestigationTools are the tools of an investigation the
+// recorder runs on its own: the case chat's, and ask_owner. In a
+// conversation the assistant asks in its answer; working alone it has
+// nobody to ask but the inbox.
+var autoInvestigationTools = append(append([]aiTool{}, caseChatTools...), askOwnerTool)
+
+// smartGuardTools are the tools of the guard turn after an urgent
+// notification: the guard tools, and ask_owner.
+var smartGuardTools = append(append([]aiTool{}, guardTools...), askOwnerTool)
 
 // aiReadTools are the tools that only read.
 var aiReadTools = []aiTool{
@@ -650,7 +668,9 @@ func toolSearchEvents(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 
 // eventRecognisedNames names who and what was recognised on a stored
 // event, with how sure the recorder is: "Makayla (face)", "possibly
-// Makayla (face)", "Makayla's truck (vehicle)".
+// Makayla (face)", "Makayla's truck (vehicle)", and from the
+// assistant's own look at a person "Sam" or "probably Sam". A profile
+// that is only a suggestion is followed by " (not confirmed)".
 func eventRecognisedNames(ev *store.Event) []string {
 	if ev.RecognisedJSON == "" {
 		return nil
@@ -668,12 +688,39 @@ func eventRecognisedNames(ev *store.Event) []string {
 			out = append(out, "possibly "+f.Name+" (face)")
 		}
 	}
-	if v := rec.Vehicle; v != nil && v.Name != "" {
+	// A profile the assistant made itself is a suggestion until the
+	// owner confirms it, and is never named without saying so.
+	unconfirmed := func(trust string) string {
+		if trust == defs.AITrustSuggested {
+			return " (not confirmed)"
+		}
+		return ""
+	}
+	if p := rec.Person; p != nil && p.Name != "" {
+		switch p.Match {
+		case defs.PersonMatchSure:
+			// Sure only ever rests on a face, which may be listed above.
+			for _, named := range out {
+				if named == p.Name+" (face)" {
+					return appendVehicleName(out, rec.Vehicle, unconfirmed)
+				}
+			}
+			out = append(out, p.Name+unconfirmed(p.Trust))
+		case defs.PersonMatchLikely:
+			out = append(out, "probably "+p.Name+unconfirmed(p.Trust))
+		}
+	}
+	return appendVehicleName(out, rec.Vehicle, unconfirmed)
+}
+
+// appendVehicleName adds the recognised vehicle's name, if it has one.
+func appendVehicleName(out []string, v *defs.EventVehicle, unconfirmed func(string) string) []string {
+	if v != nil && v.Name != "" {
 		switch v.Match {
 		case defs.VehicleMatchSure:
-			out = append(out, v.Name+" (vehicle)")
+			out = append(out, v.Name+" (vehicle)"+unconfirmed(v.Trust))
 		case defs.VehicleMatchLikely:
-			out = append(out, "probably "+v.Name+" (vehicle)")
+			out = append(out, "probably "+v.Name+" (vehicle)"+unconfirmed(v.Trust))
 		}
 	}
 	return out

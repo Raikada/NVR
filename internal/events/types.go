@@ -7,7 +7,7 @@
 // An event is one occurrence at one camera. The first report of it
 // creates the row; later reports of the same occurrence (the camera's
 // own motion or person report, local detection's finding, the
-// assistant's judgement, a recognised face or vehicle) update that row
+// assistant's judgement, a recognised face, vehicle or person) update that row
 // and are published on the same bus, marked with what changed
 // (Event.Change).
 package events
@@ -74,7 +74,7 @@ const (
 	Upgraded Change = "upgraded" // a report gave it a higher type (motion -> person)
 	Repeated Change = "repeated" // another report joined; the type did not change
 	Judged   Change = "judged"   // the assistant's judgement was attached
-	// Recognised: a face or a vehicle was recognised and attached. It is
+	// Recognised: a face, a vehicle or a person was recognised and attached. It is
 	// not a report: nobody notifies, triages, investigates or takes a
 	// picture because of it. The event stream sends it so that a client
 	// can show the name.
@@ -119,9 +119,10 @@ type Judgement struct {
 type Recognition struct {
 	Faces   []defs.EventFace   // nil: leave the faces as they are; non-nil: replace them
 	Vehicle *defs.EventVehicle // nil: leave the vehicle as it is
+	Person  *defs.EventPerson  // nil: leave it as it is
 	// Step is the trail entry: By, Said, Label, Score, Model and Text are
-	// the caller's. By is face_recognition or assistant, Said face or
-	// vehicle. At zero = now.
+	// the caller's. By is face_recognition or assistant, Said face,
+	// vehicle or person_look (that one by the assistant only). At zero = now.
 	Step defs.EventStep
 }
 

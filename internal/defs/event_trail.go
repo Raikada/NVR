@@ -14,12 +14,14 @@ const (
 	EventByFaceRecognition = "face_recognition"
 )
 
-// What a recognition step says (EventStep.Said): whose face it is, or
-// which vehicle. A face step is by face_recognition, a vehicle step by
-// the assistant.
+// What a recognition step says (EventStep.Said): whose face it is,
+// which vehicle, or who a person looks like. A face step is by
+// face_recognition; a vehicle step and a person step are by the assistant.
 const (
 	EventSaidFace    = "face"
 	EventSaidVehicle = "vehicle"
+	// EventSaidPersonLook is a step by the assistant: who a person looks like.
+	EventSaidPersonLook = "person_look"
 	// EventSaidConversation is the step of a spoken conversation held on
 	// the event (by the assistant); what was said is in the event's
 	// conversation, the step's Text only says that it took place.
@@ -45,6 +47,18 @@ const (
 	VehicleHowLookAndPlate = "look_and_plate"
 )
 
+// How sure the assistant is who a person is (EventPerson.Match), and
+// what that rests on (EventPerson.How). "sure" only ever rests on a face.
+const (
+	PersonMatchSure   = "sure"
+	PersonMatchLikely = "likely"
+	PersonMatchUnsure = "unsure"
+	PersonMatchNone   = "none"
+
+	PersonHowFace = "face"
+	PersonHowLook = "look"
+)
+
 // What the assistant was doing when it judged an event.
 const (
 	EventTaskNotification = "notification"
@@ -59,9 +73,9 @@ type EventStep struct {
 	Source string `json:"source,omitempty"`
 	// Said is the event type the reporter gave ("motion", "person"); for the
 	// assistant it is the task: "notification" or "triage". A recognition
-	// step says "face" (by face_recognition) or "vehicle" (by the assistant);
-	// its Label is the name, Score the similarity of a face, and Text a
-	// plain sentence. A spoken conversation's step says "conversation".
+	// step says "face" (by face_recognition), or "vehicle" or "person_look"
+	// (by the assistant); its Label is the name, Score the similarity of a
+	// face, and Text a plain sentence. A spoken conversation's step says "conversation".
 	Said string `json:"said"`
 	// Label, Score, TrackID and Box are local detection's: the model's word,
 	// its score 0..1, the track, and the box as fractions of the picture.
@@ -98,11 +112,24 @@ type EventAssistant struct {
 type EventRecognition struct {
 	Faces   []EventFace   `json:"faces,omitempty"`
 	Vehicle *EventVehicle `json:"vehicle,omitempty"`
+	Person  *EventPerson  `json:"person,omitempty"`
+}
+
+// EventPerson is what the assistant made of the person on an event.
+// "sure" only ever rests on a face.
+type EventPerson struct {
+	Match       string `json:"match"`         // sure | likely | unsure | none
+	How         string `json:"how,omitempty"` // face | look; absent when none
+	ProfileID   string `json:"profile_id,omitempty"`
+	Name        string `json:"name,omitempty"`
+	Trust       string `json:"trust,omitempty"` // of the profile: suggested | confirmed
+	Description string `json:"description,omitempty"`
+	Model       string `json:"model,omitempty"`
 }
 
 // EventFace is one face found on an event's face picture. A face that
-// matches nobody on file is a box with match "unknown" and nothing else:
-// nothing about it is kept anywhere.
+// matches no confirmed person on file is a box with match "unknown" and
+// nothing else: a face never names a suggested profile.
 type EventFace struct {
 	Box        [4]float64 `json:"box"`                  // x, y, width, height as fractions of the face picture
 	Match      string     `json:"match"`                // sure | possible | unknown
@@ -123,4 +150,5 @@ type EventVehicle struct {
 	PlateReadable bool   `json:"plate_readable"`
 	Description   string `json:"description,omitempty"` // "white pickup"
 	Model         string `json:"model,omitempty"`
+	Trust         string `json:"trust,omitempty"` // of the profile: suggested | confirmed
 }

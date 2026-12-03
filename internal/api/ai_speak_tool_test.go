@@ -681,7 +681,9 @@ func TestSpeakIsTheFifthGuardTool(t *testing.T) {
 		return names[len(names)-len(five):]
 	}
 	require.Equal(t, five, toolNames(aiToolDefsOf(guardTools, rbac.RoleAdmin)))
-	require.Equal(t, five, last(toolNames(aiToolDefs(rbac.RoleAdmin))), "chat")
+	chat := toolNames(aiToolDefs(rbac.RoleAdmin))
+	require.Equal(t, []string{"list_models", "install_model", "remove_model"}, last(chat)[3:], "only the tools about models follow them")
+	require.Equal(t, five, last(chat[:len(chat)-3]), "chat")
 	caseTools := toolNames(aiToolDefsOf(caseChatTools, rbac.RoleAdmin))
 	at := -1
 	for i, name := range caseTools {
@@ -695,7 +697,7 @@ func TestSpeakIsTheFifthGuardTool(t *testing.T) {
 	for _, tool := range newSmartWorker(&API{}).tools() {
 		smart = append(smart, tool.def.Name)
 	}
-	require.Equal(t, five, smart, "the smart guard turn")
+	require.Equal(t, append(append([]string{}, five...), "ask_owner"), smart, "the smart guard turn")
 
 	def := speakTool.def
 	require.Equal(t, []string{"camera", "text"}, def.Required)

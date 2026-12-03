@@ -48,7 +48,7 @@ Your tools:
 - sound_siren: sound a camera's siren.
 - move_camera: turn a camera that can move, or send it to a preset.
 - recall: look something up in what the recorder remembers.
-- remember: keep a note for later. People, vehicles and instructions are the owner's to add, not yours.
+- remember: keep a note for later. Standing instructions are the owner's to add, not yours.
 - instruction_done: say that the instruction was carried out, with one line on what you did.
 
 Check before you act. The picture with the message, when there is one, is the recorder's picture of the event; use look_live on the camera of the event when you need to see what is there now. If what you see does not show what the recorder said (nobody is there any more, or it is plainly someone or something else), do nothing and say why. The recorder recognises people by their faces. A vehicle tells you who may have arrived, never who is standing there: never greet or name a person because of a vehicle.
@@ -95,7 +95,9 @@ func (f instructionFacts) name(id string) string {
 // of their vehicles was recognised a moment ago. A vehicle alone never
 // satisfies an instruction that names a person. When it names only
 // vehicles, one of them recognised (sure or likely) satisfies it. A
-// profile that no longer exists satisfies nothing.
+// profile that no longer exists satisfies nothing, and neither does
+// what the assistant made of a person by their looks
+// (EventRecognition.Person): only a face does.
 func instructionApplies(in *store.AIInstruction, f instructionFacts) (applies bool, why string) {
 	if in == nil {
 		return false, ""
@@ -156,7 +158,8 @@ func instructionApplies(in *store.AIInstruction, f instructionFacts) (applies bo
 	return false, ""
 }
 
-// instructionFactsOf gathers what is known about an event. Whether a
+// instructionFactsOf gathers what is known about an event. Kinds and
+// Names hold confirmed profiles only. Whether a
 // person's vehicle was seen a moment ago comes from the events table,
 // so it holds across a restart.
 func (a *API) instructionFactsOf(ctx context.Context, ev *events.Event, now time.Time) (instructionFacts, error) {
@@ -170,6 +173,16 @@ func (a *API) instructionFactsOf(ctx context.Context, ev *events.Event, now time
 	if err != nil {
 		return f, err
 	}
+	// Only a profile the owner confirmed gives anyone standing: one the
+	// assistant made itself is left out, so it satisfies nothing, neither
+	// directly nor through a vehicle.
+	confirmed := profiles[:0:0]
+	for _, p := range profiles {
+		if p.Trust == defs.AITrustConfirmed {
+			confirmed = append(confirmed, p)
+		}
+	}
+	profiles = confirmed
 	for _, p := range profiles {
 		f.Kinds[p.ID], f.Names[p.ID] = p.Kind, p.Name
 	}
@@ -438,7 +451,9 @@ func (a *API) instructionBrief(
 	fmt.Fprintf(&b, "Why it applies (the recorder's own finding): %s\n", why)
 	fmt.Fprintf(&b, "Camera: %s, camera id %s\n", strconv.Quote(camera), ev.CameraID)
 	fmt.Fprintf(&b, "Event: %s at %s, event id %s\n", ev.TypeID, ev.OccurredAt.In(loc).Format("15:04:05"), ev.ID)
-	if lines := smartRecognisedLines(ev.Recognised); len(lines) > 0 {
+	// Only what the owner confirmed: a profile the assistant made itself
+	// is not named on an instruction's turn.
+	if lines := smartRecognisedLinesFor(ev.Recognised, true); len(lines) > 0 {
 		b.WriteString(strings.Join(lines, "\n") + "\n")
 	}
 	if picture {

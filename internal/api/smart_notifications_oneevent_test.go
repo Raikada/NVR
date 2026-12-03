@@ -421,6 +421,38 @@ func TestSmartRecognisedLines(t *testing.T) {
 	require.Equal(t, []string{"Vehicle plate: not readable."}, smartRecognisedLines(&defs.EventRecognition{
 		Vehicle: &defs.EventVehicle{Match: defs.VehicleMatchNone},
 	}))
+
+	// A profile the assistant made itself is not a vehicle on file:
+	// the line says so, and no owner is given.
+	bySure := &defs.EventRecognition{Vehicle: &defs.EventVehicle{
+		Match: defs.VehicleMatchSure, Name: "Yellow courier van", Trust: defs.AITrustSuggested,
+		OwnerName: "Makayla", Plate: "ABC123", PlateReadable: true, Description: "yellow van",
+	}}
+	require.Equal(t, []string{
+		`Vehicle: yellow van, not one the owner put on file. It is the one you noted yourself as "Yellow courier van", which the owner has not confirmed.`,
+		"Vehicle plate: ABC123.",
+	}, smartRecognisedLines(bySure))
+	byLook := &defs.EventRecognition{Vehicle: &defs.EventVehicle{
+		Match: defs.VehicleMatchLikely, Name: "Yellow courier van", Trust: defs.AITrustSuggested,
+	}}
+	require.Equal(t, []string{
+		`Vehicle: not one the owner put on file. It looks like the one you noted yourself as "Yellow courier van", which the owner has not confirmed (not certain).`,
+		"Vehicle plate: not readable.",
+	}, smartRecognisedLines(byLook))
+	// A confirmed profile reads as before.
+	require.Equal(t, []string{"Vehicle: Makayla's truck, plate ABC1234."}, smartRecognisedLines(&defs.EventRecognition{Vehicle: &defs.EventVehicle{
+		Match: defs.VehicleMatchSure, Name: "Makayla's truck", Trust: defs.AITrustConfirmed, PlateReadable: true, Plate: "ABC1234",
+	}}))
+
+	// On a standing instruction's turn the name is left out altogether.
+	require.Equal(t, []string{
+		"Vehicle: yellow van, not one on file.",
+		"Vehicle plate: ABC123.",
+	}, smartRecognisedLinesFor(bySure, true))
+	require.Equal(t, []string{"Vehicle plate: not readable."}, smartRecognisedLinesFor(byLook, true))
+	for _, line := range append(smartRecognisedLinesFor(bySure, true), smartRecognisedLinesFor(byLook, true)...) {
+		require.NotContains(t, line, "courier")
+	}
 }
 
 // The decision text and the guard's brief carry the recognition lines
@@ -558,7 +590,8 @@ func TestSmartDecisionNamesTheRecognisedPerson(t *testing.T) {
 			done = true
 		}
 	}
-	require.Equal(t, 1, recognised)
+	require.LessOrEqual(t, recognised, 2, "the face, and then who the person is")
+	require.GreaterOrEqual(t, recognised, 1)
 	decisions, _ := env.model.counts()
 	require.Equal(t, 1, decisions)
 	require.True(t, waitFor(func() bool {

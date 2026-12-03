@@ -2,6 +2,7 @@ package api //nolint:revive
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -913,4 +914,43 @@ func TestFootageFrameTimes(t *testing.T) {
 
 	require.Equal(t, "person", footageMomentNear(seg, start.Add(90*time.Second)))
 	require.Equal(t, "motion", footageMomentNear(seg, start.Add(30*time.Minute)))
+}
+
+// A description may carry one question for the owner. It goes to the
+// inbox, about the camera, and the description is written as ever.
+func TestFootageQuestionReachesTheInbox(t *testing.T) {
+	env := newFootageDescribeEnv(t)
+	ctx := context.Background()
+	env.assistantOn(t)
+	env.waiting(t)
+	segmentID := recordingSegmentIDFor(env.cam, env.path)
+	env.reply(ai.Turn{
+		Text: toJSONText(map[string]any{
+			"description": "A white van waits by the gate.", "nothing_seen": false,
+			"ask": "  Is the white van that waits by the gate expected?  ",
+		}),
+		Stop: ai.StopEnd,
+	})
+
+	require.Equal(t, footageTestPause, env.d.step(ctx))
+
+	require.Equal(t, "A white van waits by the gate.", env.record(t).Description)
+	open, err := env.api.Store.AIQuestions.Open(ctx)
+	require.NoError(t, err)
+	require.Len(t, open, 1)
+	require.Equal(t, "Is the white van that waits by the gate expected?", open[0].Text)
+	require.Equal(t, defs.AIAboutCamera, open[0].AboutKind)
+	require.Equal(t, env.cam, open[0].AboutID)
+	require.Equal(t, "footage:claude-opus-5-5", open[0].AskedBy)
+	require.Equal(t, segmentID, open[0].CorrelationID)
+	inbox, err := env.api.Store.AIConversations.Inbox(ctx)
+	require.NoError(t, err)
+	require.Equal(t, store.AIConvInbox, inbox.Kind)
+
+	// The reply may leave the question out: it is not required.
+	require.Contains(t, env.provider.cfg.Output.Properties, "ask")
+	require.Equal(t, []string{"description", "nothing_seen"}, env.provider.cfg.Output.Required)
+	require.Empty(t, parseFootageAsk(json.RawMessage(footageReply("Nothing.", true).Text)))
+	require.Empty(t, parseFootageAsk(json.RawMessage(`not json`)))
+	env.requireNoKey(t)
 }

@@ -483,7 +483,7 @@ func TestAIModelFollowsTheConnection(t *testing.T) {
 	require.Equal(t, "Choose a model below. This server did not say which models it has.", ext.Status.Detail)
 	code, _, msg = env.chat(t, defs.AIChatRequest{Message: "hello"})
 	require.Equal(t, http.StatusConflict, code)
-	require.Contains(t, msg, "No model is chosen for the assistant. Choose one on the Extensions page.")
+	require.Contains(t, msg, "No model is chosen for the assistant. Choose one in Assistant, Settings.")
 	require.Empty(t, auditActions(t)[auditActionAISessionStarted], "no conversation was opened")
 
 	setModel("local-1")
@@ -519,8 +519,11 @@ func TestAIModelFollowsTheConnection(t *testing.T) {
 	require.Equal(t, "model", configured[1].Attributes["settings"])
 	require.Equal(t, aiExtensionID, configured[1].Attributes["extension"])
 	require.Equal(t, "user-1", configured[1].ActorID)
+	// The chat is kept; with no connection left it cannot go on yet.
 	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: localSession, Message: "and now?"})
-	require.Equal(t, http.StatusNotFound, code)
+	require.Equal(t, http.StatusConflict, code)
+	_, err = env.api.Store.AIConversations.Get(ctx, localSession)
+	require.NoError(t, err)
 
 	// The next connection brings its own model.
 	env.provider.goodKey = "sk-test-good-key-1234"

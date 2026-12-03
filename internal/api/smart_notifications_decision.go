@@ -257,7 +257,19 @@ type smartTextInput struct {
 // recognised on an event: "Recognised: Makayla, by face.", "Vehicle:
 // Makayla's truck, plate ABC1234.", "Vehicle plate: not readable.".
 // A plate is only ever one that was read with certainty.
+//
+// A vehicle matched to a profile the assistant made itself, which the
+// owner has not confirmed, is never called one on file: its line says
+// it is not, and names the profile as the assistant's own note.
 func smartRecognisedLines(rec *defs.EventRecognition) []string {
+	return smartRecognisedLinesFor(rec, false)
+}
+
+// smartRecognisedLinesFor is smartRecognisedLines; with confirmedOnly
+// the name of a profile the owner has not confirmed is left out
+// altogether, as on a standing instruction's turn, where nothing the
+// owner has not confirmed is put in front of the model.
+func smartRecognisedLinesFor(rec *defs.EventRecognition, confirmedOnly bool) []string {
 	if rec == nil {
 		return nil
 	}
@@ -292,7 +304,23 @@ func smartRecognisedLines(rec *defs.EventRecognition) []string {
 	}
 	if v := rec.Vehicle; v != nil {
 		name := oneLine(v.Name)
+		// On file means the owner confirmed it.
+		suggested := v.Trust == defs.AITrustSuggested
+		if suggested && confirmedOnly {
+			name = ""
+		}
 		switch {
+		case suggested && name != "":
+			line := "Vehicle: not one the owner put on file. "
+			if d := oneLine(v.Description); d != "" {
+				line = "Vehicle: " + d + ", not one the owner put on file. "
+			}
+			if v.Match == defs.VehicleMatchSure {
+				line += "It is the one you noted yourself as " + strconv.Quote(name) + ", which the owner has not confirmed."
+			} else {
+				line += "It looks like the one you noted yourself as " + strconv.Quote(name) + ", which the owner has not confirmed (not certain)."
+			}
+			lines = append(lines, line)
 		case v.Match == defs.VehicleMatchSure && name != "" && v.PlateReadable:
 			lines = append(lines, "Vehicle: "+name+", plate "+v.Plate+".")
 		case v.Match == defs.VehicleMatchSure && name != "":
@@ -302,13 +330,13 @@ func smartRecognisedLines(rec *defs.EventRecognition) []string {
 		case v.Description != "":
 			lines = append(lines, "Vehicle: "+oneLine(v.Description)+", not one on file.")
 		}
-		if owner := oneLine(v.OwnerName); owner != "" && v.Match != defs.VehicleMatchNone {
+		if owner := oneLine(v.OwnerName); owner != "" && v.Match != defs.VehicleMatchNone && !suggested {
 			lines = append(lines, "That vehicle belongs to "+owner+"; it does not say who is in it or at the door.")
 		}
 		switch {
 		case !v.PlateReadable:
 			lines = append(lines, "Vehicle plate: not readable.")
-		case v.Match != defs.VehicleMatchSure:
+		case v.Match != defs.VehicleMatchSure || suggested:
 			lines = append(lines, "Vehicle plate: "+v.Plate+".")
 		}
 	}

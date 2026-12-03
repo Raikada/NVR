@@ -26,9 +26,9 @@ const (
 var (
 	// ErrNoTools: the model or server cannot call tools and the
 	// conversation has tools.
-	ErrNoTools = errors.New("this model cannot use tools, which the assistant needs; choose another model on the Extensions page")
+	ErrNoTools = errors.New("this model cannot use tools, which the assistant needs; choose another model in Assistant, Settings")
 	// ErrNoModel: the conversation was given no model.
-	ErrNoModel = errors.New("no model is chosen for the assistant; choose one on the Extensions page")
+	ErrNoModel = errors.New("no model is chosen for the assistant; choose one in Assistant, Settings")
 	// ErrContextTooLong: the conversation holds more than the model can
 	// read at once.
 	ErrContextTooLong = errors.New("this conversation is too long for the model; start a new one, or choose a model that can read more at once")

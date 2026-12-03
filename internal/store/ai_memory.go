@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -197,10 +198,31 @@ func (r *AINotesRepo) ReplaceLearned(ctx context.Context, cameraID string, notes
 
 // ---- profiles ----
 
-// AIProfile is a person or a vehicle the owner wants the assistant to know.
+// How far a profile is trusted. What the assistant makes by itself is
+// suggested; only a confirmed profile gives anyone standing. The values
+// are defs.AITrustSuggested and defs.AITrustConfirmed.
+const (
+	aiTrustSuggested = "suggested"
+	aiTrustConfirmed = "confirmed"
+)
+
+// AIProfile is a person or a vehicle the assistant knows: one the owner
+// put there or confirmed, or one the assistant made by itself.
 type AIProfile struct {
 	ID, Kind, Name, Description, Notes, OwnerID, Plate, PlateKey, WrittenBy string
 	CreatedAt, UpdatedAt                                                    time.Time
+	// Trust is suggested or confirmed; "" on Insert means confirmed.
+	Trust string
+	// SeenCount is how many sightings the assistant counted, SeenDays on
+	// how many different days.
+	SeenCount, SeenDays int
+	// FirstSeenAt and LastSeenAt are zero while it was never seen.
+	FirstSeenAt, LastSeenAt time.Time
+	// LastSeenDay is YYYY-MM-DD in the recorder's zone.
+	LastSeenDay, LastSeenCamera string
+	// ConfirmedAt and ConfirmedBy (a user id) say who made it trusted.
+	ConfirmedAt time.Time
+	ConfirmedBy string
 }
 
 // AIProfilePicture is one picture of a profile. The file itself is in
@@ -214,10 +236,12 @@ type AIProfilePicture struct {
 	CreatedAt                             time.Time
 }
 
-// AIFaceEmbedding is one face on file: whose it is and the picture it is from.
+// AIFaceEmbedding is one face on file: whose it is, the picture it is
+// from, and how far that profile is trusted (suggested | confirmed).
 type AIFaceEmbedding struct {
 	ProfileID, ProfileName, PictureID string
 	Embedding                         []float32
+	Trust                             string
 }
 
 // AIProfilesRepo reads and writes ai_profiles and ai_profile_pictures.
@@ -226,13 +250,25 @@ type AIProfilesRepo struct {
 }
 
 const aiProfileColumns = `id, kind, name, description, notes, COALESCE(owner_id, ''), plate, plate_key,
-	written_by_json, created_at, updated_at`
+	written_by_json, created_at, updated_at, trust, seen_count, seen_days, first_seen_at, last_seen_at,
+	last_seen_day, last_seen_camera, confirmed_at, confirmed_by`
 
 func scanAIProfile(row rowScanner) (*AIProfile, error) {
 	var p AIProfile
 	var created, updated string
+	var firstSeen, lastSeen, confirmed sql.NullString
 	if err := row.Scan(&p.ID, &p.Kind, &p.Name, &p.Description, &p.Notes, &p.OwnerID, &p.Plate, &p.PlateKey,
-		&p.WrittenBy, &created, &updated); err != nil {
+		&p.WrittenBy, &created, &updated, &p.Trust, &p.SeenCount, &p.SeenDays, &firstSeen, &lastSeen,
+		&p.LastSeenDay, &p.LastSeenCamera, &confirmed, &p.ConfirmedBy); err != nil {
+		return nil, err
+	}
+	if err := scanTime(firstSeen, &p.FirstSeenAt); err != nil {
+		return nil, err
+	}
+	if err := scanTime(lastSeen, &p.LastSeenAt); err != nil {
+		return nil, err
+	}
+	if err := scanTime(confirmed, &p.ConfirmedAt); err != nil {
 		return nil, err
 	}
 	var err error
@@ -245,32 +281,54 @@ func scanAIProfile(row rowScanner) (*AIProfile, error) {
 	return &p, nil
 }
 
+// nullTime is a time for a column that is NULL while it is not set.
+func nullTime(t time.Time) any {
+	if t.IsZero() {
+		return nil
+	}
+	return FormatTime(t)
+}
+
 // Insert stores a profile. An empty id is made up and zero times become
-// now. ErrAIProfileExists when the name is taken.
+// now. An empty Trust means confirmed. Trust, ConfirmedBy and
+// ConfirmedAt are stored as given, and so are the seen numbers (zero
+// for a profile that was never seen). ErrAIProfileExists when the name
+// is taken.
 func (r *AIProfilesRepo) Insert(ctx context.Context, p *AIProfile) error {
 	stamp(&p.ID, &p.CreatedAt, &p.UpdatedAt)
+	if p.Trust == "" {
+		p.Trust = aiTrustConfirmed
+	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO ai_profiles (id, kind, name, description, notes, owner_id, plate, plate_key,
-			written_by_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?)`,
+			written_by_json, created_at, updated_at, trust, seen_count, seen_days, first_seen_at, last_seen_at,
+			last_seen_day, last_seen_camera, confirmed_at, confirmed_by)
+		VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		p.ID, p.Kind, p.Name, p.Description, p.Notes, p.OwnerID, p.Plate, p.PlateKey,
-		writtenBy(p.WrittenBy), FormatTime(p.CreatedAt), FormatTime(p.UpdatedAt))
+		writtenBy(p.WrittenBy), FormatTime(p.CreatedAt), FormatTime(p.UpdatedAt),
+		p.Trust, p.SeenCount, p.SeenDays, nullTime(p.FirstSeenAt), nullTime(p.LastSeenAt),
+		p.LastSeenDay, p.LastSeenCamera, nullTime(p.ConfirmedAt), p.ConfirmedBy)
 	if isUniqueErr(err) {
 		return ErrAIProfileExists
 	}
 	return err
 }
 
-// Get returns one profile. ErrAIMemoryNotFound.
-func (r *AIProfilesRepo) Get(ctx context.Context, id string) (*AIProfile, error) {
-	p, err := scanAIProfile(r.db.QueryRowContext(ctx, `SELECT `+aiProfileColumns+` FROM ai_profiles WHERE id = ?`, id))
+func getAIProfile(ctx context.Context, q dbtx, id string) (*AIProfile, error) {
+	p, err := scanAIProfile(q.QueryRowContext(ctx, `SELECT `+aiProfileColumns+` FROM ai_profiles WHERE id = ?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrAIMemoryNotFound
 	}
 	return p, err
 }
 
-// List returns the profiles of one kind ("" for both), by name.
+// Get returns one profile. ErrAIMemoryNotFound.
+func (r *AIProfilesRepo) Get(ctx context.Context, id string) (*AIProfile, error) {
+	return getAIProfile(ctx, r.db, id)
+}
+
+// List returns the profiles of one kind ("" for both), by name: the
+// suggested and the confirmed alike.
 func (r *AIProfilesRepo) List(ctx context.Context, kind string) ([]*AIProfile, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT `+aiProfileColumns+` FROM ai_profiles
 		WHERE ? = '' OR kind = ? ORDER BY name, id`, kind, kind)
@@ -289,20 +347,46 @@ func (r *AIProfilesRepo) List(ctx context.Context, kind string) ([]*AIProfile, e
 	return out, rows.Err()
 }
 
+// ErrAIProfileNotSuggested is returned by the writes that only a
+// suggested profile takes (UpdateSuggested, AddPictureToSuggested,
+// MergeSuggested) when the profile is confirmed: a person confirmed it,
+// perhaps a moment ago, and the assistant on its own may not change it.
+var ErrAIProfileNotSuggested = errors.New("the profile is confirmed")
+
 // Update writes a profile's name, description, notes, owner, plate and
-// updated_at (now). The kind never changes. ErrAIProfileExists when the
+// updated_at (now). The kind never changes, and neither do the trust
+// and the seen numbers: those have Confirm, Seen and Merge. ErrAIProfileExists when the
 // name is taken; ErrAIMemoryNotFound.
 func (r *AIProfilesRepo) Update(ctx context.Context, p *AIProfile) error {
+	return r.update(ctx, p, false)
+}
+
+// UpdateSuggested is Update for the assistant working on its own: the
+// write happens only while the profile is still suggested, checked in
+// the same statement. ErrAIProfileNotSuggested when it is confirmed.
+func (r *AIProfilesRepo) UpdateSuggested(ctx context.Context, p *AIProfile) error {
+	return r.update(ctx, p, true)
+}
+
+func (r *AIProfilesRepo) update(ctx context.Context, p *AIProfile, suggestedOnly bool) error {
 	p.UpdatedAt = time.Now().UTC()
 	res, err := r.db.ExecContext(ctx, `
 		UPDATE ai_profiles SET name = ?, description = ?, notes = ?, owner_id = NULLIF(?, ''),
 			plate = ?, plate_key = ?, updated_at = ?
-		WHERE id = ?`,
-		p.Name, p.Description, p.Notes, p.OwnerID, p.Plate, p.PlateKey, FormatTime(p.UpdatedAt), p.ID)
+		WHERE id = ? AND (? = 0 OR trust = ?)`,
+		p.Name, p.Description, p.Notes, p.OwnerID, p.Plate, p.PlateKey, FormatTime(p.UpdatedAt), p.ID,
+		suggestedOnly, aiTrustSuggested)
 	if isUniqueErr(err) {
 		return ErrAIProfileExists
 	}
-	return affected(res, err)
+	if !suggestedOnly {
+		return affected(res, err)
+	}
+	ok, err := changedAny(ctx, r.db, res, err, "ai_profiles", p.ID, ErrAIMemoryNotFound)
+	if err == nil && !ok {
+		return ErrAIProfileNotSuggested
+	}
+	return err
 }
 
 // Delete removes the profile, its pictures and every instruction whose
@@ -370,6 +454,246 @@ func (r *AIProfilesRepo) Delete(ctx context.Context, id string) (paths []string,
 	return paths, instructions, nil
 }
 
+// Seen counts one sighting of a profile: seen_count goes up by one,
+// seen_days by one when day differs from the day of the sighting
+// before, first_seen_at is set the first time (or moved back by an
+// earlier sighting), and last_seen_at, day and camera become this
+// sighting's. updated_at stays: that is when the profile's own words
+// last changed. It returns the profile as it then is.
+// ErrAIMemoryNotFound.
+func (r *AIProfilesRepo) Seen(ctx context.Context, id string, at time.Time, day, cameraID string) (*AIProfile, error) {
+	when := FormatTime(at)
+	p, err := scanAIProfile(r.db.QueryRowContext(ctx, `
+		UPDATE ai_profiles SET
+			seen_count = seen_count + 1,
+			seen_days = seen_days + (CASE WHEN last_seen_day = ? THEN 0 ELSE 1 END),
+			first_seen_at = CASE WHEN first_seen_at IS NULL OR first_seen_at > ? THEN ? ELSE first_seen_at END,
+			last_seen_at = ?, last_seen_day = ?, last_seen_camera = ?
+		WHERE id = ?
+		RETURNING `+aiProfileColumns, day, when, when, when, day, cameraID, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAIMemoryNotFound
+	}
+	return p, err
+}
+
+// Confirm makes a suggested profile confirmed and stores who did it and
+// when (also as updated_at). ok is false when it already was confirmed:
+// nothing changed. ErrAIMemoryNotFound.
+func (r *AIProfilesRepo) Confirm(ctx context.Context, id, by string, at time.Time) (ok bool, err error) {
+	when := FormatTime(at)
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE ai_profiles SET trust = ?, confirmed_by = ?, confirmed_at = ?, updated_at = ?
+		WHERE id = ? AND trust = ?`, aiTrustConfirmed, by, when, when, id, aiTrustSuggested)
+	return changedAny(ctx, r.db, res, err, "ai_profiles", id, ErrAIMemoryNotFound)
+}
+
+// MovePicture gives a picture to another profile under a new path
+// (relative to the memory folder). The caller moves the file.
+// ErrAIMemoryNotFound when the picture or the profile is missing.
+func (r *AIProfilesRepo) MovePicture(ctx context.Context, pictureID, toProfileID, newPath string) error {
+	return inTx(ctx, r.db, func(tx *sql.Tx) error {
+		if _, err := getAIProfile(ctx, tx, toProfileID); err != nil {
+			return err
+		}
+		return affected(tx.ExecContext(ctx, `
+			UPDATE ai_profile_pictures SET profile_id = ?, path = ? WHERE id = ?`, toProfileID, newPath, pictureID))
+	})
+}
+
+// ErrAIProfileMerge is returned when two profiles cannot be folded into
+// one: they are the same profile, or one is a person and the other a vehicle.
+var ErrAIProfileMerge = errors.New("these two profiles cannot be merged")
+
+// Merge folds other into keep in one transaction:
+//   - the pictures in moved (picture id -> new path) go to keep; each
+//     must be a picture of other;
+//   - other's remaining pictures are deleted and their paths returned,
+//     for the caller to remove the files;
+//   - the seen numbers are added: seen_count summed, seen_days the
+//     larger of the two, first seen the earlier, last seen the later
+//     with its day and camera;
+//   - vehicles owned by other are given to keep;
+//   - every standing instruction that names other names keep instead, once;
+//   - other is deleted.
+//
+// keep's name, words and trust stay as they are. ErrAIMemoryNotFound
+// when either profile (or a picture in moved) is missing;
+// ErrAIProfileMerge when they are the same or of different kinds.
+func (r *AIProfilesRepo) Merge(ctx context.Context, keepID, otherID string, moved map[string]string) (removedPaths []string, err error) {
+	return r.merge(ctx, keepID, otherID, moved, false)
+}
+
+// MergeSuggested is Merge for the assistant working on its own: both
+// profiles must still be suggested, checked inside the transaction
+// that merges them. ErrAIProfileNotSuggested when either is confirmed;
+// nothing is changed then.
+func (r *AIProfilesRepo) MergeSuggested(ctx context.Context, keepID, otherID string, moved map[string]string) (removedPaths []string, err error) {
+	return r.merge(ctx, keepID, otherID, moved, true)
+}
+
+func (r *AIProfilesRepo) merge(ctx context.Context, keepID, otherID string, moved map[string]string, suggestedOnly bool) (removedPaths []string, err error) {
+	if keepID == otherID {
+		return nil, ErrAIProfileMerge
+	}
+	removedPaths = []string{}
+	err = inTx(ctx, r.db, func(tx *sql.Tx) error {
+		// The first statement is a write, so the transaction holds the
+		// write lock before anything is read: a confirm cannot land
+		// between this check and the merge.
+		var stillSuggested int64
+		if suggestedOnly {
+			res, err := tx.ExecContext(ctx, `
+				UPDATE ai_profiles SET trust = trust WHERE id IN (?, ?) AND trust = ?`,
+				keepID, otherID, aiTrustSuggested)
+			if err != nil {
+				return err
+			}
+			if stillSuggested, err = res.RowsAffected(); err != nil {
+				return err
+			}
+		}
+		keep, err := getAIProfile(ctx, tx, keepID)
+		if err != nil {
+			return err
+		}
+		other, err := getAIProfile(ctx, tx, otherID)
+		if err != nil {
+			return err
+		}
+		if suggestedOnly && stillSuggested != 2 {
+			return ErrAIProfileNotSuggested
+		}
+		if keep.Kind != other.Kind {
+			return ErrAIProfileMerge
+		}
+
+		// Pictures: the chosen ones move, the rest go.
+		ids := make([]string, 0, len(moved))
+		for id := range moved {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		for _, id := range ids {
+			if err := affected(tx.ExecContext(ctx, `
+				UPDATE ai_profile_pictures SET profile_id = ?, path = ? WHERE id = ? AND profile_id = ?`,
+				keepID, moved[id], id, otherID)); err != nil {
+				return err
+			}
+		}
+		rows, err := tx.QueryContext(ctx, `
+			DELETE FROM ai_profile_pictures WHERE profile_id = ? RETURNING path`, otherID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var path string
+			if err := rows.Scan(&path); err != nil {
+				rows.Close()
+				return err
+			}
+			removedPaths = append(removedPaths, path)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		sort.Strings(removedPaths)
+
+		// The seen numbers.
+		count := keep.SeenCount + other.SeenCount
+		days := keep.SeenDays
+		if other.SeenDays > days {
+			days = other.SeenDays
+		}
+		first := keep.FirstSeenAt
+		if first.IsZero() || (!other.FirstSeenAt.IsZero() && other.FirstSeenAt.Before(first)) {
+			first = other.FirstSeenAt
+		}
+		last, lastDay, lastCamera := keep.LastSeenAt, keep.LastSeenDay, keep.LastSeenCamera
+		if other.LastSeenAt.After(last) {
+			last, lastDay, lastCamera = other.LastSeenAt, other.LastSeenDay, other.LastSeenCamera
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE ai_profiles SET seen_count = ?, seen_days = ?, first_seen_at = ?, last_seen_at = ?,
+				last_seen_day = ?, last_seen_camera = ?, updated_at = ?
+			WHERE id = ?`, count, days, nullTime(first), nullTime(last), lastDay, lastCamera, Now(), keepID); err != nil {
+			return err
+		}
+
+		// Vehicles of other become keep's.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE ai_profiles SET owner_id = ? WHERE owner_id = ? AND id <> ?`, keepID, otherID, keepID); err != nil {
+			return err
+		}
+
+		// Standing instructions that name other name keep, once.
+		type renamed struct{ id, list string }
+		var changed []renamed
+		irows, err := tx.QueryContext(ctx, `SELECT id, profile_ids_json FROM ai_instructions ORDER BY created_at, id`)
+		if err != nil {
+			return err
+		}
+		for irows.Next() {
+			var inID, list string
+			if err := irows.Scan(&inID, &list); err != nil {
+				irows.Close()
+				return err
+			}
+			names, hit := []string{}, false
+			seen := map[string]bool{}
+			for _, pid := range decodeStrings(list) {
+				if pid == otherID {
+					pid, hit = keepID, true
+				}
+				if seen[pid] {
+					continue
+				}
+				seen[pid] = true
+				names = append(names, pid)
+			}
+			if hit {
+				changed = append(changed, renamed{inID, encodeStrings(names)})
+			}
+		}
+		if err := irows.Close(); err != nil {
+			return err
+		}
+		for _, c := range changed {
+			if _, err := tx.ExecContext(ctx, `UPDATE ai_instructions SET profile_ids_json = ? WHERE id = ?`, c.list, c.id); err != nil {
+				return err
+			}
+		}
+
+		return affected(tx.ExecContext(ctx, `DELETE FROM ai_profiles WHERE id = ?`, otherID))
+	})
+	if err != nil {
+		return nil, err
+	}
+	return removedPaths, nil
+}
+
+// SuggestedSeenBefore lists the suggested profiles whose last sighting
+// (or creation, when never seen) is before t, the longest unseen first.
+// Never nil.
+func (r *AIProfilesRepo) SuggestedSeenBefore(ctx context.Context, t time.Time) ([]*AIProfile, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+aiProfileColumns+` FROM ai_profiles
+		WHERE trust = ? AND COALESCE(last_seen_at, created_at) < ?
+		ORDER BY COALESCE(last_seen_at, created_at), id`, aiTrustSuggested, FormatTime(t))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*AIProfile{}
+	for rows.Next() {
+		p, err := scanAIProfile(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 const aiPictureColumns = `p.id, p.profile_id, p.path, p.width, p.height, p.size_bytes, p.source, p.event_id,
 	p.face_state, p.face_model, p.created_at`
 
@@ -421,19 +745,40 @@ func (r *AIProfilesRepo) pictures(ctx context.Context, withEmbedding bool, q str
 // AddPicture stores a picture's row (an empty id is made up). The embedding is kept only when
 // FaceState is "ok". ErrAIMemoryNotFound when there is no such profile.
 func (r *AIProfilesRepo) AddPicture(ctx context.Context, p *AIProfilePicture) error {
+	return r.addPicture(ctx, p, false)
+}
+
+// AddPictureToSuggested is AddPicture for the assistant working on its
+// own: the row is stored only while the profile is still suggested,
+// checked in the same statement. ErrAIProfileNotSuggested when it is
+// confirmed.
+func (r *AIProfilesRepo) AddPictureToSuggested(ctx context.Context, p *AIProfilePicture) error {
+	return r.addPicture(ctx, p, true)
+}
+
+func (r *AIProfilesRepo) addPicture(ctx context.Context, p *AIProfilePicture, suggestedOnly bool) error {
 	stamp(&p.ID, &p.CreatedAt, nil)
 	var blob any
 	if p.FaceState == "ok" && len(p.Embedding) > 0 {
 		blob = EncodeEmbedding(p.Embedding)
 	}
-	_, err := r.db.ExecContext(ctx, `
+	res, err := r.db.ExecContext(ctx, `
 		INSERT INTO ai_profile_pictures (id, profile_id, path, width, height, size_bytes, source, event_id,
 			face_state, face_model, embedding, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+		WHERE ? = 0 OR EXISTS (SELECT 1 FROM ai_profiles WHERE id = ? AND trust = ?)`,
 		p.ID, p.ProfileID, p.Path, p.Width, p.Height, p.SizeBytes, p.Source, p.EventID,
-		p.FaceState, p.FaceModel, blob, FormatTime(p.CreatedAt))
+		p.FaceState, p.FaceModel, blob, FormatTime(p.CreatedAt),
+		suggestedOnly, p.ProfileID, aiTrustSuggested)
 	if err != nil && strings.Contains(err.Error(), "FOREIGN KEY") {
 		return ErrAIMemoryNotFound
+	}
+	if err != nil || !suggestedOnly {
+		return err
+	}
+	ok, err := changedAny(ctx, r.db, res, nil, "ai_profiles", p.ProfileID, ErrAIMemoryNotFound)
+	if err == nil && !ok {
+		return ErrAIProfileNotSuggested
 	}
 	return err
 }
@@ -485,10 +830,12 @@ func (r *AIProfilesRepo) SetPictureFace(ctx context.Context, pictureID, state, m
 }
 
 // FaceEmbeddings returns the faces on file: pictures of person profiles
-// with face_state 'ok' and this face_model, by profile name and then age.
+// with face_state 'ok' and this face_model, by profile name and then
+// age. Every enrolled face is there, each with its profile's trust: the
+// caller decides what a suggested profile's face may be used for.
 func (r *AIProfilesRepo) FaceEmbeddings(ctx context.Context, model string) ([]AIFaceEmbedding, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT pr.id, pr.name, p.id, p.embedding
+		SELECT pr.id, pr.name, p.id, p.embedding, pr.trust
 		FROM ai_profile_pictures p JOIN ai_profiles pr ON pr.id = p.profile_id
 		WHERE pr.kind = 'person' AND p.face_state = 'ok' AND p.face_model = ? AND p.embedding IS NOT NULL
 		ORDER BY pr.name, pr.id, p.created_at, p.id`, model)
@@ -500,7 +847,7 @@ func (r *AIProfilesRepo) FaceEmbeddings(ctx context.Context, model string) ([]AI
 	for rows.Next() {
 		var e AIFaceEmbedding
 		var blob []byte
-		if err := rows.Scan(&e.ProfileID, &e.ProfileName, &e.PictureID, &blob); err != nil {
+		if err := rows.Scan(&e.ProfileID, &e.ProfileName, &e.PictureID, &blob, &e.Trust); err != nil {
 			return nil, err
 		}
 		if e.Embedding, err = DecodeEmbedding(blob); err != nil {

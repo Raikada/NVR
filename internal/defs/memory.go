@@ -67,7 +67,16 @@ type AIProfilePicture struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// AIProfile is a person or a vehicle the owner wants the assistant to know.
+// How far a profile is trusted (AIProfile.Trust). What the assistant
+// makes by itself is suggested; a profile a person made or confirmed is
+// confirmed, and only that gives anyone standing.
+const (
+	AITrustSuggested = "suggested"
+	AITrustConfirmed = "confirmed"
+)
+
+// AIProfile is a person or a vehicle the assistant knows: one the owner
+// put there or confirmed, or one the assistant made by itself.
 type AIProfile struct {
 	ID          string             `json:"id"`
 	Kind        string             `json:"kind"` // person | vehicle
@@ -82,6 +91,13 @@ type AIProfile struct {
 	WrittenBy   CaseActor          `json:"written_by"`
 	CreatedAt   time.Time          `json:"created_at"`
 	UpdatedAt   time.Time          `json:"updated_at"`
+	Trust       string             `json:"trust"`      // suggested | confirmed
+	SeenCount   int                `json:"seen_count"` // sightings the assistant counted
+	SeenDays    int                `json:"seen_days"`  // on how many different days
+	FirstSeenAt *time.Time         `json:"first_seen_at,omitempty"`
+	LastSeenAt  *time.Time         `json:"last_seen_at,omitempty"`
+	// LastSeenCameraID is the camera of the latest sighting.
+	LastSeenCameraID string `json:"last_seen_camera_id,omitempty"`
 }
 
 // AIInstruction is something the owner told the assistant to do whenever
@@ -109,7 +125,8 @@ type AIFaceStatus struct {
 }
 
 // AIMemory is the answer of GET /v1/ai/memory: everything the assistant
-// remembers. No list is ever null.
+// remembers. No list is ever null. People and Vehicles hold the
+// suggested and the confirmed profiles alike.
 type AIMemory struct {
 	Notes        []AINote        `json:"notes"`
 	People       []AIProfile     `json:"people"`

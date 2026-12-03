@@ -65,7 +65,7 @@ var autoEventKinds = map[string]bool{
 
 // autoNoModel ends the sentence that says why an incident was not
 // triaged or investigated when the assistant has no model.
-const autoNoModel = "no model is chosen for the AI assistant. Choose one on the Extensions page."
+const autoNoModel = "no model is chosen for the AI assistant. Choose one in Assistant, Settings."
 
 // aiNoModelDetail is what a card that works through the assistant
 // shows while the assistant has no model.

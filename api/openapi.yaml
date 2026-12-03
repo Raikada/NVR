@@ -293,22 +293,36 @@ tags:
       permissions another role has, because the memory holds
       people's names and faces. The assistant is given it
       at the start of its work. In a conversation with an
-      administrator it can add to it and change it; working on its
-      own it can only write and tidy its own notes and say that a
-      standing instruction was done, so nothing a camera shows or
-      hears can become a person it trusts or an order it follows.
+      administrator it can add to it and change it. Working on its
+      own it can write and tidy its own notes, say that a standing
+      instruction was done, and make profiles of the people and
+      vehicles it notices. Such a profile has `trust: suggested`. It
+      gives nobody any standing: a suggested profile is never a face
+      match on an event, never known at the door, never greeted by
+      name and never named by a standing instruction. Only a
+      signed-in administrator or the owner makes a profile
+      `confirmed`, and on its own the assistant can never add a
+      picture, a face or a name to a confirmed profile, confirm one,
+      set a vehicle's owner or add a standing instruction. So nothing
+      a camera shows or hears can become a person it trusts or an
+      order it follows.
       Faces are compared on the recorder by a model from the model
-      library (`face`) and are never sent anywhere; a face that
-      matches nobody is not kept. Vehicles and plates are looked at
-      by the assistant's model. None of this has a setting: face
+      library (`face`) and are never sent anywhere. The
+      assistant keeps pictures of people it does not know on the
+      profiles it makes of them, with or without the face model; they
+      stay on the recorder, and a suggested profile is forgotten when
+      it is not seen again (after 14 days when it was seen on one day
+      only, after 90 days otherwise). People, vehicles and plates are
+      looked at by the assistant's model. None of this has a setting: face
       recognition is on while the `face` model is installed, and the
       rest runs while the assistant is on. Every change to the
       memory is logged, by a person (actor kind `user`) or by the
       assistant (`ai`, with who it worked for): `memory.remembered`,
       `memory.updated`, `memory.forgotten`, `memory.picture.added`,
-      `memory.picture.removed`, `memory.instruction.done` and
+      `memory.picture.removed`, `memory.instruction.done`,
       `memory.consolidated` (the assistant merged its own learned
-      notes of one camera). An entry carries the kind, the id and
+      notes of one camera), `memory.confirmed`, `memory.merged` and
+      `memory.picture.moved`. An entry carries the kind, the id and
       the name or the first 80 characters of the text; never a
       picture and never a face's numbers.
 
@@ -318,9 +332,21 @@ tags:
       text of a reply that asked for tools back with the next request;
       that text is kept with the reply for as long as the conversation
       lasts.) So it survives a turn that failed or was
-      stopped, and a restart of the recorder. The written copy is
-      deleted when the conversation ends; it is not served by any
-      endpoint. A tool call that was running when the turn was cut
+      stopped, and a restart of the recorder. For a conversation
+      inside a case, an investigation, a turn after a notification, a
+      helper, a job and a spoken conversation the written copy is
+      working state: it is deleted when the conversation ends and no
+      endpoint serves it. A plain chat and the assistant's inbox are
+      different: they are a record kept until the owner
+      deletes it, served by `/v1/ai/conversations`, with small copies
+      (512 wide) of the pictures a person sent and of the first four
+      pictures each tool call looked at, at most 120 per
+      conversation. For these two `ai.session.ended` means only that
+      the conversation was closed for the provider (reasons `idle`,
+      `restart`, `refused`, `error`, `connection_changed`,
+      `model_changed`, `effort_changed`, `deleted`); the next message
+      opens it again, logged as `ai.session.started` with `reason:
+      continued`. A tool call that was running when the turn was cut
       off is never run again by the recorder: it is given a result
       that says what is known, and logged as `ai.tool.called` with
       `after_restart` (`done`, `not_done`, `unknown` or `cut_off`).
@@ -341,6 +367,31 @@ tags:
       `pictures` or `too_long`; `messages`, `kept_messages`,
       `trimmed`), written when older parts of a long conversation
       were replaced by a summary.
+
+      While it works on its own the assistant can put a question to
+      the owner (tool `ask_owner`, and by fixed rule when it has seen
+      the same unknown person or vehicle on three days). Questions
+      wait in one conversation, the Assistant inbox, which every
+      administrator and the owner can read and answer
+      (`GET /v1/ai/inbox`, `POST /v1/ai/chat` with `question_id`).
+      Fixed numbers keep it from nagging: at most 5 questions open, 5
+      asked in 24 hours, the same thing not again within 30 days, and
+      a question nobody answers expires after 14 days. Logged as
+      `ai.owner.asked`, `ai.owner.answered` (by the user; the answer
+      itself is not in the log) and `ai.owner.question_closed`.
+
+      The assistant can ask to install or remove an entry of the
+      model library (tools `list_models`, `install_model`,
+      `remove_model`; an administrator's or the owner's assistant
+      only). The tools install and remove nothing: they leave a
+      request (`AIApproval`) that an administrator or the owner
+      approves or declines in the client
+      (`POST /v1/ai/approvals/{id}/approve`). Nothing typed in a
+      conversation is an approval and no tool gives one. A request
+      expires after 24 hours. Logged as `ai.approval.requested`,
+      `ai.approval.approved` and `ai.approval.declined` (by the
+      user), `ai.approval.expired` and `ai.approval.finished`.
+      Nothing else the assistant does needs an approval.
 
       In chat, in a case and in an automatic investigation the
       assistant also has `delegate {task, label?}`: it gives one
@@ -3081,9 +3132,9 @@ components:
             the assistant it is what it was doing: `notification` (it
             decided about the event's notification) or `triage` (it
             scored the incident the event is part of). A recognition
-            step says `face` (by `face_recognition`) or `vehicle` (by
-            `assistant`); an event has at most one of each, and a
-            later look replaces the earlier one. A spoken
+            step says `face` (by `face_recognition`), or `vehicle` or
+            `person_look` (by `assistant`); an event has at most one
+            of each, and a later look replaces the earlier one. A spoken
             conversation held on the event is one step that says
             `conversation` (by `assistant`), with the title
             "Conversation" and a line such as "Talking with the
@@ -3101,7 +3152,7 @@ components:
           description: 'Local detection: x, y, width and height as fractions of the picture, from the top left.'
         model: { type: string, description: 'The detector''s id in the model library (local detection), the model''s id (assistant) or the face model''s name (face recognition).' }
         title: { type: string, description: 'The assistant: a few words.' }
-        text: { type: string, description: 'The assistant: what it said in a sentence or two. From triage it begins "Scored N of 100.". A recognition step: a plain line such as "Makayla (face match)", "Possibly Makayla", "A face that is not on file" or "Looks like Makayla''s truck; plate not readable".' }
+        text: { type: string, description: 'The assistant: what it said in a sentence or two. From triage it begins "Scored N of 100.". A recognition step: a plain line such as "Makayla (face match)", "Possibly Makayla", "A face that is not on file" or "Looks like Makayla''s truck; plate not readable". A `person_look` step: "Sam (face match)", "Looks like Sam", "Looks like \"Courier in a yellow van\" (a profile the assistant made)", "May be Sam; not sure", "Nobody on file: tall, grey coat" or "New: \"Person with a ladder\"".' }
         urgency: { type: string, enum: [low, normal, high], description: 'The assistant, from a notification decision.' }
         count: { type: integer, minimum: 2, description: 'How many reports the step stands for, when more than one: repeats of the same report are counted, not listed.' }
         last_at: { type: string, format: date-time, description: 'When the latest of those reports came. Present with `count`.' }
@@ -3132,8 +3183,11 @@ components:
         doorbell event is raised and compares the faces it finds with
         the people in the assistant's memory. The vehicle comes from
         the assistant, which is shown the vehicle and the vehicles in
-        its memory. Absent on an event where nothing was looked at or
-        nothing was found.
+        its memory. The person comes from the assistant too: for a
+        person or doorbell event it says who the person is, by a sure
+        face match when there is one and otherwise by showing its
+        model the picture next to people on file. Absent on an event
+        where nothing was looked at or nothing was found.
 
         Faces are looked for only while at least one person has a
         face on file. A vehicle is looked at whenever the assistant is
@@ -3147,14 +3201,41 @@ components:
           description: The faces found in the face picture, at most 8. Absent when none were.
           items: { $ref: '#/components/schemas/EventFace' }
         vehicle: { $ref: '#/components/schemas/EventVehicle' }
+        person: { $ref: '#/components/schemas/EventPerson' }
+
+    EventPerson:
+      type: object
+      description: |
+        What the assistant made of the person on a person or doorbell
+        event. The recorder decides the match by fixed rules: `sure`
+        only ever rests on a face (`how: face`, no model is asked); by
+        their looks a person is `likely` at most; `unsure` is written
+        on the event and changes nothing else; `none` is somebody who
+        is nobody on file. The profile may be one the assistant made
+        itself (`trust: suggested`). A match here never makes a
+        visitor known at the door and never satisfies a standing
+        instruction: only `faces` does that, and a face never names a
+        suggested profile. An event whose person became a new
+        suggested profile keeps `match: none`; its `person_look` step
+        says `New: "<working title>"`.
+      required: [match]
+      properties:
+        match: { type: string, enum: [sure, likely, unsure, none] }
+        how: { type: string, enum: [face, look], description: 'What the match rests on. Absent when `match` is `none`.' }
+        profile_id: { type: string, description: 'The person profile. Absent when `match` is `none`. Found by `profile_id` on `GET /v1/events` when `match` is `sure` or `likely`.' }
+        name: { type: string, description: 'The profile''s name, or the working title of one the assistant made.' }
+        trust: { type: string, enum: [suggested, confirmed], description: 'The profile''s trust when the look was made.' }
+        description: { type: string, description: 'Build, hair, clothing and what they carry, in a few words. Never a name.' }
+        model: { type: string, description: 'The model that looked: the one chosen for the assistant, or the face model''s name when `how` is `face`.' }
 
     EventFace:
       type: object
       description: |
-        One face found on an event. A face that matches nobody on
-        file is a box with `match: unknown` and nothing else. Nothing
-        about such a face is kept anywhere; a face's numbers
-        (its embedding) are never served.
+        One face found on an event. A face that matches no confirmed
+        person on file is a box with `match: unknown` and nothing
+        else: a face never names a profile the assistant made itself
+        (`trust: suggested`), however alike. A face's numbers (its
+        embedding) are never served.
       required: [box, match]
       properties:
         box:
@@ -3169,7 +3250,7 @@ components:
           description: |
             `sure`: the face is at least 0.45 like a picture of this
             person and at least 0.05 more like them than like anybody
-            else on file. `possible`: at least 0.363 like them, the
+            else on file, suggested profiles included. `possible`: at least 0.363 like them, the
             line the face model's makers give for "the same person".
             `unknown`: nobody on file. Only a `sure` face is found by
             `profile_id` on `GET /v1/events`.
@@ -3192,6 +3273,7 @@ components:
         how: { type: string, enum: [look, plate, look_and_plate], description: 'What the match rests on. Absent when `match` is `none`.' }
         profile_id: { type: string, description: 'The vehicle profile. Absent when `match` is `none`.' }
         name: { type: string }
+        trust: { type: string, enum: [suggested, confirmed], description: 'The matched profile''s trust. A suggested vehicle is one the assistant made itself. Absent when `match` is `none`.' }
         owner_id: { type: string, description: 'The person profile the vehicle belongs to, when it has one.' }
         owner_name: { type: string }
         plate: { type: string, description: 'The plate as read, capital letters and digits only. Absent when it could not be read.' }
@@ -3596,10 +3678,16 @@ components:
 
     AIChatRequest:
       type: object
-      required: [message]
       properties:
-        session_id: { type: string }
-        message: { type: string }
+        session_id: { type: string, description: 'A kept conversation (a chat of the caller, or the inbox) to continue. Leave out to start a chat.' }
+        message: { type: string, maxLength: 8000, description: 'The person''s words, 1 to 8000 characters. May be empty when `images` has a picture, and is left out with `retry`.' }
+        images:
+          type: array
+          maxItems: 4
+          description: 'Pictures sent with the message: JPEG or PNG, at most 4, each at most 4 MiB before base64. The whole request body is at most 24 MiB.'
+          items: { type: string, format: byte }
+        question_id: { type: string, description: 'In the inbox only, and for an administrator or the owner: the message answers this question of the assistant.' }
+        retry: { type: boolean, description: 'Ask the last message of a chat again, in place of its answer. `message` and `images` are then left out. Not in the inbox.' }
 
     AIChatEvent:
       type: object
@@ -3607,8 +3695,8 @@ components:
       properties:
         type:
           type: string
-          enum: [session, text, tool, compacted, done, error]
-          description: '`compacted` means older parts of the conversation were replaced by a summary to save space; `message` says so in a sentence. The answer goes on after it.'
+          enum: [session, text, tool, approval, compacted, done, error]
+          description: '`compacted` means older parts of the conversation were replaced by a summary to save space; `message` says so in a sentence. The answer goes on after it. `approval` means the assistant made a request for the owner''s approval in this turn; it comes right after the `finished` event of the tool call that made it, and `approval` holds the request.'
         session_id: { type: string }
         text: { type: string, description: 'The next piece of the answer.' }
         tool:
@@ -3616,13 +3704,19 @@ components:
           required: [id, name, state]
           properties:
             id: { type: string }
-            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the six that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`, `talk_with`. `tell_owner` is a tool of the voice at the door only and is never in a chat.' }
+            name: { type: string, description: 'The tool, such as `search_events`; `delegate`, which gives a looking job to a helper; or one of the six that act on a camera: `look_live`, `move_camera`, `sound_siren`, `set_light`, `speak`, `talk_with`. `tell_owner` is a tool of the voice at the door only and is never in a chat. An administrator''s or the owner''s chat also has the memory tools (`remember`, `update_memory`, `forget`, `recall`, `merge_profiles`, `instruction_done`) and `list_models`, `install_model` and `remove_model`, which only ask for approval. `ask_owner` is given to work the assistant does on its own, never to a chat.' }
             state: { type: string, enum: [started, finished] }
             summary: { type: string, description: 'What it did, in a few words, such as "Switched the light on at Loading dock for 60 s" or "Loading dock has no siren".' }
             failed: { type: boolean, description: 'Not set when a camera simply lacks the ability asked for.' }
             thumbnails:
               type: array
+              description: 'Small JPEGs of pictures the call looked at, on the live stream.'
               items: { type: string, format: byte }
+            pictures:
+              type: array
+              description: 'When a kept conversation is read back: ids of the stored copies of the first four pictures the call looked at, for `GET /v1/ai/conversations/{id}/pictures/{pid}`.'
+              items: { type: string }
+        approval: { $ref: '#/components/schemas/AIApproval' }
         ended:
           type: string
           enum: [answered, steps, refused, truncated]
@@ -3635,7 +3729,8 @@ components:
             next message continues it. Sent on the `session` event of
             every turn; on an `error` event when the turn failed or
             was stopped and the conversation was kept; and on a `done`
-            event whose `ended` is `steps`. A recorder that does not
+            event whose `ended` is `steps` or, for a chat and the
+            inbox, `refused`. A recorder that does not
             send it ends the conversation on an error and on `steps`.
 
     AIIncident:
@@ -3820,13 +3915,19 @@ components:
     AIProfile:
       type: object
       description: |
-        A person or a vehicle the owner wants the assistant to know.
-        At most 50 of each kind, and 8 pictures each. Profiles are
-        only ever made by a person: here, or by telling the assistant
-        in a conversation. The assistant working on its own cannot
-        add or change one, so nothing a camera shows can become a
-        person it trusts.
-      required: [id, kind, name, description, notes, pictures, faces, written_by, created_at, updated_at]
+        A person or a vehicle the assistant knows. `trust` says who
+        stands behind it. `confirmed`: a person made it (here, or by
+        telling the assistant in a conversation), or confirmed or
+        named one the assistant had made. `suggested`: the assistant
+        made it by itself for somebody or something it kept seeing; it
+        has a working title, not a name, and gives nobody any
+        standing (see the AI tag). At most 50 confirmed and 30
+        suggested of each kind, and 8 pictures each. Working on its
+        own the assistant can only add and change suggested profiles;
+        it cannot confirm one and cannot add a picture, a face or a
+        name to a confirmed one. Every profile that existed before
+        there were trust levels is `confirmed`.
+      required: [id, kind, name, description, notes, pictures, faces, trust, seen_count, seen_days, written_by, created_at, updated_at]
       properties:
         id: { type: string }
         kind: { type: string, enum: [person, vehicle] }
@@ -3841,9 +3942,222 @@ components:
           description: Oldest first. Never null.
           items: { $ref: '#/components/schemas/AIProfilePicture' }
         faces: { type: integer, description: 'How many of the pictures have a face on file. A person with none cannot be recognised by face.' }
+        trust: { type: string, enum: [suggested, confirmed] }
+        seen_count: { type: integer, minimum: 0, description: 'Sightings the assistant counted: events on which it matched this profile as `sure` or `likely`.' }
+        seen_days: { type: integer, minimum: 0, description: 'On how many different days, in the recorder''s time zone.' }
+        first_seen_at: { type: string, format: date-time, description: 'Absent when never seen.' }
+        last_seen_at: { type: string, format: date-time }
+        last_seen_camera_id: { type: string, description: 'The camera of the latest sighting.' }
         written_by: { $ref: '#/components/schemas/CaseActor' }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+
+    AIProfileMerge:
+      type: object
+      additionalProperties: false
+      required: [other_id]
+      properties:
+        other_id: { type: string, description: 'The profile that is folded into the one in the path and then removed.' }
+
+    AIPictureMove:
+      type: object
+      additionalProperties: false
+      required: [profile_id]
+      properties:
+        profile_id: { type: string, description: 'The profile the picture goes to. It must be of the same kind.' }
+
+    AIConversationSummary:
+      type: object
+      description: One row of the list of kept conversations.
+      required: [id, kind, title, state, waiting, created_at]
+      properties:
+        id: { type: string, description: 'Also the `session_id` of `POST /v1/ai/chat`.' }
+        kind: { type: string, enum: [chat, inbox], description: '`inbox` is the one conversation in which the assistant writes to the owner on its own.' }
+        title:
+          type: string
+          description: |
+            Never empty. A chat is first named after the first 60
+            characters of its first message, then by the assistant's
+            model after its first answer, unless a person renamed it.
+            A chat with no message is "New chat". The inbox is always
+            "Assistant inbox".
+        state: { type: string, enum: [idle, running, interrupted], description: '`running`: the assistant is answering in it now.' }
+        waiting: { type: integer, minimum: 0, description: 'What waits for the owner in it: open questions (the inbox) and requests for approval not yet decided.' }
+        created_at: { type: string, format: date-time }
+        last_message_at: { type: string, format: date-time, description: 'The newest message. Absent before the first.' }
+
+    AIConversationList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          description: The inbox first when it exists and the caller may see it, then the caller's chats, the one with the newest message first. Never null.
+          items: { $ref: '#/components/schemas/AIConversationSummary' }
+
+    AIConversationPatch:
+      type: object
+      required: [title]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 80, description: 'Line breaks become spaces.' }
+
+    AIConversationDetail:
+      description: A kept conversation with everything in it.
+      allOf:
+        - $ref: '#/components/schemas/AIConversationSummary'
+        - type: object
+          required: [items]
+          properties:
+            items:
+              type: array
+              description: Oldest first. Never null. Questions and requests are placed by when they were asked; at the same moment a message comes first.
+              items: { $ref: '#/components/schemas/AIChatItem' }
+
+    AIChatItem:
+      type: object
+      description: One thing in a conversation. Exactly one of `message`, `question` and `approval` is set, and `kind` says which.
+      required: [kind, at]
+      properties:
+        kind: { type: string, enum: [message, question, approval] }
+        at: { type: string, format: date-time }
+        message: { $ref: '#/components/schemas/AIChatMessage' }
+        question: { $ref: '#/components/schemas/AIQuestion' }
+        approval: { $ref: '#/components/schemas/AIApproval' }
+
+    AIChatMessage:
+      type: object
+      description: |
+        What a person sent, or everything the assistant answered in
+        one turn. What the recorder put in front of a person's message
+        for the model (the time, the memory, an answer's context) is
+        not shown, and a turn the recorder started itself (to tell the
+        assistant how an approved request went) shows only the
+        assistant's answer. Everything said is read back, also what
+        was replaced by a summary for the model.
+      required: [turn, role]
+      properties:
+        turn: { type: integer, description: 'Which turn of the conversation it belongs to.' }
+        role: { type: string, enum: [user, assistant] }
+        text: { type: string, description: 'A user message: the person''s own words. "(picture)" when only pictures were sent.' }
+        pictures:
+          type: array
+          description: 'A user message: ids of the stored copies of the pictures sent with it, for `GET /v1/ai/conversations/{id}/pictures/{pid}`.'
+          items: { type: string }
+        question_id: { type: string, description: 'A user message: the question it answered.' }
+        parts:
+          type: array
+          description: 'An assistant message: text and tool calls in order. A tool call carries `pictures`, not `thumbnails`.'
+          items:
+            type: object
+            properties:
+              text: { type: string }
+              tool: { type: object, additionalProperties: true, description: 'As `AIChatEvent.tool`.' }
+              note: { type: string, description: 'A line from the recorder, such as that older parts were summarised.' }
+        ended: { type: string, enum: [answered, steps, refused, truncated], description: 'An assistant message: why it stopped.' }
+        cut: { type: boolean, description: 'An assistant message: the turn was stopped or failed before it ended. A turn with no answer at all is a `cut` message with no parts.' }
+
+    AIAbout:
+      type: object
+      description: What a question of the assistant is about.
+      required: [kind, id, picture_ids]
+      properties:
+        kind: { type: string, enum: [event, camera, profile] }
+        id: { type: string }
+        name: { type: string, description: 'The camera''s or the profile''s name; for an event, its camera''s name.' }
+        profile_kind: { type: string, enum: [person, vehicle], description: 'When `kind` is `profile`.' }
+        camera_id: { type: string, description: 'An event: its camera.' }
+        at: { type: string, format: date-time, description: 'An event: when it happened.' }
+        picture_ids:
+          type: array
+          maxItems: 8
+          description: 'A profile: all of its pictures, oldest first, for `GET /v1/ai/memory/pictures/{id}`. Naming or confirming the profile trusts every one of them. Never null.'
+          items: { type: string }
+        gone: { type: boolean, description: 'It no longer exists.' }
+
+    AIQuestion:
+      type: object
+      description: |
+        Something the assistant asked the owner while working on its
+        own. A question is answered by a message in the inbox that
+        names it (`question_id`), or dismissed. The recorder withdraws
+        one when what it is about is settled or gone (the profile was
+        confirmed, merged or removed, the event is no longer kept, the
+        camera was removed), and one nobody answered expires after 14
+        days.
+      required: [id, state, text, choices, asked_at]
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [open, answered, dismissed, withdrawn, expired] }
+        text: { type: string, maxLength: 400 }
+        choices:
+          type: array
+          maxItems: 4
+          description: Answers offered as buttons, each at most 40 characters. Never null. A button sends its text as the message.
+          items: { type: string }
+        about: { $ref: '#/components/schemas/AIAbout' }
+        answer: { type: string, description: 'The owner''s words, when answered.' }
+        answered_by: { type: string, description: 'The name of the user who answered; their id when the user no longer exists.' }
+        closed_why: { type: string, description: 'One sentence about why a question that was not answered is closed, such as "The profile was confirmed." or "Dismissed by ethan.".' }
+        asked_at: { type: string, format: date-time }
+        closed_at: { type: string, format: date-time }
+
+    AIApprovalModel:
+      type: object
+      description: What a request would install or remove, as its card shows it.
+      required: [id, name, summary, size_bytes, source_host, also, effects]
+      properties:
+        id: { type: string, description: 'The entry of the model library.' }
+        name: { type: string }
+        summary: { type: string }
+        size_bytes: { type: integer, format: int64, description: 'Everything that would be downloaded, together. While the request is pending this counts only what is not yet installed; once decided, the whole set. 0 for a removal.' }
+        source_host: { type: string, description: 'The hosts the files are downloaded from, in one phrase: every host of every entry counted in size_bytes, such as "github.com" or "huggingface.co and files.pythonhosted.org". Empty when nothing is downloaded.' }
+        also:
+          type: array
+          description: Names of the other entries downloaded with it (a detector comes with its runtime, a voice with its speech engine). Never null.
+          items: { type: string }
+        effects:
+          type: array
+          description: 'Plain sentences about what else changes, such as "Switches Local detection on." or "Switches face recognition off.". Never null.'
+          items: { type: string }
+
+    AIApproval:
+      type: object
+      description: |
+        A request by the assistant to install or remove one entry of
+        the model library. Nothing happens until an administrator or
+        the owner approves it. A request made in a person's chat is
+        shown there; one made by work nobody watches goes to the
+        inbox, where at most 3 wait and the same request is not made
+        again within 30 days. It expires 24 hours after it was made.
+        Approving downloads the entry and what it needs, switches
+        Local detection on when the entry runs in it, and waits up to
+        90 seconds for the feature to say it is running.
+      required: [id, action, state, reason, model, conversation_id, asked_at, expires_at]
+      properties:
+        id: { type: string }
+        action: { type: string, enum: [install_model, remove_model] }
+        state: { type: string, enum: [pending, declined, expired, working, done, failed] }
+        reason: { type: string, maxLength: 300, description: 'The assistant''s reason, in a sentence.' }
+        model: { $ref: '#/components/schemas/AIApprovalModel' }
+        conversation_id: { type: string, description: 'The chat it was asked in, or the inbox.' }
+        asked_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        decided_by: { type: string, description: 'The name of the user who approved or declined; their id when the user no longer exists.' }
+        decided_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time }
+        detail: { type: string, description: 'Once `done` or `failed`: one plain sentence, such as "The object detector is installed and Local detection is running.", "It is installed and still starting." or the model library''s or the feature''s own sentence about what went wrong.' }
+        done_bytes: { type: integer, format: int64, description: 'While `working`: downloaded so far, over everything the request downloads.' }
+        total_bytes: { type: integer, format: int64 }
+
+    AIInboxStatus:
+      type: object
+      description: What waits for the owner.
+      required: [waiting, questions, approvals]
+      properties:
+        conversation_id: { type: string, description: 'The inbox conversation. Absent until the assistant first wrote to the inbox.' }
+        waiting: { type: integer, minimum: 0, description: '`questions` plus `approvals`.' }
+        questions: { type: integer, minimum: 0, description: 'Open questions.' }
+        approvals: { type: integer, minimum: 0, description: 'Requests not yet decided, in the inbox and in the caller''s own chats.' }
 
     AIProfileCreate:
       type: object
@@ -7917,15 +8231,33 @@ paths:
         start a spoken conversation at it; see the AI tag). Each tool checks
         what the asking user may see and do, and the audit-log tools
         are for administrators. Nothing the assistant has deletes
-        footage, changes a setting or exports. Leave `session_id` out
+        footage, changes a setting or exports. An administrator's or
+        the owner's assistant can ask to install or remove a model;
+        that only leaves a request (`approval` event) and changes
+        nothing until it is approved. Leave `session_id` out
         to start a conversation and send it back to continue one.
-        The recorder keeps a conversation as text only (no pictures)
-        until it ends, so a `session_id` survives a turn that failed
-        or was stopped and a restart of the recorder. A conversation
-        ends when it has sat idle for two hours, when the user's role
-        or the assistant's connection, model or effort has changed,
-        or when the model refused; its `session_id` answers 404 from
-        then on, and the next message starts a new one.
+
+        A chat is kept until its user deletes it
+        (`/v1/ai/conversations`). Its `session_id` goes on working
+        after two hours idle, after a restart, after the assistant's
+        connection, model or effort changed (the chat moves to the
+        ones chosen now) and after a turn the model refused (the next
+        message is sent without the earlier ones, which stay readable
+        to the person). A chat belongs to its user with the role it
+        was opened with: for anybody else, and for the same user under
+        another role, its `session_id` answers 404, and it shows again
+        if the role comes back. Only a deleted chat is gone.
+
+        A message can carry up to four pictures (`images`). `retry`
+        asks the last message of a chat again in place of its answer.
+        The `session_id` of the inbox continues the inbox, for an
+        administrator or the owner; with `question_id` the message is
+        stored as the answer to that question first and the assistant
+        is then given it with the question. When the assistant cannot
+        read the answer at once (it is switched off or has no
+        connection) the reply is still 200, a stream with one `error`
+        event that says the answer is kept; the assistant reads it
+        with the next message in the inbox.
 
         The answer is `text/event-stream`: each event is one `data:`
         line holding an `AIChatEvent`. Every tool the assistant runs is
@@ -7975,13 +8307,23 @@ paths:
               schema:
                 $ref: '#/components/schemas/AIChatEvent'
         '400':
-          description: The message is empty or too long.
+          description: |
+            The message is empty or too long; more than four pictures,
+            one over 4 MiB or one that cannot be read (the sentence
+            says which); `question_id` without the inbox's
+            `session_id` ("A question is answered in the inbox.").
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The inbox, for a caller who is not an administrator or the owner ("The assistant''s inbox is for administrators.").'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '404':
-          description: That conversation has ended.
+          description: There is no such conversation for this caller (it was deleted, is somebody else's, or was opened under another role), or no such question.
           content:
             application/json:
               schema:
@@ -7990,8 +8332,13 @@ paths:
           description: |
             The assistant is switched off, has no usable connection, has
             no model ("No model is chosen for the assistant. Choose one
-            on the Extensions page."), or is still answering the last
-            message.
+            in Assistant, Settings."), or is still answering the last
+            message. Also: the question is no longer open ("That
+            question is no longer open."); `retry` in the inbox ("Only
+            the last answer of a chat can be asked again."); `retry`
+            when there is no turn to ask again or older parts were
+            already summarised ("That answer can no longer be asked
+            again."). A kept conversation stays kept in every case.
           content:
             application/json:
               schema:
@@ -8002,6 +8349,311 @@ paths:
             conversation named by `session_id` could not be read (it is
             kept; send the message again), or a new conversation could
             not be opened.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/conversations:
+    get:
+      tags: [AI]
+      summary: List the kept conversations.
+      description: |
+        Open to every signed-in user. A person gets their own chats,
+        held with the role they have now, and an administrator or the
+        owner also gets the assistant's inbox, first, once the
+        assistant has written to it.
+      responses:
+        '200':
+          description: 'The conversations.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIConversationList'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/conversations/{id}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The conversation.' }
+    get:
+      tags: [AI]
+      summary: Read a kept conversation.
+      description: |
+        A chat is read by its user with the role it was opened with;
+        the inbox by an administrator or the owner. The inbox also
+        carries every question the assistant asked, and both carry the
+        requests for approval made in them. While a request is being
+        carried out its card has `done_bytes` and `total_bytes`.
+      responses:
+        '200':
+          description: 'The conversation.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIConversationDetail'
+        '404':
+          description: 'There is no such conversation for this caller.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [AI]
+      summary: Rename a chat.
+      description: A title a person gave is never replaced by the assistant's.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIConversationPatch'
+      responses:
+        '200':
+          description: 'The conversation as it is now listed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIConversationSummary'
+        '400':
+          description: 'The title is empty or longer than 80 characters.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'There is no such conversation for this caller.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'It is the inbox, which is not renamed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Delete a chat.
+      description: |
+        Removes the chat with its messages, tool calls, stored
+        pictures and requests for approval. This is the only thing
+        that removes a chat. Logged as `ai.conversation.deleted` by
+        the user (the title is not in the entry), after
+        `ai.session.ended` with reason `deleted` when the chat was
+        still open with the provider.
+      responses:
+        '204':
+          description: 'Deleted.'
+        '404':
+          description: 'There is no such conversation for this caller.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'It is the inbox, which is not deleted, or the assistant is still answering in it.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/conversations/{id}/pictures/{pid}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The conversation.' }
+        - { name: pid, in: path, required: true, schema: { type: string }, description: 'The picture, from `AIChatMessage.pictures` or a tool part''s `pictures`.' }
+    get:
+      tags: [AI]
+      summary: Fetch a stored picture of a kept conversation.
+      description: |
+        The small copy (at most 512 wide) of a picture a person sent
+        or a tool call looked at. Served to whoever may read the
+        conversation. Not signed: a page fetches it with its token.
+      responses:
+        '200':
+          description: 'The picture. Sent with `Cache-Control: private, max-age=86400`.'
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+        '404':
+          description: 'There is no such conversation for this caller, or no such picture in it.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/inbox:
+    get:
+      tags: [AI]
+      summary: What waits for the owner.
+      description: |
+        The count the client shows on its Assistant entry: the
+        assistant's open questions, and its requests for approval not
+        yet decided in the inbox and in the caller's own chats. For an
+        administrator or the owner.
+      responses:
+        '200':
+          description: 'The counts.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIInboxStatus'
+        '403':
+          description: 'The caller is not an administrator or the owner. No body.'
+
+  /v1/ai/inbox/questions/{id}/dismiss:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The question.' }
+    post:
+      tags: [AI]
+      summary: Dismiss a question of the assistant without answering it.
+      description: |
+        For an administrator or the owner. The assistant does not ask
+        the same thing again for 30 days. Logged as
+        `ai.owner.question_closed` by the user.
+      responses:
+        '200':
+          description: 'The question, now `dismissed`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIQuestion'
+        '403':
+          description: 'The caller is not an administrator or the owner. No body.'
+        '404':
+          description: 'No such question.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The question is no longer open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/approvals/{id}:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The request.' }
+    get:
+      tags: [AI]
+      summary: Read one request for approval.
+      description: |
+        For an administrator or the owner who can see the request's
+        conversation (the inbox, or their own chat). While the request
+        is being carried out, `done_bytes` and `total_bytes` say how
+        far the download is.
+      responses:
+        '200':
+          description: 'The request.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIApproval'
+        '403':
+          description: 'The caller is not an administrator or the owner. No body.'
+        '404':
+          description: 'No such request for this caller.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/approvals/{id}/approve:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The request.' }
+    post:
+      tags: [AI]
+      summary: Approve a request of the assistant to install or remove a model.
+      description: |
+        Needs `system.settings.write` and the role of administrator or
+        owner, and the request's conversation must be one the caller
+        can see. This call is the only thing that carries a request
+        out: no tool, no message and no event does. It succeeds once,
+        only for a pending request and only before `expires_at`; of
+        two presses at the same moment one gets 409. The answer comes
+        at once with state `working`; the work goes on in the
+        recorder, as the user who approved, and the request ends
+        `done` or `failed` with a sentence in `detail`. The assistant
+        is then told the outcome in the request's conversation and
+        answers there. A request the recorder was carrying out when it
+        stopped is carried out again when it starts. Logged as
+        `ai.approval.approved` by the user and `ai.approval.finished`.
+      responses:
+        '200':
+          description: 'The request, now `working`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIApproval'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such request for this caller.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The request was already decided.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: 'The request has expired ("This request has expired. Ask the assistant again."). It is marked `expired`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/approvals/{id}/decline:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The request.' }
+    post:
+      tags: [AI]
+      summary: Decline a request of the assistant.
+      description: |
+        As for approving. Nothing is installed or removed. The
+        assistant is told with the next message in that conversation.
+        Logged as `ai.approval.declined` by the user.
+      responses:
+        '200':
+          description: 'The request, now `declined`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIApproval'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such request for this caller.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The request was already decided.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: 'The request has expired.'
           content:
             application/json:
               schema:
@@ -8534,6 +9186,170 @@ paths:
           description: 'Removed.'
         '404':
           description: 'No such picture.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open, or the recorder has no folder to keep pictures in.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/profiles/{id}/confirm:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The profile.' }
+    post:
+      tags: [AI]
+      summary: Confirm a profile the assistant made.
+      description: |
+        Makes a `suggested` profile `confirmed`, with who confirmed it
+        and when. It covers the pictures the profile holds at that
+        moment; afterwards the assistant cannot add any on its own.
+        Open questions of the assistant about the profile are
+        withdrawn. Confirming a profile that is already confirmed
+        changes nothing. Renaming a suggested profile
+        (`PATCH /v1/ai/memory/profiles/{id}` with a new name) confirms
+        it too. Needs `system.settings.write`. Logged as
+        `memory.confirmed`.
+      responses:
+        '200':
+          description: 'The profile as it now stands.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfile'
+        '404':
+          description: 'No such profile.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'There are already 50 confirmed profiles of this kind.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/profiles/{id}/merge:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The profile that is kept.' }
+    post:
+      tags: [AI]
+      summary: Fold another profile into this one.
+      description: |
+        Two profiles are the same person or the same vehicle. The one
+        in the path keeps its name, description and trust. The other's
+        pictures are added, the strongest first, while there is room
+        (8), and the rest are removed; the sightings are added up; the
+        other's vehicles and the standing instructions that name it
+        become this one's; the other is removed and the assistant's
+        open questions about it are withdrawn. Events already recorded
+        keep the profile id they were given. When exactly one of the
+        two is confirmed it must be the one kept. Needs
+        `system.settings.write`. Logged as `memory.merged`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIProfileMerge'
+      responses:
+        '200':
+          description: 'The profile that was kept.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfile'
+        '400':
+          description: 'No other profile was named, it is the same profile, or one is a person and the other a vehicle.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'One of the two does not exist.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The other profile is confirmed and this one is only suggested: keep the confirmed one.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: 'The caller lacks the permission, or is not an administrator or the owner. No body when it is the role that is wrong.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: 'The recorder database is not open, or the recorder has no folder to keep pictures in.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/memory/pictures/{id}/move:
+    parameters:
+        - { name: id, in: path, required: true, schema: { type: string }, description: 'The picture.' }
+    post:
+      tags: [AI]
+      summary: Give a picture to another profile.
+      description: |
+        For when the assistant put two people in one profile: the
+        picture, its file and the face on file from it go to another
+        profile of the same kind. Needs `system.settings.write`.
+        Logged as `memory.picture.moved`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIPictureMove'
+      responses:
+        '200':
+          description: 'The picture where it now is.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIProfilePicture'
+        '400':
+          description: 'No profile was named, the picture already belongs to it, or it is of the other kind.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: 'No such picture, or no such profile.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: 'The profile already has 8 pictures.'
           content:
             application/json:
               schema:

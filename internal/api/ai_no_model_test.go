@@ -46,7 +46,7 @@ func TestAutoTriageWithoutAModel(t *testing.T) {
 	env.closeWindow(t)
 	in := env.settled(t, 1)[0]
 	require.Equal(t, store.AIIncidentFailed, in.State)
-	require.Equal(t, "Not triaged: no model is chosen for the AI assistant. Choose one on the Extensions page.", in.Outcome)
+	require.Equal(t, "Not triaged: no model is chosen for the AI assistant. Choose one in Assistant, Settings.", in.Outcome)
 	triaged, investigated, _, _ := env.model.counts()
 	require.Zero(t, triaged)
 	require.Zero(t, investigated)
@@ -81,7 +81,7 @@ func TestAutoInvestigationWithoutAModel(t *testing.T) {
 	env.incidentWith(t, env.cam1, "person")
 	in := env.settled(t, 1)[0]
 	require.Equal(t, store.AIIncidentFailed, in.State, in.Outcome)
-	require.Equal(t, "Scored 90, but no model is chosen for the AI assistant. Choose one on the Extensions page.", in.Outcome)
+	require.Equal(t, "Scored 90, but no model is chosen for the AI assistant. Choose one in Assistant, Settings.", in.Outcome)
 	require.Equal(t, "claude-opus-5-5", in.TriageModel)
 	require.Empty(t, in.CaseID)
 	triaged, investigated, _, _ := env.model.counts()

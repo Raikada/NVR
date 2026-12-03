@@ -169,11 +169,7 @@ func (a *API) onV1ModelInstall(ctx *gin.Context) {
 		a.writeError(ctx, http.StatusServiceUnavailable, err)
 		return
 	}
-	if id == modellib.IDSpeech {
-		// The speech model alone holds no conversation: the runtime it
-		// runs on and the voice that answers are asked for with it.
-		a.voiceSpeechInstalled(modelActor(ctx))
-	}
+	a.modelFollowUp(id, modelActor(ctx))
 	status := http.StatusAccepted
 	if m.State == defs.ModelStateInstalled {
 		status = http.StatusOK

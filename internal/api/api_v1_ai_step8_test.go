@@ -89,9 +89,9 @@ func TestAIModelSettingTakesTheLongestListedID(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, res.StatusCode, string(body))
 }
 
-// A conversation keeps the effort it was opened with, so changing the
-// effort on the card ends an open conversation; the next one is opened
-// with the new effort.
+// A session with the provider keeps the effort it was opened with, so
+// changing the effort on the card closes it; the conversation goes on
+// in a new one with the new effort.
 func TestAIChatEndsWhenTheEffortChanges(t *testing.T) {
 	env := newAITestEnv(t)
 	env.provider.models = []ai.ModelInfo{{ID: "same-model"}}
@@ -116,15 +116,18 @@ func TestAIChatEndsWhenTheEffortChanges(t *testing.T) {
 	res, body = env.do(t, http.MethodPatch, "/v1/extensions/"+aiExtensionID,
 		defs.ExtensionUpdate{Settings: map[string]any{"effort": "low"}})
 	require.Equal(t, http.StatusOK, res.StatusCode, string(body))
-	steps := env.provider.steps
-	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
-	require.Equal(t, http.StatusNotFound, code)
-	require.Contains(t, msg, "conversation has ended")
-	require.Equal(t, steps, env.provider.steps, "the model must not be asked")
-	require.Equal(t, 0, env.api.aiSessions().count())
+	code, events, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+	require.Equal(t, http.StatusOK, code, msg)
+	require.Equal(t, id, events[0].SessionID)
+	require.Equal(t, "low", env.provider.cfg.Effort)
+	require.Len(t, env.provider.cfg.History, 5, "what was said goes along")
+	require.Equal(t, 1, env.api.aiSessions().count())
 	ended := auditActions(t)[auditActionAISessionEnded]
 	require.Len(t, ended, 1)
 	require.Equal(t, "effort_changed", ended[0].Attributes["reason"])
+	started := auditActions(t)[auditActionAISessionStarted]
+	require.Len(t, started, 2)
+	require.Equal(t, "continued", started[1].Attributes["reason"])
 
 	code, _, msg = env.chat(t, defs.AIChatRequest{Message: "hello"})
 	require.Equal(t, http.StatusOK, code, msg)
@@ -132,8 +135,9 @@ func TestAIChatEndsWhenTheEffortChanges(t *testing.T) {
 }
 
 // A conversation goes on only with the connection the assistant uses
-// now. When that changes and the model's name does not, the open
-// conversation ends rather than keep sending to the old connection.
+// now. When that changes and the model's name does not, its session
+// with the old connection is closed rather than kept, and the
+// conversation moves to the new one.
 func TestAIChatEndsWhenTheConnectionChanges(t *testing.T) {
 	env := newAITestEnv(t)
 	env.provider.models = []ai.ModelInfo{{ID: "same-model"}}
@@ -162,12 +166,13 @@ func TestAIChatEndsWhenTheConnectionChanges(t *testing.T) {
 	res, body = env.do(t, http.MethodPatch, "/v1/extensions/"+aiExtensionID,
 		defs.ExtensionUpdate{Settings: map[string]any{"connection_id": second.ID}})
 	require.Equal(t, http.StatusOK, res.StatusCode, string(body))
-	steps := env.provider.steps
-	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
-	require.Equal(t, http.StatusNotFound, code)
-	require.Contains(t, msg, "conversation has ended")
-	require.Equal(t, steps, env.provider.steps, "the model must not be asked")
-	require.Equal(t, 0, env.api.aiSessions().count())
+	code, events, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+	require.Equal(t, http.StatusOK, code, msg)
+	require.Equal(t, id, events[0].SessionID)
+	moved := env.api.aiSessions().get(id, "user-1")
+	require.NotNil(t, moved)
+	require.Equal(t, second.ID, moved.connectionID)
+	require.Equal(t, 1, env.api.aiSessions().count())
 	ended := auditActions(t)[auditActionAISessionEnded]
 	require.Len(t, ended, 1)
 	require.Equal(t, "connection_changed", ended[0].Attributes["reason"])

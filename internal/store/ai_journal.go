@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // What a conversation is for, the state it is in, how far a tool call
@@ -19,6 +22,22 @@ const (
 	AIConvJob = "job"
 	// AIConvVoice is a spoken conversation at a camera; never resumed.
 	AIConvVoice = "voice"
+	// AIConvInbox is the one conversation in which the assistant writes
+	// to the owner on its own: its questions and his answers.
+	AIConvInbox = "inbox"
+	// AIInboxJobKey is the job_key of the one inbox conversation.
+	AIInboxJobKey = "inbox"
+	// AIInboxUser is its user_id: it belongs to no one person.
+	AIInboxUser = "inbox"
+
+	// Who wrote a kept conversation's title.
+	AITitleAuto   = "auto"   // the first words of the first message
+	AITitleModel  = "model"  // written by the model
+	AITitlePerson = "person" // the owner renamed it
+
+	// AIChatPicturesKept is how many pictures one conversation keeps;
+	// AddPictures removes the oldest beyond it.
+	AIChatPicturesKept = 120
 
 	AIConvIdle        = "idle"
 	AIConvRunning     = "running"
@@ -46,7 +65,9 @@ var ErrAIConversationNotFound = errors.New("conversation not found")
 // call started twice, a reply for a conversation that is gone).
 var ErrAIJournalStale = errors.New("the conversation's record does not allow this step")
 
-// AIConversation is one conversation of the assistant with a model.
+// AIConversation is one conversation of the assistant with a model. A
+// plain chat and the inbox are kept until the owner deletes them; every
+// other kind is working state, deleted when it ends.
 type AIConversation struct {
 	ID, Kind, State, Task, UserID, Role, ConnectionID, Model, Effort string
 	CaseID, JobKey, ParentID, CorrelationID, ActorName               string
@@ -60,6 +81,23 @@ type AIConversation struct {
 	KeptJSON                  string
 	InputTokens, OutputTokens int64
 	CreatedAt, UpdatedAt      time.Time
+	// Title and TitleBy ("" | auto | model | person) are a kept conversation's.
+	Title, TitleBy string
+	// Live: the audit log has an ai.session.started for it with no
+	// ai.session.ended after it. A row is live when it is inserted.
+	Live bool
+	// LastMessageAt is when the newest message was added; zero before the first.
+	LastMessageAt time.Time
+}
+
+// AIChatPicture is a small copy of a picture of a kept conversation,
+// without its bytes. Position is -1 for a picture a person sent with
+// the user message Seq; otherwise it is the position of the tool call
+// of assistant message Seq that looked at it.
+type AIChatPicture struct {
+	ID, ConversationID string
+	Seq, Position, Idx int
+	CreatedAt          time.Time
 }
 
 // AIMessage is one message of a conversation: a user message (lead and
@@ -96,14 +134,21 @@ type AIConversationsRepo struct{ db *sql.DB }
 
 const aiConversationCols = `id, kind, state, task, user_id, role, connection_id, model, effort,
 	case_id, job_key, parent_id, correlation_id, subjects, actor_name, turn, next_seq, turn_ended,
-	compacted, compacted_seq, kept_json, input_tokens, output_tokens, created_at, updated_at`
+	compacted, compacted_seq, kept_json, input_tokens, output_tokens, created_at, updated_at,
+	title, title_by, live, last_message_at`
 
 func scanAIConversation(row rowScanner) (*AIConversation, error) {
 	var c AIConversation
-	var created, updated sql.NullString
+	var created, updated, lastMessage sql.NullString
+	var live int
 	if err := row.Scan(&c.ID, &c.Kind, &c.State, &c.Task, &c.UserID, &c.Role, &c.ConnectionID, &c.Model, &c.Effort,
 		&c.CaseID, &c.JobKey, &c.ParentID, &c.CorrelationID, &c.Subjects, &c.ActorName, &c.Turn, &c.NextSeq, &c.TurnEnded,
-		&c.Compacted, &c.CompactedSeq, &c.KeptJSON, &c.InputTokens, &c.OutputTokens, &created, &updated); err != nil {
+		&c.Compacted, &c.CompactedSeq, &c.KeptJSON, &c.InputTokens, &c.OutputTokens, &created, &updated,
+		&c.Title, &c.TitleBy, &live, &lastMessage); err != nil {
+		return nil, err
+	}
+	c.Live = live != 0
+	if err := scanTime(lastMessage, &c.LastMessageAt); err != nil {
 		return nil, err
 	}
 	if err := scanTime(created, &c.CreatedAt); err != nil {
@@ -116,8 +161,14 @@ func scanAIConversation(row rowScanner) (*AIConversation, error) {
 }
 
 // Insert stores a new conversation. A zero NextSeq becomes 1, and
-// times that are not set become now.
+// times that are not set become now. A new row is always live: Live is
+// set on c whatever it held.
 func (r *AIConversationsRepo) Insert(ctx context.Context, c *AIConversation) error {
+	c.Live = true
+	var lastMessage any
+	if !c.LastMessageAt.IsZero() {
+		lastMessage = FormatTime(c.LastMessageAt)
+	}
 	now := time.Now().UTC()
 	if c.CreatedAt.IsZero() {
 		c.CreatedAt = now
@@ -130,11 +181,11 @@ func (r *AIConversationsRepo) Insert(ctx context.Context, c *AIConversation) err
 	}
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO ai_conversations (`+aiConversationCols+`)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
 		c.ID, c.Kind, c.State, c.Task, c.UserID, c.Role, c.ConnectionID, c.Model, c.Effort,
 		c.CaseID, c.JobKey, c.ParentID, c.CorrelationID, c.Subjects, c.ActorName, c.Turn, c.NextSeq, c.TurnEnded,
 		c.Compacted, c.CompactedSeq, c.KeptJSON, c.InputTokens, c.OutputTokens,
-		FormatTime(c.CreatedAt), FormatTime(c.UpdatedAt))
+		FormatTime(c.CreatedAt), FormatTime(c.UpdatedAt), c.Title, c.TitleBy, lastMessage)
 	return err
 }
 
@@ -152,7 +203,7 @@ func (r *AIConversationsRepo) Get(ctx context.Context, id string) (*AIConversati
 	return getAIConversation(ctx, r.db, id)
 }
 
-// List returns every conversation, oldest first. There are few: they are working state.
+// List returns every conversation, oldest first: the kept ones and the working state alike.
 func (r *AIConversationsRepo) List(ctx context.Context) ([]*AIConversation, error) {
 	rows, err := r.db.QueryContext(ctx,
 		`SELECT `+aiConversationCols+` FROM ai_conversations ORDER BY created_at, rowid`)
@@ -224,12 +275,15 @@ func (r *AIConversationsRepo) Claim(ctx context.Context, id, from, to string) (b
 	return n == 1, err
 }
 
-// Delete removes a conversation with its messages and calls. A missing id is not an error.
+// Delete removes a conversation with its messages, calls and pictures,
+// and the requests for approval made in it. A missing id is not an error.
 func (r *AIConversationsRepo) Delete(ctx context.Context, id string) error {
 	return inTx(ctx, r.db, func(tx *sql.Tx) error {
 		// The tables cascade; the explicit deletes keep this right even
 		// on a connection that has foreign keys switched off.
 		for _, q := range []string{
+			`DELETE FROM ai_approvals WHERE conversation_id = ?`,
+			`DELETE FROM ai_chat_pictures WHERE conversation_id = ?`,
 			`DELETE FROM ai_tool_calls WHERE conversation_id = ?`,
 			`DELETE FROM ai_messages WHERE conversation_id = ?`,
 			`DELETE FROM ai_conversations WHERE id = ?`,
@@ -258,7 +312,7 @@ func takeSeq(ctx context.Context, tx *sql.Tx, id string, miss error) (seq, turn 
 	return seq, turn, err
 }
 
-// AppendUser adds a user message, adds one to turn, clears turn_ended and sets state running.
+// AppendUser adds a user message, adds one to turn, clears turn_ended, sets state running and last_message_at.
 func (r *AIConversationsRepo) AppendUser(ctx context.Context, id, lead, text string, pictures int) (seq, turn int, err error) {
 	err = inTx(ctx, r.db, func(tx *sql.Tx) error {
 		var terr error
@@ -273,8 +327,9 @@ func (r *AIConversationsRepo) AppendUser(ctx context.Context, id, lead, text str
 			return err
 		}
 		_, err := tx.ExecContext(ctx, `
-			UPDATE ai_conversations SET turn = ?, turn_ended = '', state = ?, updated_at = ? WHERE id = ?`,
-			turn, AIConvRunning, now, id)
+			UPDATE ai_conversations SET turn = ?, turn_ended = '', state = ?, updated_at = ?, last_message_at = ?
+			WHERE id = ?`,
+			turn, AIConvRunning, now, now, id)
 		return err
 	})
 	if err != nil {
@@ -286,7 +341,7 @@ func (r *AIConversationsRepo) AppendUser(ctx context.Context, id, lead, text str
 // AppendReply adds a complete reply with the calls it asks for (state
 // asked) and adds its tokens. turnEnded is "" for a reply whose tools
 // are to run; otherwise it is stored as turn_ended. The state stays
-// running either way. ErrAIJournalStale when turnEnded != "" and calls
+// running either way, and last_message_at is set. ErrAIJournalStale when turnEnded != "" and calls
 // is not empty, or the conversation is gone.
 func (r *AIConversationsRepo) AppendReply(ctx context.Context, id, text, replay string, calls []AIToolCall,
 	inputTokens, outputTokens int64, turnEnded string,
@@ -320,8 +375,9 @@ func (r *AIConversationsRepo) AppendReply(ctx context.Context, id, text, replay 
 		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE ai_conversations
-			SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, turn_ended = ?, updated_at = ?
-			WHERE id = ?`, inputTokens, outputTokens, turnEnded, now, id)
+			SET input_tokens = input_tokens + ?, output_tokens = output_tokens + ?, turn_ended = ?, updated_at = ?,
+				last_message_at = ?
+			WHERE id = ?`, inputTokens, outputTokens, turnEnded, now, now, id)
 		return err
 	})
 	if err != nil {
@@ -477,4 +533,293 @@ func (r *AIConversationsRepo) SetCompacted(ctx context.Context, id, block string
 		UPDATE ai_conversations SET compacted = ?, compacted_seq = ?, kept_json = ?, updated_at = ? WHERE id = ?`,
 		block, seq, keptJSON, Now(), id)
 	return changedOne(res, err, ErrAIConversationNotFound)
+}
+
+// ---- kept conversations ----
+
+func (r *AIConversationsRepo) list(ctx context.Context, tail string, args ...any) ([]*AIConversation, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+aiConversationCols+` FROM ai_conversations `+tail, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*AIConversation{}
+	for rows.Next() {
+		c, err := scanAIConversation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// ListKept returns the plain chats of one user held with one role, the
+// one with the newest message first. A chat without a message yet
+// stands where the time it was created puts it. Never nil.
+func (r *AIConversationsRepo) ListKept(ctx context.Context, userID, role string) ([]*AIConversation, error) {
+	return r.list(ctx, `WHERE kind = ? AND user_id = ? AND role = ?
+		ORDER BY COALESCE(last_message_at, created_at) DESC, rowid DESC`, AIConvChat, userID, role)
+}
+
+// Inbox returns the inbox conversation, or ErrAIConversationNotFound
+// while the assistant has not written to the owner yet.
+func (r *AIConversationsRepo) Inbox(ctx context.Context) (*AIConversation, error) {
+	c, err := r.newest(ctx, `kind = ? AND job_key = ?`, AIConvInbox, AIInboxJobKey)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, ErrAIConversationNotFound
+	}
+	return c, nil
+}
+
+// SetTitle writes a title and who it is by. With onlyIfBy it writes
+// only while title_by is one of those values ("" stands for a
+// conversation without a title). changed says whether it wrote. It
+// does not touch updated_at: a title is not activity.
+// ErrAIConversationNotFound when the conversation is gone.
+func (r *AIConversationsRepo) SetTitle(ctx context.Context, id, title, by string, onlyIfBy ...string) (changed bool, err error) {
+	q := `UPDATE ai_conversations SET title = ?, title_by = ? WHERE id = ?`
+	args := []any{title, by, id}
+	if len(onlyIfBy) > 0 {
+		q += ` AND title_by IN (?` + strings.Repeat(`, ?`, len(onlyIfBy)-1) + `)`
+		for _, v := range onlyIfBy {
+			args = append(args, v)
+		}
+	}
+	res, err := r.db.ExecContext(ctx, q, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return true, nil
+	}
+	var one int
+	err = r.db.QueryRowContext(ctx, `SELECT 1 FROM ai_conversations WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrAIConversationNotFound
+	}
+	return false, err
+}
+
+// SetLive sets live. Setting it false also sets input_tokens and
+// output_tokens to 0: the provider's side of the conversation is over,
+// and the next message starts a new one. It does not touch updated_at.
+// ErrAIConversationNotFound when the conversation is gone.
+func (r *AIConversationsRepo) SetLive(ctx context.Context, id string, live bool) error {
+	q := `UPDATE ai_conversations SET live = 1 WHERE id = ?`
+	if !live {
+		q = `UPDATE ai_conversations SET live = 0, input_tokens = 0, output_tokens = 0 WHERE id = ?`
+	}
+	res, err := r.db.ExecContext(ctx, q, id)
+	return changedOne(res, err, ErrAIConversationNotFound)
+}
+
+// Rehome moves a conversation to another connection, model and effort.
+// With dropReplay every message's replay is cleared: what one model
+// wants sent back means nothing to another. It does not touch
+// updated_at. ErrAIConversationNotFound when the conversation is gone.
+func (r *AIConversationsRepo) Rehome(ctx context.Context, id, connectionID, model, effort string, dropReplay bool) error {
+	return inTx(ctx, r.db, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `
+			UPDATE ai_conversations SET connection_id = ?, model = ?, effort = ? WHERE id = ?`,
+			connectionID, model, effort, id)
+		if err := changedOne(res, err, ErrAIConversationNotFound); err != nil {
+			return err
+		}
+		if !dropReplay {
+			return nil
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE ai_messages SET replay = '' WHERE conversation_id = ? AND replay <> ''`, id)
+		return err
+	})
+}
+
+// FirstUserText is the text of the first user message; "" when there is none.
+func (r *AIConversationsRepo) FirstUserText(ctx context.Context, id string) (string, error) {
+	var text string
+	err := r.db.QueryRowContext(ctx, `
+		SELECT text FROM ai_messages WHERE conversation_id = ? AND role = 'user' ORDER BY seq LIMIT 1`, id).Scan(&text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return text, err
+}
+
+// DropLastTurn removes the newest turn: its messages, tool calls and
+// pictures, and takes one from turn. It returns the user message's text
+// and the stored copies of its pictures, in order. The state becomes
+// idle, turn_ended 'answered', and last_message_at the time of the
+// newest message that is left. Message numbers are not used again.
+// The outcomes of requests that the dropped turn told the assistant
+// are untold again, so the turn that replaces it tells them.
+//
+// ErrAIJournalStale when the conversation is running, has no turn, the
+// turn begins at or before compacted_seq, or its message has no text
+// and no picture: that turn was the recorder's own (it told the
+// assistant how a request ended) and there is nothing to ask again.
+// ErrAIConversationNotFound when the conversation is gone.
+func (r *AIConversationsRepo) DropLastTurn(ctx context.Context, id string) (text string, pictures [][]byte, err error) {
+	err = inTx(ctx, r.db, func(tx *sql.Tx) error {
+		var state string
+		var turn, compactedSeq int
+		err := tx.QueryRowContext(ctx, `SELECT state, turn, compacted_seq FROM ai_conversations WHERE id = ?`, id).
+			Scan(&state, &turn, &compactedSeq)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAIConversationNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if state == AIConvRunning || turn < 1 {
+			return ErrAIJournalStale
+		}
+		var seq int
+		err = tx.QueryRowContext(ctx, `
+			SELECT seq, text FROM ai_messages WHERE conversation_id = ? AND turn = ? AND role = 'user'
+			ORDER BY seq LIMIT 1`, id, turn).Scan(&seq, &text)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAIJournalStale
+		}
+		if err != nil {
+			return err
+		}
+		if seq <= compactedSeq {
+			return ErrAIJournalStale
+		}
+		rows, err := tx.QueryContext(ctx, `
+			SELECT jpeg FROM ai_chat_pictures WHERE conversation_id = ? AND seq = ? AND position = -1 ORDER BY idx`, id, seq)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var jpeg []byte
+			if err := rows.Scan(&jpeg); err != nil {
+				rows.Close()
+				return err
+			}
+			pictures = append(pictures, jpeg)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if text == "" && len(pictures) == 0 {
+			return ErrAIJournalStale
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE ai_approvals SET told = 0 WHERE conversation_id = ? AND told >= ?`, id, seq); err != nil {
+			return err
+		}
+		for _, q := range []string{
+			`DELETE FROM ai_chat_pictures WHERE conversation_id = ? AND seq >= ?`,
+			`DELETE FROM ai_tool_calls WHERE conversation_id = ? AND seq >= ?`,
+			`DELETE FROM ai_messages WHERE conversation_id = ? AND seq >= ?`,
+		} {
+			if _, err := tx.ExecContext(ctx, q, id, seq); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, `
+			UPDATE ai_conversations
+			SET turn = turn - 1, state = ?, turn_ended = ?, updated_at = ?,
+				last_message_at = (SELECT MAX(created_at) FROM ai_messages WHERE conversation_id = ?)
+			WHERE id = ?`, AIConvIdle, AITurnAnswered, Now(), id, id)
+		return err
+	})
+	if err != nil {
+		return "", nil, err
+	}
+	return text, pictures, nil
+}
+
+// AddPictures stores small JPEGs for one message (position -1) or one
+// tool call, in the order given and after any already stored for it,
+// then trims the conversation to its newest AIChatPicturesKept. It
+// returns the new pictures' ids. ErrAIConversationNotFound when the
+// conversation is gone.
+func (r *AIConversationsRepo) AddPictures(ctx context.Context, id string, seq, position int, jpegs [][]byte) (ids []string, err error) {
+	ids = []string{}
+	if len(jpegs) == 0 {
+		return ids, nil
+	}
+	err = inTx(ctx, r.db, func(tx *sql.Tx) error {
+		var one int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM ai_conversations WHERE id = ?`, id).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrAIConversationNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var next int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COALESCE(MAX(idx) + 1, 0) FROM ai_chat_pictures WHERE conversation_id = ? AND seq = ? AND position = ?`,
+			id, seq, position).Scan(&next); err != nil {
+			return err
+		}
+		now := Now()
+		for i, jpeg := range jpegs {
+			if jpeg == nil {
+				jpeg = []byte{}
+			}
+			pid := uuid.NewString()
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO ai_chat_pictures (id, conversation_id, seq, position, idx, jpeg, created_at)
+				VALUES (?, ?, ?, ?, ?, ?, ?)`, pid, id, seq, position, next+i, jpeg, now); err != nil {
+				return err
+			}
+			ids = append(ids, pid)
+		}
+		_, err = tx.ExecContext(ctx, `
+			DELETE FROM ai_chat_pictures WHERE conversation_id = ? AND id NOT IN (
+				SELECT id FROM ai_chat_pictures WHERE conversation_id = ?
+				ORDER BY seq DESC, position DESC, idx DESC LIMIT ?)`, id, id, AIChatPicturesKept)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// Pictures lists a conversation's pictures without their bytes, in
+// order: by message, then call, then place. Never nil.
+func (r *AIConversationsRepo) Pictures(ctx context.Context, id string) ([]*AIChatPicture, error) {
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT id, conversation_id, seq, position, idx, created_at FROM ai_chat_pictures
+		WHERE conversation_id = ? ORDER BY seq, position, idx`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []*AIChatPicture{}
+	for rows.Next() {
+		var p AIChatPicture
+		var created sql.NullString
+		if err := rows.Scan(&p.ID, &p.ConversationID, &p.Seq, &p.Position, &p.Idx, &created); err != nil {
+			return nil, err
+		}
+		if err := scanTime(created, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &p)
+	}
+	return out, rows.Err()
+}
+
+// PictureJPEG returns one picture of one conversation;
+// ErrAIConversationNotFound when that conversation has no such picture.
+func (r *AIConversationsRepo) PictureJPEG(ctx context.Context, conversationID, pictureID string) ([]byte, error) {
+	var jpeg []byte
+	err := r.db.QueryRowContext(ctx, `
+		SELECT jpeg FROM ai_chat_pictures WHERE id = ? AND conversation_id = ?`, pictureID, conversationID).Scan(&jpeg)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrAIConversationNotFound
+	}
+	return jpeg, err
 }

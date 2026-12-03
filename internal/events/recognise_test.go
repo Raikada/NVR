@@ -420,3 +420,259 @@ func TestRowToEvent_BadRecognition(t *testing.T) {
 		}
 	}
 }
+
+// The assistant's look at a person is stored beside the faces and the
+// vehicle, with its own step; a later look replaces the earlier one.
+func TestRecognise_Person(t *testing.T) {
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.detection("cam-1", "person", "person", 0)
+	h.published()
+	look := defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidPersonLook, Model: "claude-opus-5-5"}
+
+	// Face recognition first: a stranger's face.
+	if _, err := h.svc.Recognise(ctx, ev.ID, Recognition{
+		Faces: []defs.EventFace{{Box: [4]float64{0.1, 0.1, 0.2, 0.2}, Match: defs.FaceMatchUnknown}},
+		Step:  defs.EventStep{By: defs.EventByFaceRecognition, Said: defs.EventSaidFace},
+	}); err != nil {
+		t.Fatalf("faces: %v", err)
+	}
+
+	// The look: probably the man seen twice before.
+	h.now = oneT0.Add(5 * time.Second)
+	first := look
+	first.Label, first.Text = "Man in a green jacket", "Looks like the man in a green jacket seen here before."
+	got, err := h.svc.Recognise(ctx, ev.ID, Recognition{
+		Person: &defs.EventPerson{
+			Match: defs.PersonMatchLikely, How: defs.PersonHowLook, ProfileID: "p-green", Name: "Man in a green jacket",
+			Trust: defs.AITrustSuggested, Description: "tall, green jacket, grey cap", Model: "claude-opus-5-5",
+		},
+		Step: first,
+	})
+	if err != nil {
+		t.Fatalf("person: %v", err)
+	}
+	if got.Change != Recognised || got.Recognised == nil || got.Recognised.Person == nil || len(got.Recognised.Faces) != 1 {
+		t.Fatalf("after the look: change %q recognised %+v", got.Change, got.Recognised)
+	}
+	p := got.Recognised.Person
+	if p.Match != defs.PersonMatchLikely || p.How != defs.PersonHowLook || p.ProfileID != "p-green" || p.Trust != defs.AITrustSuggested ||
+		p.Description != "tall, green jacket, grey cap" || p.Model != "claude-opus-5-5" {
+		t.Fatalf("person: %+v", p)
+	}
+	if len(got.Steps) != 3 || got.Steps[2].Said != defs.EventSaidPersonLook || got.Steps[2].By != defs.EventByAssistant ||
+		!got.Steps[2].At.Equal(h.now) || got.Steps[2].Label != "Man in a green jacket" {
+		t.Fatalf("trail: %s", trail(got.Steps))
+	}
+	if got.TypeID != "person" || got.Reports != 1 || got.Assistant != nil {
+		t.Fatalf("the look changed the event itself: %+v", got)
+	}
+	row, _ := h.st.Events.GetByID(ctx, ev.ID)
+	if row.Known != " p-green " || !strings.Contains(row.RecognisedJSON, `"person":{"match":"likely","how":"look","profile_id":"p-green"`) {
+		t.Fatalf("stored: known %q json %s", row.Known, row.RecognisedJSON)
+	}
+	if msgs := h.published(); len(msgs) != 2 || msgs[1].Change != Recognised || msgs[1].Recognised.Person == nil {
+		t.Fatalf("published: %s", changes(msgs))
+	}
+	// It reads back the same.
+	read, err := h.svc.Get(ctx, ev.ID)
+	if err != nil || read.Recognised == nil || !reflect.DeepEqual(read.Recognised.Person, p) {
+		t.Fatalf("read back: %+v err %v", read.Recognised, err)
+	}
+
+	// A second look replaces the person and the step; it does not add one.
+	h.now = oneT0.Add(9 * time.Second)
+	second := look
+	second.Text = "Nobody the assistant has seen before."
+	got, err = h.svc.Recognise(ctx, ev.ID, Recognition{
+		Person: &defs.EventPerson{Match: defs.PersonMatchNone, Description: "short, red coat"}, Step: second,
+	})
+	if err != nil {
+		t.Fatalf("second look: %v", err)
+	}
+	if len(got.Steps) != 3 || got.Steps[2].Text != "Nobody the assistant has seen before." || !got.Steps[2].At.Equal(h.now) || got.Steps[2].Label != "" {
+		t.Fatalf("trail after the second look: %s", trail(got.Steps))
+	}
+	if got.Recognised.Person.Match != defs.PersonMatchNone || got.Recognised.Person.ProfileID != "" || len(got.Recognised.Faces) != 1 {
+		t.Fatalf("after the second look: %+v", got.Recognised)
+	}
+	if row, _ := h.st.Events.GetByID(ctx, ev.ID); row.Known != "" {
+		t.Fatalf("known after a look that matched nobody: %q", row.Known)
+	}
+
+	// A vehicle look and a face look leave the person as it is.
+	got, err = h.svc.Recognise(ctx, ev.ID, Recognition{
+		Vehicle: &defs.EventVehicle{Match: defs.VehicleMatchLikely, ProfileID: "v1", Trust: defs.AITrustSuggested},
+		Step:    defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidVehicle},
+	})
+	if err != nil || got.Recognised.Person == nil || got.Recognised.Person.Description != "short, red coat" || len(got.Steps) != 4 {
+		t.Fatalf("a vehicle after the person: %+v err %v", got.Recognised, err)
+	}
+	if got.Recognised.Vehicle.Trust != defs.AITrustSuggested {
+		t.Fatalf("the vehicle's trust was not kept: %+v", got.Recognised.Vehicle)
+	}
+	// The faces go; the person alone keeps the recognition there.
+	got, err = h.svc.Recognise(ctx, ev.ID, Recognition{
+		Faces: []defs.EventFace{}, Step: defs.EventStep{By: defs.EventByFaceRecognition, Said: defs.EventSaidFace},
+	})
+	if err != nil || got.Recognised == nil || got.Recognised.Person == nil || len(got.Recognised.Faces) != 0 || len(got.Steps) != 4 {
+		t.Fatalf("after the faces were taken away: %+v err %v", got.Recognised, err)
+	}
+}
+
+// A person alone is a recognition: it is stored and read back.
+func TestRecognise_PersonAlone(t *testing.T) {
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.report("cam-1", "person", "amcrest", "", 0)
+	got, err := h.svc.Recognise(ctx, ev.ID, Recognition{
+		Person: &defs.EventPerson{Match: defs.PersonMatchUnsure, How: defs.PersonHowLook, ProfileID: "p1", Name: "Sam"},
+		Step:   defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidPersonLook},
+	})
+	if err != nil || got.Recognised == nil || got.Recognised.Person == nil {
+		t.Fatalf("recognise: %+v err %v", got, err)
+	}
+	row, _ := h.st.Events.GetByID(ctx, ev.ID)
+	if row.RecognisedJSON == "" || row.Known != "" || row.Plate != "" {
+		t.Fatalf("stored: %q known %q plate %q", row.RecognisedJSON, row.Known, row.Plate)
+	}
+	read, err := h.svc.Get(ctx, ev.ID)
+	if err != nil || read.Recognised == nil || read.Recognised.Person == nil || read.Recognised.Person.Name != "Sam" {
+		t.Fatalf("read back: %+v err %v", read.Recognised, err)
+	}
+	// Nothing given and nothing there: no recognition is stored.
+	other := h.report("cam-2", "person", "amcrest", "", 1)
+	got, err = h.svc.Recognise(ctx, other.ID, Recognition{Step: defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidPersonLook}})
+	if err != nil || got.Recognised != nil {
+		t.Fatalf("a look with no result: %+v err %v", got.Recognised, err)
+	}
+}
+
+// The person's profile can be searched by when the match is sure or
+// likely, and only then.
+func TestRecognise_PersonKnown(t *testing.T) {
+	for _, c := range []struct {
+		match, known string
+		face         bool
+	}{
+		{defs.PersonMatchSure, " p1 ", false},
+		{defs.PersonMatchLikely, " p1 ", false},
+		{defs.PersonMatchUnsure, "", false},
+		{defs.PersonMatchNone, "", false},
+		// The same profile by face and by look is listed once; another one is added.
+		{defs.PersonMatchSure, " p1 ", true},
+		{defs.PersonMatchUnsure, " p1 ", true},
+	} {
+		h := newOneHarness(t)
+		ctx := context.Background()
+		ev := h.report("cam-1", "person", "amcrest", "", 0)
+		if c.face {
+			if _, err := h.svc.Recognise(ctx, ev.ID, Recognition{
+				Faces: []defs.EventFace{{Match: defs.FaceMatchSure, ProfileID: "p1"}},
+				Step:  defs.EventStep{By: defs.EventByFaceRecognition, Said: defs.EventSaidFace},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := h.svc.Recognise(ctx, ev.ID, Recognition{
+			Person: &defs.EventPerson{Match: c.match, ProfileID: "p1"},
+			Step:   defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidPersonLook},
+		}); err != nil {
+			t.Fatalf("%s: %v", c.match, err)
+		}
+		row, _ := h.st.Events.GetByID(ctx, ev.ID)
+		if row.Known != c.known {
+			t.Fatalf("match %s (face %v): known %q, want %q", c.match, c.face, row.Known, c.known)
+		}
+		found, _, err := h.svc.List(ctx, ListFilter{Known: "p1"})
+		if err != nil || (len(found) == 1) != (c.known != "") {
+			t.Fatalf("match %s (face %v): searching by the profile found %d (err %v)", c.match, c.face, len(found), err)
+		}
+	}
+
+	// A face and a different person by look: both are known.
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.report("cam-1", "person", "amcrest", "", 0)
+	if _, err := h.svc.Recognise(ctx, ev.ID, Recognition{
+		Faces:  []defs.EventFace{{Match: defs.FaceMatchSure, ProfileID: "p1"}},
+		Person: &defs.EventPerson{Match: defs.PersonMatchLikely, ProfileID: "p2"},
+		Step:   defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidPersonLook},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row, _ := h.st.Events.GetByID(ctx, ev.ID); row.Known != " p1 p2 " {
+		t.Fatalf("a face and another person: known %q", row.Known)
+	}
+}
+
+// Only the assistant looks at a person, and a step that says anything
+// else is still refused, whatever the recognition carries.
+func TestRecognise_PersonRefusals(t *testing.T) {
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.report("cam-1", "person", "amcrest", "", 0)
+	h.published()
+	person := &defs.EventPerson{Match: defs.PersonMatchLikely, ProfileID: "p1"}
+	for _, step := range []defs.EventStep{
+		{By: defs.EventByFaceRecognition, Said: defs.EventSaidPersonLook},
+		{By: defs.EventByUser, Said: defs.EventSaidPersonLook},
+		{By: defs.EventByCamera, Said: defs.EventSaidPersonLook},
+		{Said: defs.EventSaidPersonLook},
+		{By: defs.EventByAssistant, Said: "person"},
+		{By: defs.EventByAssistant, Said: defs.EventTaskTriage},
+		{By: defs.EventByAssistant, Said: defs.EventSaidConversation},
+		{By: defs.EventByAssistant},
+	} {
+		if _, err := h.svc.Recognise(ctx, ev.ID, Recognition{Person: person, Step: step}); err == nil {
+			t.Fatalf("a step by %q saying %q was accepted", step.By, step.Said)
+		}
+	}
+	row, _ := h.st.Events.GetByID(ctx, ev.ID)
+	if row.RecognisedJSON != "" || row.Known != "" || !row.UpdatedAt.IsZero() {
+		t.Fatalf("a refused look changed the event: %+v", row)
+	}
+	if msgs := h.published(); len(msgs) != 0 {
+		t.Fatalf("a refused look was published: %s", changes(msgs))
+	}
+}
+
+// The person step is added to a full trail too, and reports are never
+// counted into it.
+func TestRecognise_PersonOnAFullTrail(t *testing.T) {
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.report("cam-1", "object", "local_detection", "label0", 0)
+	var steps []defs.EventStep
+	for i := 0; i < maxSteps; i++ {
+		steps = append(steps, defs.EventStep{At: oneT0, By: defs.EventByCamera, Source: "amcrest", Said: "object", Label: "label" + itoa(i)})
+	}
+	raw, _ := json.Marshal(steps)
+	if _, err := h.st.Events.SetAssistant(ctx, ev.ID, "", string(raw)); err != nil {
+		t.Fatalf("fill the trail: %v", err)
+	}
+	for i, r := range []Recognition{
+		{Faces: []defs.EventFace{{Match: defs.FaceMatchUnknown}}, Step: defs.EventStep{By: defs.EventByFaceRecognition, Said: defs.EventSaidFace}},
+		{Vehicle: &defs.EventVehicle{Match: defs.VehicleMatchNone}, Step: defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidVehicle}},
+		{Person: &defs.EventPerson{Match: defs.PersonMatchNone}, Step: defs.EventStep{By: defs.EventByAssistant, Said: defs.EventSaidPersonLook}},
+	} {
+		got, err := h.svc.Recognise(ctx, ev.ID, r)
+		if err != nil || len(got.Steps) != maxSteps+i+1 {
+			t.Fatalf("recognition %d on a full trail: %d steps, err %v", i, len(got.Steps), err)
+		}
+	}
+	rep := &Event{CameraID: "cam-1", TypeID: "object", Source: "user", Label: "label0", OccurredAt: oneT0.Add(30 * time.Second), ReceivedAt: oneT0.Add(30 * time.Second)}
+	h.now = rep.ReceivedAt
+	if err := h.svc.Insert(ctx, rep); err != nil {
+		t.Fatalf("insert: %v", err)
+	}
+	if rep.ID != ev.ID || len(rep.Steps) != maxSteps+3 {
+		t.Fatalf("the report did not join: %s, %d steps", rep.ID, len(rep.Steps))
+	}
+	if rep.Steps[maxSteps+2].Said != defs.EventSaidPersonLook || rep.Steps[maxSteps+2].Count != 0 || rep.Steps[maxSteps-1].Count != 2 {
+		t.Fatalf("where the report was counted: %s", trail(rep.Steps))
+	}
+	if rep.Recognised == nil || rep.Recognised.Person == nil {
+		t.Fatalf("a report took the person away: %+v", rep.Recognised)
+	}
+}

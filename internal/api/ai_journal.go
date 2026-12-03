@@ -5,8 +5,15 @@
 // each tool call before it runs and its result after. The model's own
 // memory of a conversation lives with the provider adapter, in this
 // process; the journal is what that memory is rebuilt from after a
-// failed turn, a stopped turn or a restart. Pictures, reasoning and
-// API keys are never written to it.
+// failed turn, a stopped turn or a restart. Reasoning and API keys are
+// never written to it. Pictures are not part of what the model is
+// shown again; a plain chat and the inbox keep small copies of them
+// beside the journal, only so the client can show the conversation
+// again.
+//
+// A plain chat and the inbox are kept until the owner deletes them
+// (aiKept): ending one only closes it for the provider. Every other
+// kind is working state, removed when it ends.
 package api //nolint:revive
 
 import (
@@ -105,6 +112,17 @@ type aiHarness struct {
 	live    map[string]bool  // ids of conversations a turn of this process is running
 	limits  map[string]int64 // connectionID + "|" + model -> token limit learned from a refusal
 	helpers chan struct{}    // one place per helper that may run at once (aiHelpersAtOnce)
+	// running holds the ids of approved requests whose work is being
+	// done by this process (ai_approvals.go).
+	running map[string]bool
+
+	// titles counts the title calls in flight and runs the approved
+	// requests being carried out, so tests can wait for them.
+	titles sync.WaitGroup
+	runs   sync.WaitGroup
+	// askMu makes "check the rules, then store the question" one step,
+	// and the same for a request for approval.
+	askMu sync.Mutex
 }
 
 var (
@@ -122,6 +140,7 @@ func (a *API) aiHarness() *aiHarness {
 			live:    map[string]bool{},
 			limits:  map[string]int64{},
 			helpers: make(chan struct{}, aiHelpersAtOnce),
+			running: map[string]bool{},
 		}
 		aiHarnesses[a] = h
 	}
@@ -301,11 +320,17 @@ func (j *aiJournal) ToolFinished(ctx context.Context, call ai.ToolCall, res *ai.
 	write := func() error {
 		wctx, cancel := aiJournalCtx(ctx)
 		defer cancel()
-		// Pictures are never written: only how many there were.
+		// The journal holds only how many pictures there were.
 		return j.api.Store.AIConversations.FinishCall(wctx, j.id, ref.Seq, ref.Position,
 			outcome, res.Text, summary, len(res.Images), time.Now())
 	}
 	err := write()
+	if err == nil && ran && aiKept(j.sess.kind) && len(res.Images) > 0 {
+		// A kept conversation shows again what the call looked at.
+		wctx, cancel := aiJournalCtx(ctx)
+		j.api.aiKeepPictures(wctx, j.id, ref.Seq, ref.Position, res.Images)
+		cancel()
+	}
 	j.mu.Lock()
 	does := j.acts[call.ID]
 	j.mu.Unlock()
@@ -760,9 +785,9 @@ func (a *API) aiSessionOfRow(c *store.AIConversation, key, system string, tools 
 	return sess
 }
 
-// aiLoadSession makes a session of a stored chat or case chat and puts
-// it in sessions. nil when the conversation is of another kind. The
-// caller has checked that it is this user's.
+// aiLoadSession makes a session of a stored chat, the inbox or a case
+// chat and puts it in sessions. nil when the conversation is of another
+// kind. The caller has checked that it is this user's.
 func (a *API) aiLoadSession(
 	ctx context.Context, c *store.AIConversation, sourceIP string, sessions *aiSessionStore,
 ) (*aiSession, error) {
@@ -772,7 +797,7 @@ func (a *API) aiLoadSession(
 	var key, system string
 	var tools []aiTool
 	switch c.Kind {
-	case store.AIConvChat:
+	case store.AIConvChat, store.AIConvInbox:
 		key, system, tools = c.ID, aiSystemPrompt, aiTools
 	case store.AIConvCaseChat:
 		key, system, tools = caseChatKey(c.CaseID, c.UserID), aiCaseSystemPrompt, caseChatTools
@@ -795,6 +820,16 @@ func (a *API) aiLoadSession(
 		}
 	}
 	sess := a.aiSessionOfRow(c, key, system, tools, rbac.Role(c.Role), sourceIP)
+	if aiKept(c.Kind) && c.Turn > 0 && c.Compacted == aiDeclinedBlock {
+		// The provider declined this conversation and nothing has been
+		// written since, so the model is shown none of it: not what the
+		// recorder told it at the start either (what the assistant
+		// remembers, the standing instructions). The next message says
+		// that again.
+		if msgs, err := a.Store.AIConversations.Messages(ctx, c.ID, c.CompactedSeq); err == nil && len(msgs) == 0 {
+			sess.primed = false
+		}
+	}
 	if sessions != nil {
 		for _, old := range sessions.put(sess) {
 			a.endAISession(old, "idle")
@@ -824,21 +859,31 @@ func (a *API) aiTranscriptOfTurn(ctx context.Context, convID string, turn int) (
 		if m.Turn != turn || m.Role != string(ai.RoleAssistant) {
 			continue
 		}
-		if text := strings.TrimSpace(m.Text); text != "" {
-			parts = append(parts, defs.CaseMessagePart{Text: text})
-		}
-		for _, call := range bySeq[m.Seq] {
-			summary := call.Summary
-			if summary == "" {
-				summary = call.Name
-			}
-			parts = append(parts, defs.CaseMessagePart{Tool: &defs.AIChatTool{
-				ID: call.CallID, Name: call.Name, State: "finished", Summary: summary,
-				Failed: call.State != store.AICallFinished || call.Outcome != store.AICallOK,
-			}})
-		}
+		parts = append(parts, aiPartsOfReply(m, bySeq[m.Seq], nil)...)
 	}
 	return parts, nil
+}
+
+// aiPartsOfReply is one stored reply as parts: its text, then one
+// finished chip per call. pictures, when given, are the ids of the
+// stored copies of what each call looked at, by the call's position.
+func aiPartsOfReply(m *store.AIMessage, calls []*store.AIToolCall, pictures map[int][]string) []defs.CaseMessagePart {
+	var parts []defs.CaseMessagePart
+	if text := strings.TrimSpace(m.Text); text != "" {
+		parts = append(parts, defs.CaseMessagePart{Text: text})
+	}
+	for _, call := range calls {
+		summary := call.Summary
+		if summary == "" {
+			summary = call.Name
+		}
+		parts = append(parts, defs.CaseMessagePart{Tool: &defs.AIChatTool{
+			ID: call.CallID, Name: call.Name, State: "finished", Summary: summary,
+			Failed:   call.State != store.AICallFinished || call.Outcome != store.AICallOK,
+			Pictures: pictures[call.Position],
+		}})
+	}
+	return parts
 }
 
 // aiTurnMessageID is the id of the case message that holds a turn's answer.
@@ -846,15 +891,34 @@ func aiTurnMessageID(convID string, turn int) string {
 	return convID + ":" + strconv.Itoa(turn)
 }
 
+// aiKept reports whether conversations of a kind are kept until the
+// owner deletes them: the plain chat and the inbox. Ending one only
+// closes it for the provider.
+func aiKept(kind string) bool {
+	return kind == store.AIConvChat || kind == store.AIConvInbox
+}
+
 // aiEndStored ends a stored conversation no session holds: the
 // ai.session.ended entry with the stored token totals and why, then
-// the row is deleted.
+// the row is deleted. A kept conversation is only closed for the
+// provider, and only when it was open: its row stays.
 func (a *API) aiEndStored(ctx context.Context, c *store.AIConversation, why string) {
+	if aiKept(c.Kind) && !c.Live {
+		return
+	}
 	a.auditAIStored(auditActionAISessionEnded, c, a.aiToolboxOf(c), map[string]string{
 		"reason":        why,
 		"input_tokens":  strconv.FormatInt(c.InputTokens, 10),
 		"output_tokens": strconv.FormatInt(c.OutputTokens, 10),
 	})
+	if aiKept(c.Kind) {
+		if err := a.Store.AIConversations.SetLive(ctx, c.ID, false); err != nil {
+			a.Log(logger.Warn, "assistant: a conversation could not be marked closed (%s): %v", c.ID, err)
+			return
+		}
+		c.Live, c.InputTokens, c.OutputTokens = false, 0, 0
+		return
+	}
 	if err := a.Store.AIConversations.Delete(ctx, c.ID); err != nil {
 		a.Log(logger.Warn, "assistant: an ended conversation could not be removed (%s): %v", c.ID, err)
 	}

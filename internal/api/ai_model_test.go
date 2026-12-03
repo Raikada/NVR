@@ -244,9 +244,9 @@ func TestOneModelForEveryCall(t *testing.T) {
 		d := env.offer(t, env.heldEvent(t, env.cam1, "person", notifications.SmartMaxWait))
 		require.Equal(t, store.SmartActionSendNow, d.Action)
 		require.Equal(t, "chosen-model", d.Model)
-		require.True(t, waitFor(func() bool { return len(m.calls(smartGuardPrompt)) == 1 && !env.w.guardBusy.Load() }),
+		require.True(t, waitFor(func() bool { return len(m.calls(smartGuardSystem)) == 1 && !env.w.guardBusy.Load() }),
 			"the guard turn did not run")
-		requireOnly(t, m, map[string]string{smartDecisionPrompt: "medium", smartGuardPrompt: "medium"})
+		requireOnly(t, m, map[string]string{smartDecisionPrompt: "medium", smartGuardSystem: "medium"})
 	})
 
 	// A spoken turn at a camera is the one call that may reach the

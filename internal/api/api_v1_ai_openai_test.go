@@ -539,12 +539,14 @@ func TestAIOpenAIChatWithToolsAndPictures(t *testing.T) {
 	}
 	require.Equal(t, "2", acts[auditActionAIToolCalled][1].Attributes["frame_count"])
 
-	// Choosing another model ends the conversation, and the entry that
-	// ends it has the tokens the server's stream reported: three
-	// requests of 100 in (20 of them cached) and 10 out.
+	// Choosing another model closes the conversation's session with
+	// the provider, and the entry that ends it has the tokens the
+	// server's stream reported: three requests of 100 in (20 of them
+	// cached) and 10 out. The conversation itself goes on with the new
+	// model.
 	env.patchAssistant(t, defs.ExtensionUpdate{Settings: map[string]any{"model": "zeta-2"}})
 	code, _, _ = env.ask(t, defs.AIChatRequest{SessionID: sessionID, Message: "thanks"})
-	require.Equal(t, http.StatusNotFound, code)
+	require.Equal(t, http.StatusOK, code)
 	ended := auditActions(t)[auditActionAISessionEnded]
 	require.Len(t, ended, 1)
 	require.Equal(t, sessionID, ended[0].ResourceID)
@@ -657,7 +659,7 @@ func TestAIOpenAIServerWithNoModelList(t *testing.T) {
 
 	code, _, msg := env.ask(t, defs.AIChatRequest{Message: "hello"})
 	require.Equal(t, http.StatusConflict, code)
-	require.Contains(t, msg, "No model is chosen for the assistant. Choose one on the Extensions page.")
+	require.Contains(t, msg, "No model is chosen for the assistant. Choose one in Assistant, Settings.")
 	require.Empty(t, server.seenChats())
 
 	ext = env.patchAssistant(t, defs.ExtensionUpdate{Settings: map[string]any{"model": "local-1"}})

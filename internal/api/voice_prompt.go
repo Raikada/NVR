@@ -146,7 +146,11 @@ func (c *voiceConv) brief(ev *events.Event, pressPicture, livePicture bool) stri
 	if memory != nil {
 		for _, face := range voiceKnownFaces(ev) {
 			p := memory.profileOf[face.ProfileID]
-			if p == nil || p.Kind != defs.AIMemoryPerson || knownIDs[p.ID] {
+			// Read again from the memory: a face is only ever written with
+			// the name of a confirmed person, and it is checked here too,
+			// so that a profile the assistant made itself can never make
+			// a visitor known.
+			if p == nil || p.Kind != defs.AIMemoryPerson || p.Trust != defs.AITrustConfirmed || knownIDs[p.ID] {
 				continue
 			}
 			knownIDs[p.ID] = true
@@ -154,7 +158,8 @@ func (c *voiceConv) brief(ev *events.Event, pressPicture, livePicture bool) stri
 			in.People = append(in.People, memory.profileLine(p))
 		}
 		if len(in.Names) == 0 {
-			// The profile was removed since the look: nobody is known.
+			// The profile was removed since the look, or is not one the
+			// owner confirmed: nobody is known.
 			c.known = false
 		}
 	}

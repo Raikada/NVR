@@ -234,7 +234,8 @@ func lastUser(t *testing.T, h []ai.Message) ai.Message {
 
 // A chat turn is written down step by step: the message with what the
 // recorder put in front of it kept apart, each reply, each call with
-// its result. Pictures are nowhere in the database.
+// its result. No picture is in the journal's own rows; a kept chat has
+// small copies of them apart (TestAIConversationsListReadRenameDelete).
 func TestAIJournalWritesATurnWithoutItsPictures(t *testing.T) {
 	env, p := newJournalEnv(t)
 	insertCameras(t, env)
@@ -518,7 +519,8 @@ func TestAIChatGoesOnAfterTooManySteps(t *testing.T) {
 }
 
 // A reply cut at the length limit keeps the conversation, and the next
-// message rebuilds it. A refusal still ends it and removes its row.
+// message rebuilds it. A refusal closes it for the provider and keeps
+// it: the next message goes on without the earlier ones.
 func TestAIChatAfterATruncatedReplyAndARefusal(t *testing.T) {
 	env, p := newJournalEnv(t)
 	p.script = func(int, []ai.ToolResult) (ai.Turn, error) {
@@ -542,14 +544,26 @@ func TestAIChatAfterATruncatedReplyAndARefusal(t *testing.T) {
 	require.Equal(t, "A long answer that was", h[1].Text)
 	require.Equal(t, "continue", afterTimeLine(t, h[2].Text))
 
-	// The second turn was declined: the conversation is over.
+	// The second turn was declined: the conversation is closed for the
+	// provider and stays.
 	last := events[len(events)-1]
 	require.Equal(t, "refused", last.Ended)
-	require.False(t, last.Resumable)
-	journalGone(t, env, id)
+	require.True(t, last.Resumable)
 	require.Equal(t, "refused", endedReason(t, id))
-	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "hello?"})
-	require.Equal(t, http.StatusNotFound, code)
+	row := journalRow(t, env, id)
+	require.False(t, row.Live)
+	require.Equal(t, aiDeclinedBlock, row.Compacted)
+	p.script = func(int, []ai.ToolResult) (ai.Turn, error) {
+		return ai.Turn{Text: "Hello.", Stop: ai.StopEnd}, nil
+	}
+	code, events, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "hello?"})
+	require.Equal(t, http.StatusOK, code, msg)
+	require.Equal(t, id, events[0].SessionID)
+	h = p.last().History
+	require.Len(t, h, 1, "the earlier messages are not sent again")
+	require.Contains(t, h[0].Text, aiDeclinedBlock)
+	require.NotContains(t, h[0].Text, "tell me everything")
+	require.True(t, journalRow(t, env, id).Live)
 }
 
 // The history a conversation is rebuilt from: the compacted block
@@ -774,10 +788,11 @@ func TestAIUnsavedResultClosesTheRound(t *testing.T) {
 	require.Len(t, auditOf(t, auditActionAIToolCalled, sess.id), 1)
 }
 
-// Every way a conversation ends removes its row. A structured call
-// has no journal at all. Replacing the connection's key ends the
-// conversations stored for it.
-func TestAISessionEndRemovesItsRow(t *testing.T) {
+// A background turn that ends removes its row, and a structured call
+// has no journal at all. A chat is kept: sitting idle in memory does
+// not end it, and replacing the connection's key closes it for the
+// provider and leaves it to be continued.
+func TestAISessionEndAndItsRow(t *testing.T) {
 	env, p := newJournalEnv(t)
 	ctx := context.Background()
 	count := func() int {
@@ -811,34 +826,42 @@ func TestAISessionEndRemovesItsRow(t *testing.T) {
 	require.JSONEq(t, `{"ok":true}`, string(got.JSON))
 	require.Zero(t, count())
 
-	// A chat that sat idle.
+	// A chat that sat idle in memory is simply continued.
 	id := open()
 	require.Equal(t, 1, count())
 	sess := env.api.aiSessions().get(id, "user-1")
 	sess.mu.Lock()
 	sess.lastUsed = time.Now().Add(-aiSessionIdle - time.Minute)
 	sess.mu.Unlock()
-	code, _, _ := env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
-	require.Equal(t, http.StatusNotFound, code)
-	journalGone(t, env, id)
+	code, events, msg := env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+	require.Equal(t, http.StatusOK, code, msg)
+	require.Equal(t, id, events[0].SessionID)
+	require.Equal(t, 1, count())
+	require.Empty(t, endedReason(t, id))
 
 	// Replacing the key: one conversation in memory, one only stored.
+	// Both are closed for the provider and kept.
 	stored := open()
 	restartRecorder(env)
 	held := open()
-	require.Equal(t, 2, count())
+	require.Equal(t, "restart", endedReason(t, stored))
+	require.False(t, journalRow(t, env, stored).Live)
+	require.Equal(t, 3, count())
 	list, err := env.api.Store.AIConnections.List(ctx)
 	require.NoError(t, err)
 	key := "sk-test-another-key-5678"
 	resp, body := env.do(t, http.MethodPatch, "/v1/ai/connections/"+list[0].ID, defs.AIConnectionUpdate{APIKey: &key})
 	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
-	require.Zero(t, count())
-	require.Equal(t, "connection_changed", endedReason(t, stored))
+	require.Equal(t, 3, count())
 	require.Equal(t, "connection_changed", endedReason(t, held))
-	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: held, Message: "hello?"})
-	require.Equal(t, http.StatusNotFound, code)
-	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: stored, Message: "hello?"})
-	require.Equal(t, http.StatusNotFound, code)
+	require.False(t, journalRow(t, env, held).Live)
+	require.Len(t, auditOf(t, auditActionAISessionEnded, stored), 1, "one that was closed already is not closed again")
+	for _, conv := range []string{held, stored} {
+		code, events, msg = env.chat(t, defs.AIChatRequest{SessionID: conv, Message: "hello?"})
+		require.Equal(t, http.StatusOK, code, msg)
+		require.Equal(t, conv, events[0].SessionID)
+		require.True(t, journalRow(t, env, conv).Live)
+	}
 }
 
 // A background turn can be left stored for its caller, continued after

@@ -1,6 +1,7 @@
 package api //nolint:revive
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/ai"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/extensions"
+	"github.com/bluenviron/mediamtx/internal/frames"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 	"github.com/bluenviron/mediamtx/internal/store"
@@ -37,8 +39,9 @@ const (
 const (
 	aiExtensionID = "ai_assistant"
 	aiTaskCopilot = "copilot"
-	// aiSessionIdle is how long a conversation is kept with no new
-	// message. Conversations live in memory until cases store them.
+	// aiSessionIdle is how long a conversation stays open with the
+	// provider with no new message. A plain chat and the inbox are then
+	// closed for the provider and kept; a case chat is ended.
 	aiSessionIdle   = 2 * time.Hour
 	aiMaxSessions   = 32
 	aiMaxMessageLen = 8000
@@ -57,7 +60,7 @@ const (
 // errAINoModel is what a chat is told when its connection has no model
 // to use: the server listed none when it was connected and none has
 // been chosen since.
-var errAINoModel = errors.New("No model is chosen for the assistant. Choose one on the Extensions page.") //nolint:revive,staticcheck
+var errAINoModel = errors.New("No model is chosen for the assistant. Choose one in Assistant, Settings.") //nolint:revive,staticcheck
 
 // newAIProvider builds a provider adapter; tests replace it.
 var newAIProvider = ai.NewProvider
@@ -76,6 +79,11 @@ func (a *API) registerV1AI(r gin.IRouter) {
 	r.POST("/ai/chat", a.onV1AIChat)
 	// What the assistant remembers: ai_memory_http.go.
 	a.registerV1AIMemory(r)
+	// The kept conversations, the inbox and the requests for approval:
+	// ai_conversations.go, ai_inbox.go, ai_approvals.go.
+	a.registerV1AIConversations(r)
+	a.registerV1AIInbox(r)
+	a.registerV1AIApprovals(r)
 }
 
 func (a *API) aiReady(ctx *gin.Context) bool {
@@ -129,7 +137,7 @@ func aiCutName(name string) string {
 func (a *API) aiProviderFor(c *store.AIConnection) (ai.Provider, error) {
 	key, err := a.Vault.Decrypt(c.KeyCiphertext, c.KeyNonce)
 	if err != nil {
-		return nil, errors.New("the stored API key could not be read; replace it on the Extensions page")
+		return nil, errors.New("the stored API key could not be read; replace it in Assistant, Settings")
 	}
 	return newAIProvider(aiProviderKind(c.Provider), string(key), c.BaseURL)
 }
@@ -955,13 +963,36 @@ func (a *API) endAISession(sess *aiSession, why string) {
 }
 
 // endAISessionLocked is endAISession for a caller that holds sess.mu.
-// A conversation that has a journal loses it here: every way it ends
-// removes what was stored of it.
+// A conversation that is working state loses its journal here: every
+// way it ends removes what was stored of it. A kept conversation (a
+// plain chat, the inbox) is only closed for the provider: its row,
+// messages, calls and pictures stay.
 func (a *API) endAISessionLocked(sess *aiSession, why string) {
 	sess.usageMu.Lock()
 	usage := sess.usage
+	sess.usage = ai.Usage{}
 	sess.usageMu.Unlock()
 	sess.closed = true
+	if aiKept(sess.kind) && sess.journal != nil {
+		wctx, cancel := aiJournalCtx(context.Background())
+		defer cancel()
+		// The row says whether a session is open: one that was closed
+		// already (by the sweep, or when its connection changed) is not
+		// closed a second time.
+		c, err := a.Store.AIConversations.Get(wctx, sess.id)
+		if err != nil || !c.Live {
+			return
+		}
+		a.auditAISession(auditActionAISessionEnded, sess, map[string]string{
+			"reason":        why,
+			"input_tokens":  fmt.Sprint(usage.InputTokens + usage.CacheReadTokens + usage.CacheWriteTokens),
+			"output_tokens": fmt.Sprint(usage.OutputTokens),
+		})
+		if err := a.Store.AIConversations.SetLive(wctx, sess.id, false); err != nil {
+			a.Log(logger.Warn, "assistant: a conversation could not be marked closed (%s): %v", sess.id, err)
+		}
+		return
+	}
 	a.auditAISession(auditActionAISessionEnded, sess, map[string]string{
 		"reason":        why,
 		"input_tokens":  fmt.Sprint(usage.InputTokens + usage.CacheReadTokens + usage.CacheWriteTokens),
@@ -1035,7 +1066,7 @@ func (a *API) aiConnectionFor(rctx context.Context, connectionID string) (*store
 		return nil, err
 	}
 	if len(list) == 0 {
-		return nil, errors.New("the assistant has no connection to an AI provider; connect one on the Extensions page")
+		return nil, errors.New("the assistant has no connection to an AI provider; connect one in Assistant, Settings")
 	}
 	return list[0], nil
 }
@@ -1143,18 +1174,44 @@ func (a *API) startAISession(sess *aiSession, provider string, extraAudit map[st
 // shares: who is asking, what they asked, and that the assistant is
 // on.
 type aiChatCall struct {
-	userID   string
-	role     rbac.Role
-	req      defs.AIChatRequest
+	userID string
+	role   rbac.Role
+	req    defs.AIChatRequest
+	// images are the pictures sent with the message, each fitted to
+	// aiPictureLongSide and written as JPEG.
+	images   [][]byte
 	settings aiSettings
 	// connectionID is the connection a conversation opened now would
 	// use; empty when there is none.
 	connectionID string
 }
 
-// aiChatCaller reads who is asking and what. It answers the request
-// itself and returns false when the chat cannot go on.
+// Limits on the pictures a person sends with a message.
+const (
+	aiChatImagesMax     = 4
+	aiChatImageMaxBytes = 4 << 20
+	// aiChatBodyMax is the largest body of POST /v1/ai/chat: four
+	// pictures of 4 MiB each, in base64, and the message.
+	aiChatBodyMax = 24 << 20
+	// aiChatPictureWidth is the width of the copy a kept conversation
+	// stores of each picture, for showing it again.
+	aiChatPictureWidth = 512
+	// aiPictureOnlyText is what is stored as the text of a message that
+	// was only a picture.
+	aiPictureOnlyText = "(picture)"
+)
+
+// aiChatCaller reads who is asking and what, for a chat that takes
+// words only (the chat inside an investigation). It answers the
+// request itself and returns false when the chat cannot go on.
 func (a *API) aiChatCaller(ctx *gin.Context) (*aiChatCall, bool) {
+	return a.aiChatCallerOf(ctx, false)
+}
+
+// aiChatCallerOf is aiChatCaller. With plain set it reads a request to
+// the plain chat or the inbox, which may also carry pictures, answer a
+// question or ask the last message again.
+func (a *API) aiChatCallerOf(ctx *gin.Context, plain bool) (*aiChatCall, bool) {
 	if !a.aiReady(ctx) {
 		return nil, false
 	}
@@ -1171,7 +1228,15 @@ func (a *API) aiChatCaller(ctx *gin.Context) (*aiChatCall, bool) {
 		a.writeError(ctx, http.StatusForbidden, errors.New("the assistant is for signed-in users"))
 		return nil, false
 	}
-	body, err := readLimitedBody(ctx)
+	var body []byte
+	var err error
+	if plain {
+		buf := bytes.NewBuffer(nil)
+		_, err = buf.ReadFrom(&customLimitReader{ctx.Request.Body, aiChatBodyMax})
+		body = buf.Bytes()
+	} else {
+		body, err = readLimitedBody(ctx)
+	}
 	if err != nil {
 		a.writeError(ctx, http.StatusBadRequest, err)
 		return nil, false
@@ -1181,6 +1246,42 @@ func (a *API) aiChatCaller(ctx *gin.Context) (*aiChatCall, bool) {
 		return nil, false
 	}
 	call.req.Message = strings.TrimSpace(call.req.Message)
+	if !plain {
+		call.req.Images, call.req.QuestionID, call.req.Retry = nil, "", false
+	}
+	if call.req.Retry {
+		// The last message is asked again as it was stored.
+		if call.req.SessionID == "" || call.req.Message != "" || len(call.req.Images) > 0 || call.req.QuestionID != "" {
+			a.writeError(ctx, http.StatusBadRequest,
+				errors.New("asking again takes the conversation's id and nothing else"))
+			return nil, false
+		}
+		return call, true
+	}
+	if len(call.req.Images) > aiChatImagesMax {
+		a.writeError(ctx, http.StatusBadRequest, fmt.Errorf("at most %d pictures can be sent with a message", aiChatImagesMax))
+		return nil, false
+	}
+	for i, raw := range call.req.Images {
+		if len(raw) > aiChatImageMaxBytes {
+			a.writeError(ctx, http.StatusBadRequest, fmt.Errorf("picture %d is larger than 4 MiB", i+1))
+			return nil, false
+		}
+		var jpg []byte
+		img, err := decodePicture(raw)
+		if err == nil {
+			jpg, err = frames.JPEG(fitPicture(img, aiPictureLongSide), 0)
+		}
+		if err != nil {
+			a.writeError(ctx, http.StatusBadRequest, fmt.Errorf("picture %d could not be read; use a JPEG or PNG picture", i+1))
+			return nil, false
+		}
+		call.images = append(call.images, jpg)
+	}
+	// A picture with no words is a message, and an answer, too.
+	if call.req.Message == "" && len(call.images) > 0 {
+		call.req.Message = aiPictureOnlyText
+	}
 	if call.req.Message == "" || len(call.req.Message) > aiMaxMessageLen {
 		a.writeError(ctx, http.StatusBadRequest, fmt.Errorf("the message must be 1 to %d characters", aiMaxMessageLen))
 		return nil, false
@@ -1188,23 +1289,33 @@ func (a *API) aiChatCaller(ctx *gin.Context) (*aiChatCall, bool) {
 	return call, true
 }
 
-// aiChatAllowed checks that the assistant is switched on and fills in
-// the settings. It answers the
-// request itself and returns false when the chat cannot go on.
-func (a *API) aiChatAllowed(ctx *gin.Context, call *aiChatCall) bool {
-	rctx := ctx.Request.Context()
+// errAIOff is what a chat is told while the assistant is switched off.
+var errAIOff = errors.New("the AI assistant is switched off; an administrator can switch it on in Assistant, Settings")
+
+// aiChatSettings reads whether the assistant is on and fills in the
+// call's settings. It returns the HTTP status with an error.
+func (a *API) aiChatSettings(rctx context.Context, call *aiChatCall) (int, error) {
 	enabled, settings, err := a.aiAssistantSettings(rctx)
 	if err != nil {
-		a.writeError(ctx, http.StatusInternalServerError, err)
-		return false
+		return http.StatusInternalServerError, err
 	}
 	if !enabled {
-		a.writeError(ctx, http.StatusConflict, errors.New("the AI assistant is switched off; an administrator can switch it on from the Extensions page"))
-		return false
+		return http.StatusConflict, errAIOff
 	}
 	call.settings = settings
 	if conn, err := a.aiConnectionFor(rctx, settings.ConnectionID); err == nil {
 		call.connectionID = conn.ID
+	}
+	return 0, nil
+}
+
+// aiChatAllowed checks that the assistant is switched on and fills in
+// the settings. It answers the
+// request itself and returns false when the chat cannot go on.
+func (a *API) aiChatAllowed(ctx *gin.Context, call *aiChatCall) bool {
+	if status, err := a.aiChatSettings(ctx.Request.Context(), call); err != nil {
+		a.writeError(ctx, status, err)
+		return false
 	}
 	return true
 }
@@ -1217,9 +1328,11 @@ const (
 	aiStoppedTooManySteps = "The assistant stopped because it took too many steps."
 )
 
-// aiSessionStale says why a conversation must not be continued by
-// this request, or "" when it may be: it is continued only while it
-// is the one that would be opened now. The caller holds sess.mu.
+// aiSessionStale says why a chat inside an investigation must not be
+// continued by this request, or "" when it may be: it is continued
+// only while it is the one that would be opened now. The caller holds
+// sess.mu. A plain chat and the inbox are never stale: they are closed
+// for the provider and continued (aiContinue).
 func aiSessionStale(sess *aiSession, call *aiChatCall) string {
 	switch {
 	case time.Since(sess.lastUsed) > aiSessionIdle:
@@ -1246,31 +1359,57 @@ func aiSessionStale(sess *aiSession, call *aiChatCall) string {
 	return ""
 }
 
-// onV1AIChat serves POST /v1/ai/chat: one question, answered as a
-// stream of server-sent events.
+// onV1AIChat serves POST /v1/ai/chat: one message to a plain chat or
+// to the inbox, answered as a stream of server-sent events.
 func (a *API) onV1AIChat(ctx *gin.Context) {
-	call, ok := a.aiChatCaller(ctx)
-	if !ok || !a.aiChatAllowed(ctx, call) {
+	call, ok := a.aiChatCallerOf(ctx, true)
+	if !ok {
 		return
 	}
+	rctx := ctx.Request.Context()
+	// An answer to one of the assistant's questions is stored before
+	// anything else, so it is kept whether or not the assistant can
+	// read it now.
+	var answering *store.AIQuestion
+	if call.req.QuestionID != "" {
+		if answering, ok = a.aiInboxAnswer(ctx, call); !ok {
+			return
+		}
+	}
+	// refuse answers a request that cannot become a turn. An answer
+	// that was stored is not an error to the person who gave it.
+	refuse := func(status int, err error, kept string) {
+		if answering != nil {
+			a.aiAnswerKept(ctx, call.req.SessionID, kept)
+			return
+		}
+		a.writeError(ctx, status, err)
+	}
+	if status, err := a.aiChatSettings(rctx, call); err != nil {
+		refuse(status, err, aiAnswerKeptOff)
+		return
+	}
+	turn := aiTurn{sessions: a.aiSessions(), call: call, question: call.req.Message, images: call.images}
 	var sess *aiSession
+	var row *store.AIConversation
 	if call.req.SessionID != "" {
-		var err error
-		sess, err = a.aiChatSession(ctx.Request.Context(), call.req.SessionID, call.userID, clientIP(ctx))
-		switch {
-		case errors.Is(err, errAIStillAnswering):
-			a.writeError(ctx, http.StatusConflict, err)
+		cont, no := a.aiContinue(rctx, call, clientIP(ctx))
+		if no != nil {
+			kept := aiAnswerKeptBusy
+			if no.notSetUp {
+				kept = aiAnswerKeptOff
+			}
+			refuse(no.status, no.err, kept)
 			return
-		case err != nil:
-			a.writeError(ctx, http.StatusInternalServerError, fmt.Errorf("%w: %v", errAIJournalRead, err))
-			return
-		case sess == nil:
-			a.writeError(ctx, http.StatusNotFound, errAIConversationEnded)
-			return
+		}
+		sess, row = cont.sess, cont.row
+		if call.req.Retry {
+			turn.question, turn.images = cont.text, cont.pictures
+			turn.unstarted = cont.restore
 		}
 	} else {
 		var err error
-		sess, err = a.openAISession(ctx.Request.Context(), aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
+		sess, err = a.openAISession(rctx, aiSettingsFor(aiPurposeChat, call.settings), call.userID, call.role, aiSessionSpec{
 			sessions: a.aiSessions(), system: aiSystemPrompt, tools: aiTools, sourceIP: clientIP(ctx),
 			kind: store.AIConvChat,
 		})
@@ -1284,34 +1423,98 @@ func (a *API) onV1AIChat(ctx *gin.Context) {
 			a.writeError(ctx, http.StatusConflict, err)
 			return
 		}
-	}
-	if !sess.mu.TryLock() {
-		a.writeError(ctx, http.StatusConflict, errors.New("the assistant is still answering the last message in this conversation"))
-		return
-	}
-	if sess.closed {
-		sess.mu.Unlock()
-		a.writeError(ctx, http.StatusConflict, errAIConversationEnded)
-		return
-	}
-	// The tools a conversation has were fixed, by role, when it was
-	// opened. It is not continued for someone whose role has changed
-	// since, nor after it has sat idle: it ends here, and the client
-	// starts a new one, which gets today's permissions. It is not
-	// replaced silently, because the new conversation would answer
-	// without knowing what was said in this one.
-	if why := aiSessionStale(sess, call); why != "" {
-		sess.mu.Unlock()
-		a.aiSessions().remove(sess)
-		a.endAISession(sess, why)
-		a.writeError(ctx, http.StatusNotFound, errAIConversationEnded)
-		return
+		if !sess.mu.TryLock() {
+			a.writeError(ctx, http.StatusConflict, errAIStillAnswering)
+			return
+		}
 	}
 	defer sess.mu.Unlock()
-	a.runAITurn(ctx, aiTurn{
-		sess: sess, sessions: a.aiSessions(), call: call, question: call.req.Message,
-		lead: a.aiChatMemoryLead(ctx.Request.Context(), sess, call.role, nil),
-	})
+	turn.sess = sess
+	a.aiTurnLead(rctx, &turn, row, answering)
+	a.runAITurn(ctx, turn)
+}
+
+// aiTurnLead fills in what the recorder puts in front of a message to
+// a kept conversation, and what is stored once the message is: what
+// the assistant remembers (once), the answers and outcomes it has not
+// been told, and for the inbox its open questions. row is nil for a
+// conversation opened by this request.
+func (a *API) aiTurnLead(ctx context.Context, t *aiTurn, row *store.AIConversation, answering *store.AIQuestion) {
+	sess := t.sess
+	lead := a.aiChatMemoryLead(ctx, sess, sess.toolbox.role, nil)
+	// The person's own pictures are the ones kept with the message.
+	own := t.images
+	var questionIDs, approvalIDs []string
+	if row != nil {
+		var told aiInboxTold
+		if row.Kind == store.AIConvInbox {
+			told = a.aiInboxLeadParts(ctx, row, answering, sess.toolbox.onItsOwn())
+		} else {
+			told = a.aiOutcomeLead(ctx, row.ID)
+		}
+		lead += told.text
+		questionIDs, approvalIDs = told.questionIDs, told.approvalIDs
+		if len(told.images) > 0 {
+			t.images = append(append([][]byte{}, told.images...), own...)
+		}
+	}
+	t.lead = lead
+	t.afterAppend = func(seq int) {
+		wctx, cancel := aiJournalCtx(ctx)
+		defer cancel()
+		if len(questionIDs) > 0 {
+			if err := a.Store.AIQuestions.SetDelivered(wctx, questionIDs, seq); err != nil {
+				a.Log(logger.Warn, "assistant: an answer could not be marked as read (%s): %v", sess.id, err)
+			}
+		}
+		if len(approvalIDs) > 0 {
+			if err := a.Store.AIApprovals.SetTold(wctx, approvalIDs, seq); err != nil {
+				a.Log(logger.Warn, "assistant: an outcome could not be marked as told (%s): %v", sess.id, err)
+			}
+		}
+		a.aiKeepPictures(wctx, sess.id, seq, -1, own)
+	}
+	t.untell = func() {
+		wctx, cancel := aiJournalCtx(ctx)
+		defer cancel()
+		if len(questionIDs) > 0 {
+			if err := a.Store.AIQuestions.SetDelivered(wctx, questionIDs, 0); err != nil {
+				a.Log(logger.Warn, "assistant: an answer could not be kept for the next turn (%s): %v", sess.id, err)
+			}
+		}
+		if len(approvalIDs) > 0 {
+			if err := a.Store.AIApprovals.SetUntold(wctx, approvalIDs); err != nil {
+				a.Log(logger.Warn, "assistant: an outcome could not be kept for the next turn (%s): %v", sess.id, err)
+			}
+		}
+	}
+}
+
+// aiKeepPictures stores small copies of pictures of a kept conversation,
+// so the client can show them when the conversation is read back. A
+// copy that cannot be made or stored is logged and nothing else.
+func (a *API) aiKeepPictures(ctx context.Context, convID string, seq, position int, pictures [][]byte) {
+	if len(pictures) == 0 {
+		return
+	}
+	if len(pictures) > aiChatImagesMax {
+		pictures = pictures[:aiChatImagesMax]
+	}
+	copies := make([][]byte, 0, len(pictures))
+	for _, p := range pictures {
+		small, err := scaleDownJPEG(p, aiChatPictureWidth)
+		if err != nil {
+			a.Log(logger.Debug, "assistant: a picture of a conversation could not be kept (%s): %v", convID, err)
+			continue
+		}
+		copies = append(copies, small)
+	}
+	if len(copies) == 0 {
+		return
+	}
+	if _, err := a.Store.AIConversations.AddPictures(ctx, convID, seq, position, copies); err != nil {
+		a.Log(logger.Warn, "assistant: the pictures of a conversation could not be kept (%s): %v", convID, err)
+	}
 }
 
 // aiChatMemoryLead is what the assistant remembers, for the front of a
@@ -1324,39 +1527,6 @@ func (a *API) aiChatMemoryLead(ctx context.Context, sess *aiSession, role rbac.R
 		return ""
 	}
 	return a.aiMemoryLead(ctx, aiMemoryBlockOpts{CameraIDs: cameraIDs, Instructions: true})
-}
-
-// aiChatSession finds a person's plain chat by its id: in memory, or
-// in the journal, from which it is loaded. So a chat's id outlives a
-// failed turn and a restart for as long as it would have lived in
-// memory. nil when there is none that is this user's.
-func (a *API) aiChatSession(rctx context.Context, id, userID, sourceIP string) (*aiSession, error) {
-	sessions := a.aiSessions()
-	if sess := sessions.get(id, userID); sess != nil {
-		return sess, nil
-	}
-	h := a.aiHarness()
-	h.loadMu.Lock()
-	defer h.loadMu.Unlock()
-	if sess := sessions.get(id, userID); sess != nil {
-		return sess, nil
-	}
-	// The row is read after what the last run left is settled, so it is
-	// not read as running when it was only cut by a restart.
-	if err := a.aiRecoverOnce(rctx); err != nil {
-		return nil, err
-	}
-	c, err := a.Store.AIConversations.Get(rctx, id)
-	if errors.Is(err, store.ErrAIConversationNotFound) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if c.Kind != store.AIConvChat || c.UserID != userID {
-		return nil, nil
-	}
-	return a.aiLoadSession(rctx, c, sourceIP, sessions)
 }
 
 // aiTurn is one question put to a conversation.
@@ -1397,6 +1567,18 @@ type aiTurn struct {
 	// settleLater: the caller saves something after the turn and calls
 	// aiSettleTurn itself once that is done.
 	settleLater bool
+	// afterAppend, when set, is called once the message is stored, with
+	// the number the journal gave it.
+	afterAppend func(seq int)
+	// untell, when set, takes back what afterAppend marked as read by
+	// the assistant (the owner's answers, the outcomes of requests):
+	// it is called when the message that carried them is hidden from
+	// the model, so the next turn carries them again.
+	untell func()
+	// unstarted, when set, is called when the turn could not begin and
+	// its message was not stored. A retry sets it: the message it took
+	// out of the conversation is put back.
+	unstarted func()
 }
 
 // aiTurnOutcome is how a turn went, for a caller that is not a
@@ -1420,7 +1602,8 @@ type aiTurnOutcome struct {
 	err error
 	// sessionEnded says the conversation was ended here (a refusal,
 	// or a journal it cannot be rebuilt from) and cannot be continued.
-	// After a failure or too many steps it is kept.
+	// After a failure or too many steps it is kept, and a plain chat
+	// and the inbox are never ended by a turn.
 	sessionEnded bool
 }
 
@@ -1477,6 +1660,16 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 	// notStarted is a turn the journal would not take: nothing ran,
 	// and the conversation is kept as it was.
 	notStarted := func(msg string, err error) *aiTurnOutcome {
+		if t.unstarted != nil {
+			// A retry had taken the message out; it is put back, and
+			// the session, which no longer matches the journal, is
+			// loaded again by the next message.
+			t.unstarted()
+			sess.closed = true
+			if t.sessions != nil {
+				t.sessions.remove(sess)
+			}
+		}
 		out.err, out.message = err, msg
 		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: msg, Resumable: true})
 		return out
@@ -1491,13 +1684,46 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 		emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: out.message})
 		return out
 	}
+	convs := a.Store.AIConversations
 	// A person is told that the next message goes on from here; a
 	// background job has nobody to tell.
 	hint := ""
-	if sess.kind == store.AIConvChat || sess.kind == store.AIConvCaseChat {
+	if aiKept(sess.kind) || sess.kind == store.AIConvCaseChat {
 		hint = aiContinueHint
 	}
-	convs := a.Store.AIConversations
+	kept := aiKept(sess.kind)
+	// declined is how a kept conversation goes on after the provider
+	// declined it, or after its record turned out to be one no model
+	// can be sent: the earlier messages are no longer shown to the
+	// model, and the conversation is closed for the provider. The
+	// person keeps everything and writes on.
+	declined := func(why string) {
+		wctx, cancel := aiJournalCtx(rctx)
+		defer cancel()
+		// The message being hidden may be the only place the model was
+		// given an answer of the owner or the outcome of a request.
+		// Those are taken back, so the next turn's lead carries them
+		// again. Once only: when the turn before this one was declined
+		// too, they may be what the provider declines, and giving them
+		// again would end every turn the same way.
+		if t.untell != nil && !t.resume {
+			c, err := convs.Get(wctx, sess.id)
+			if err == nil && (c.Compacted != aiDeclinedBlock || c.CompactedSeq != sess.turnSeq-1) {
+				t.untell()
+			}
+		}
+		if msgs, err := convs.Messages(wctx, sess.id, 0); err == nil && len(msgs) > 0 {
+			if err := convs.SetCompacted(wctx, sess.id, aiDeclinedBlock, msgs[len(msgs)-1].Seq, ""); err != nil {
+				a.Log(logger.Warn, "assistant: a declined conversation could not be shortened (%s): %v", sess.id, err)
+			}
+		}
+		if sess.turnEnded != "" {
+			a.aiSettleTurn(sess)
+		}
+		sess.conv, sess.interrupted = nil, false
+		t.sessions.remove(sess)
+		a.endAISessionLocked(sess, why)
+	}
 
 	// What the last run of the recorder left unfinished is settled
 	// before anything of this turn is written.
@@ -1549,7 +1775,14 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 	} else {
 		// The message is stored before the model sees it: what the
 		// recorder put in front, and the question, apart.
-		seq, turn, err := convs.AppendUser(wctx, sess.id, lead, t.question, len(t.images))
+		actx, acancel := wctx, context.CancelFunc(func() {})
+		if t.unstarted != nil {
+			// A retry took this message out of the journal. It goes
+			// back in also when the person has already left.
+			actx, acancel = aiJournalCtx(rctx)
+		}
+		seq, turn, err := convs.AppendUser(actx, sess.id, lead, t.question, len(t.images))
+		acancel()
 		cancel()
 		if errors.Is(err, store.ErrAIConversationNotFound) {
 			return gone()
@@ -1559,6 +1792,18 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 		}
 		sess.turn, sess.turnSeq = turn, seq
 		sess.interrupted = false
+		if sess.kind == store.AIConvChat && turn == 1 {
+			// Until the model has named it, a chat is called by the
+			// first words of its first message.
+			tctx, tcancel := aiJournalCtx(rctx)
+			if _, err := convs.SetTitle(tctx, sess.id, cutRunes(oneLine(t.question), aiTitleMaxRunes), store.AITitleAuto, ""); err != nil {
+				a.Log(logger.Debug, "assistant: a chat could not be given a title (%s): %v", sess.id, err)
+			}
+			tcancel()
+		}
+		if t.afterAppend != nil {
+			t.afterAppend(seq)
+		}
 	}
 	sess.turnEnded, sess.compactions, sess.refusals, sess.turnImages = "", 0, 0, t.images
 	sess.shortenedAt = 0
@@ -1601,6 +1846,11 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 					tool.Thumbnails = append(tool.Thumbnails, img)
 				}
 				emit(defs.AIChatEvent{Type: defs.AIChatEventTool, Tool: tool})
+				// A request for the owner's approval is shown as a card
+				// right after the call that made it.
+				if ap := a.aiApprovalOfResult(rctx, e.Call.Name, *e.Result); ap != nil {
+					emit(defs.AIChatEvent{Type: defs.AIChatEventApproval, Approval: ap})
+				}
 			}
 		},
 	}
@@ -1647,6 +1897,19 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 			cfg.Resume = true
 		case errors.Is(err, store.ErrAIConversationNotFound):
 			return gone()
+		case kept && errors.Is(err, errAIBadHistory):
+			// What is stored cannot be sent to a model. The conversation
+			// is kept for the person; the model starts again from the
+			// next message.
+			a.aiCloseTurn(rctx, sess, aiCloseSpec{Why: aiCloseFailed, State: store.AIConvIdle})
+			declined("error")
+			out.err, out.message = err, aiBadHistoryKept
+			emit(defs.AIChatEvent{Type: defs.AIChatEventError, SessionID: sess.id, Message: out.message, Resumable: true})
+			return out
+		case kept && aiRebuildImpossible(err):
+			// The key cannot be read or the connection is gone: that may
+			// be put right, and the conversation is kept as it is.
+			runErr = err
 		case aiRebuildImpossible(err):
 			// It cannot be continued at all.
 			end("error")
@@ -1724,6 +1987,15 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 	case ai.EndedRefused:
 		done.Message = "The provider declined to answer this."
 		out.message = done.Message
+		if kept {
+			// The conversation stays the person's. So that the next
+			// message is not declined for the same content, the model is
+			// no longer shown what came before it.
+			done.Resumable = true
+			emit(done)
+			declined("refused")
+			return out
+		}
 		// A declined turn cannot be built on.
 		end("refused")
 	case ai.EndedTruncated:
@@ -1736,6 +2008,9 @@ func (a *API) runAITurnCore(rctx context.Context, t aiTurn, send func(defs.AICha
 	emit(done)
 	if !t.settleLater {
 		a.aiSettleTurn(sess)
+	}
+	if sess.kind == store.AIConvChat && sess.turn == 1 && res.Ended == ai.EndedAnswered {
+		a.aiTitleLater(sess, t.question, res.Text)
 	}
 	return out
 }

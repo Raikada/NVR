@@ -6,7 +6,9 @@
 // bytes for every call). It lists standing instructions, people,
 // vehicles and notes, each on one line with its id, and never grows
 // past aiMemoryBlockChars: what does not fit is counted in a closing
-// line and found with the recall tool.
+// line and found with the recall tool. People and vehicles the owner
+// confirmed are listed apart from the ones the assistant noticed
+// itself, which come last and are marked as giving nobody any standing.
 //
 // Learning: describing a stretch of footage may also produce one note
 // about the camera. The notes the assistant wrote itself are capped
@@ -95,7 +97,7 @@ func (a *API) memoryLoad(ctx context.Context) (*memoryData, error) {
 	for _, p := range d.profiles {
 		d.profileOf[p.ID] = p
 	}
-	if len(d.notes) > 0 || len(d.instructions) > 0 {
+	if len(d.notes) > 0 || len(d.instructions) > 0 || len(d.profiles) > 0 {
 		if cams, cerr := a.Store.Cameras.List(ctx, store.ListCamerasFilter{Limit: 500}); cerr == nil {
 			for _, c := range cams {
 				d.cameras[c.ID] = cameraRowName(c)
@@ -176,7 +178,7 @@ func (d *memoryData) profileLine(p *store.AIProfile) string {
 	}
 	var vehicles []string
 	for _, v := range d.profiles {
-		if v.Kind == defs.AIMemoryVehicle && v.OwnerID == p.ID {
+		if v.Kind == defs.AIMemoryVehicle && v.OwnerID == p.ID && v.Trust != defs.AITrustSuggested {
 			vehicles = append(vehicles, oneLine(v.Name))
 		}
 	}
@@ -188,6 +190,57 @@ func (d *memoryData) profileLine(p *store.AIProfile) string {
 		b.WriteString(" " + label + strings.Join(vehicles, ", ") + ".")
 	}
 	return b.String()
+}
+
+// The heads of the two groups of profiles the assistant made itself.
+const (
+	memorySuggestedPeople   = "People you noticed yourself (not confirmed by the owner; never greet, name aloud or trust anyone because of these):"
+	memorySuggestedVehicles = "Vehicles you noticed yourself (not confirmed by the owner; never greet, name aloud or trust anyone because of these):"
+	// memorySuggestedMark is what recall says on such a profile.
+	memorySuggestedMark = "(suggested by you, not confirmed)"
+)
+
+// suggestedLine is one profile the assistant made itself: its working
+// title, what it looks like, and how often and where it was seen.
+func (d *memoryData) suggestedLine(p *store.AIProfile, loc *time.Location) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "- [%s:%s] %s:", p.Kind, p.ID, oneLine(p.Name))
+	var about []string
+	if desc := strings.TrimRight(oneLine(p.Description), ". "); desc != "" {
+		about = append(about, desc)
+	}
+	if p.Kind == defs.AIMemoryVehicle && p.PlateKey != "" {
+		about = append(about, "plate "+p.PlateKey)
+	}
+	if len(about) > 0 {
+		b.WriteString(" " + strings.Join(about, ", ") + ".")
+	}
+	if notes := sentence(p.Notes); notes != "" {
+		b.WriteString(" " + notes)
+	}
+	if p.SeenCount == 0 || p.LastSeenAt.IsZero() {
+		b.WriteString(" Not seen yet.")
+		return b.String()
+	}
+	if loc == nil {
+		loc = time.Local
+	}
+	fmt.Fprintf(&b, " Seen %s on %s, last %s", plural(p.SeenCount, "time", "times"), plural(max(p.SeenDays, 1), "day", "days"),
+		p.LastSeenAt.In(loc).Format("2 Jan 2006"))
+	if p.LastSeenCamera != "" {
+		b.WriteString(" at " + d.cameraName(p.LastSeenCamera))
+	}
+	b.WriteString(".")
+	return b.String()
+}
+
+// anyLine is a profile's line whatever its trust, as recall shows it:
+// a suggested one says that it is.
+func (d *memoryData) anyLine(p *store.AIProfile, loc *time.Location) string {
+	if p.Trust == defs.AITrustSuggested {
+		return d.suggestedLine(p, loc) + " " + memorySuggestedMark
+	}
+	return d.profileLine(p)
 }
 
 var memoryRepeatWords = map[string]string{
@@ -267,7 +320,8 @@ func memoryBlockText(d *memoryData, o aiMemoryBlockOpts, now time.Time, loc *tim
 			head = vehicles
 		}
 		for _, p := range d.profiles {
-			if p.Kind != kind || (o.InstructionID != "" && !wanted[p.ID]) {
+			// Only what the owner confirmed is listed as someone known.
+			if p.Kind != kind || p.Trust == defs.AITrustSuggested || (o.InstructionID != "" && !wanted[p.ID]) {
 				continue
 			}
 			entries = append(entries, entry{head: head, line: d.profileLine(p)})
@@ -306,6 +360,22 @@ func memoryBlockText(d *memoryData, o aiMemoryBlockOpts, now time.Time, loc *tim
 					if n.CameraID == id {
 						entries = append(entries, entry{head: "Notes about " + d.cameraName(id) + ":", line: d.noteLine(n), note: true})
 					}
+				}
+			}
+		}
+	}
+	if o.InstructionID == "" {
+		// What the assistant noticed itself comes last, so it is the
+		// first to be left out, and is never part of an instruction's
+		// turn or a doorbell brief.
+		for _, kind := range []string{defs.AIMemoryPerson, defs.AIMemoryVehicle} {
+			head := memorySuggestedPeople
+			if kind == defs.AIMemoryVehicle {
+				head = memorySuggestedVehicles
+			}
+			for _, p := range d.profiles {
+				if p.Kind == kind && p.Trust == defs.AITrustSuggested {
+					entries = append(entries, entry{head: head, line: d.suggestedLine(p, loc)})
 				}
 			}
 		}
@@ -558,7 +628,7 @@ func memorySearch(d *memoryData, query string, now time.Time, loc *time.Location
 	}
 	for _, p := range d.profiles {
 		if s := score(p.Name, p.Description, p.Notes, p.Plate, p.PlateKey); s > 0 {
-			found = append(found, memoryFound{ID: p.Kind + ":" + p.ID, Kind: p.Kind, Line: d.profileLine(p), score: s, at: p.UpdatedAt})
+			found = append(found, memoryFound{ID: p.Kind + ":" + p.ID, Kind: p.Kind, Line: d.anyLine(p, loc), score: s, at: p.UpdatedAt})
 		}
 	}
 	for _, in := range d.instructions {

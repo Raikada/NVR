@@ -253,7 +253,8 @@ func TestAICutSetSummaryIsCheckedAgainstTheSummary(t *testing.T) {
 // tool that changes something is marked, and has a rule.
 func TestAIToolsThatActAreMarked(t *testing.T) {
 	acts := map[string]bool{}
-	for _, tool := range caseChatTools {
+	all := append(append([]aiTool{}, autoInvestigationTools...), modelTools...)
+	for _, tool := range all {
 		if tool.acts {
 			acts[tool.def.Name] = true
 			require.NotNil(t, tool.afterRestart, "tool %s", tool.def.Name)
@@ -266,6 +267,7 @@ func TestAIToolsThatActAreMarked(t *testing.T) {
 		"add_audit_excerpt": true, "add_note": true, "set_summary": true,
 		"move_camera": true, "sound_siren": true, "set_light": true, "speak": true, "talk_with": true,
 		"remember": true, "update_memory": true, "forget": true, "instruction_done": true,
+		"merge_profiles": true, "ask_owner": true, "install_model": true, "remove_model": true,
 	}, acts)
 	for _, tool := range aiReadTools {
 		require.False(t, tool.acts, "tool %s", tool.def.Name)

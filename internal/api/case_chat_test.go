@@ -543,30 +543,29 @@ func TestAIChatEndsAConversationThatIsStale(t *testing.T) {
 	code, _, msg := env.chat(t, defs.AIChatRequest{SessionID: id, Message: "and again"})
 	require.Equal(t, http.StatusOK, code, msg)
 
-	// Demoted: the same conversation is over, not continued.
+	// Demoted: for this person the conversation no longer exists. It
+	// is kept, and shows again if the role comes back.
 	env.role = rbac.RoleViewer
 	steps := env.provider.steps
 	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "search the audit log"})
 	require.Equal(t, http.StatusNotFound, code)
 	require.Contains(t, msg, "conversation has ended")
 	require.Equal(t, steps, env.provider.steps, "the model must not be asked")
-	require.Equal(t, 0, env.api.aiSessions().count())
-	require.Equal(t, "role_changed", ended(id))
+	require.Empty(t, ended(id))
 
 	// The next one is opened with the viewer's tools.
 	id = open()
 	require.NotContains(t, toolNames(env.provider.cfg.Tools), "search_audit")
 
-	// Left idle: ended when it is asked for, with no other
-	// conversation opened to sweep it out.
-	sess := env.api.aiSessions().get(id, "user-1")
-	require.NotNil(t, sess)
-	sess.mu.Lock()
-	sess.lastUsed = time.Now().Add(-aiSessionIdle - time.Minute)
-	sess.mu.Unlock()
-	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
-	require.Equal(t, http.StatusNotFound, code)
+	// Left idle: its session with the provider is closed, and the next
+	// message goes on in a new one.
+	require.NotNil(t, env.api.aiSessions().get(id, "user-1"))
+	env.api.aiSweep(context.Background(), time.Now().Add(aiSessionIdle+time.Minute))
 	require.Equal(t, "idle", ended(id))
+	require.Nil(t, env.api.aiSessions().get(id, "user-1"))
+	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+	require.Equal(t, http.StatusOK, code, msg)
+	require.NotContains(t, toolNames(env.provider.cfg.Tools), "search_audit")
 }
 
 func TestCaseBriefStaysSmall(t *testing.T) {

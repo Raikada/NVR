@@ -436,16 +436,11 @@ func TestAIChatLooksAtFramesAndIsAudited(t *testing.T) {
 	require.Equal(t, "The assistant stopped because it took too many steps. Send a message to continue.", last.Message)
 	require.True(t, last.Resumable, "the conversation is kept after too many steps")
 	require.Equal(t, ai.MaxToolRounds+2, env.provider.steps)
-	// It is kept, with what it used so far, until it ends some other
-	// way: here by sitting idle.
+	// It is kept, with what it used so far, until its session with the
+	// provider is closed some other way: here by sitting idle.
 	stuckID := events[0].SessionID
-	kept := env.api.aiSessions().get(stuckID, "user-1")
-	require.NotNil(t, kept)
-	kept.mu.Lock()
-	kept.lastUsed = time.Now().Add(-aiSessionIdle - time.Minute)
-	kept.mu.Unlock()
-	code, _, _ = env.chat(t, defs.AIChatRequest{SessionID: stuckID, Message: "more"})
-	require.Equal(t, http.StatusNotFound, code)
+	require.NotNil(t, env.api.aiSessions().get(stuckID, "user-1"))
+	env.api.aiSweep(context.Background(), time.Now().Add(aiSessionIdle+time.Minute))
 	var stuck *defs.AuditLogEntry
 	require.Eventually(t, func() bool {
 		for _, e := range auditActions(t)[auditActionAISessionEnded] {
@@ -480,7 +475,7 @@ func TestAIChatLooksAtFramesAndIsAudited(t *testing.T) {
 	res, _ = env.do(t, http.MethodDelete, "/v1/ai/connections/"+conn.ID, nil)
 	require.Equal(t, http.StatusNoContent, res.StatusCode)
 	_, _, msg = env.chat(t, defs.AIChatRequest{Message: "hello"})
-	require.Contains(t, msg, "connect one on the Extensions page")
+	require.Contains(t, msg, "connect one in Assistant, Settings")
 	res, body = env.do(t, http.MethodPost, "/v1/ai/connections", defs.AIConnectionCreate{
 		Provider: "anthropic", APIKey: env.provider.goodKey,
 	})

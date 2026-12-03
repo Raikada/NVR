@@ -1514,7 +1514,8 @@ All additive on the wire and recorder-local; see ADR 0001 decision 20.
   rebuilt; 404 then, as before. `POST /v1/cases/{id}/chat` follows
   the same rule per case and user. Both gain a 500 answer for a
   stored conversation that could not be read from the database; the
-  conversation is kept.
+  conversation is kept. (D39 changes this for `POST /v1/ai/chat`: a
+  chat is kept until its user deletes it.)
 - `AIChatEvent` gains the type `compacted` (older parts of the
   conversation were replaced by a summary; `message` says so) and the
   optional field `resumable` (the conversation is kept and the next
@@ -1746,3 +1747,125 @@ Where this differs from the design spec, by the owner's decisions:
   downloads through the model library (Moonshine base and Silero
   VAD, the entry `speech-en`), each pinned by SHA-256; licences were
   not a reason for or against them (personal use).
+
+### D39. The assistant's home: kept conversations, questions, approvals, profile trust and sightings
+
+All additive on the wire and recorder-local; see ADR 0001 decision 23.
+Five recorder-local entities are added. **None is a canonical
+platform entity**, and none is sent to the platform: a kept
+conversation, a question, a request for approval, the trust level of
+a profile, and a sighting count.
+
+- **Kept conversations.** A chat of `POST /v1/ai/chat` and the new
+  inbox are a record kept until the owner deletes it, no longer
+  working state (this changes D36 for these two kinds only). New
+  routes, open to every signed-in user, each serving a person only
+  their own chats held with their present role, and the inbox only
+  to an administrator or the owner: `GET /v1/ai/conversations`
+  (`AIConversationList` of `AIConversationSummary`), `GET`, `PATCH`
+  (`AIConversationPatch`) and `DELETE /v1/ai/conversations/{id}`
+  (`AIConversationDetail` with `AIChatItem` and `AIChatMessage`), and
+  `GET /v1/ai/conversations/{id}/pictures/{pid}` (a JPEG, not
+  signed). A conversation holds what a person typed, what the
+  assistant answered, its tool calls and small copies of pictures of
+  footage; it is in the recorder's database and its backups. The
+  platform has no conversation entity.
+- **The life of a `session_id` has changed again.** For a chat it no
+  longer ends after two hours idle, on a changed connection, model or
+  effort, or on a refusal: those only close it for the provider, and
+  the next message continues it. It answers 404 only when deleted,
+  when it is somebody else's, or while its user holds another role
+  than the one it was opened with. `POST /v1/cases/{id}/chat` is as
+  in D36.
+- `AIChatRequest` gains `images` (up to four pictures, base64),
+  `question_id` and `retry`; `message` is no longer required in every
+  request. `AIChatEvent` gains the type `approval` and the field
+  `approval`; `resumable` is now also sent on `done` with `refused`.
+  `AIChatEvent.tool` gains `pictures` (ids of stored copies, on a
+  conversation read back). New tool names in `AIChatEvent.tool.name`
+  and `ai.tool.called`: `list_models`, `install_model`,
+  `remove_model`, `merge_profiles`, and `ask_owner` (never in a
+  chat).
+- **Questions.** `AIQuestion` with `AIAbout`: something the
+  assistant asked the owner while working on its own. `GET
+  /v1/ai/inbox` (`AIInboxStatus`) and `POST
+  /v1/ai/inbox/questions/{id}/dismiss`, both for the role
+  administrator or owner. A question is answered through `POST
+  /v1/ai/chat` with the inbox's `session_id` and `question_id`. A
+  notice "The assistant has a question" goes to every enabled
+  notification target as a `raikada.notification.v1` message (D32),
+  whatever its subscriptions; there is no new outbox kind.
+- **Requests for approval.** `AIApproval` with `AIApprovalModel`: a
+  request by the assistant to install or remove an entry of the
+  model library (D33). `GET /v1/ai/approvals/{id}`, `POST
+  /v1/ai/approvals/{id}/approve` and `.../decline`; deciding needs
+  `system.settings.write` and the role administrator or owner, and
+  answers 410 for a request older than 24 hours. This is the only
+  approval step the recorder has. A notice "The assistant asks for
+  your approval" is sent the same way as a question's. The model
+  library's own routes and audit entries are unchanged; a
+  `model.installed` entry of an approved request has the approving
+  user as its actor and `for: assistant`.
+- **Profile trust and sightings.** `AIProfile` gains `trust`
+  (`suggested` or `confirmed`), `seen_count`, `seen_days`,
+  `first_seen_at`, `last_seen_at` and `last_seen_camera_id`. A
+  suggested profile is one the recorder made by itself of a person or
+  vehicle it saw; with its pictures, and with the face model the
+  faces from them, it is personal data of somebody who is neither a
+  user of the system nor somebody the owner enrolled. That goes
+  beyond D37, where every profile was put there by a person. It is
+  kept on the recorder only, at most 30 per kind, and forgotten when
+  not seen again (14 days for one seen on one day, 90 days
+  otherwise). New routes with the memory's guard (D37): `POST
+  /v1/ai/memory/profiles/{id}/confirm`, `POST
+  /v1/ai/memory/profiles/{id}/merge` (`AIProfileMerge`) and `POST
+  /v1/ai/memory/pictures/{id}/move` (`AIPictureMove`).
+- `EventRecognition` gains `person` (`EventPerson`: `match` `sure`,
+  `likely`, `unsure` or `none`; `how` `face` or `look`; the profile,
+  its name and trust; a description). `EventVehicle` gains `trust`.
+  `EventStep.said` gains `person_look` (by `assistant`); an event has
+  at most one. The working title of a suggested profile can now
+  appear on an event, served to everyone who may read events. An
+  `EventFace` never names a suggested profile, so `GET /v1/events`
+  with `profile_id` finds a suggested profile only through `person`.
+- New audit actions: `ai.conversation.deleted`; `ai.owner.asked`,
+  `ai.owner.answered`, `ai.owner.question_closed`;
+  `ai.approval.requested`, `ai.approval.approved`,
+  `ai.approval.declined`, `ai.approval.expired`,
+  `ai.approval.finished`; `memory.confirmed`, `memory.merged`,
+  `memory.picture.moved`. For a kept conversation `ai.session.ended`
+  now means "closed for the provider" (reasons `idle`, `restart`,
+  `refused`, `error`, `connection_changed`, `model_changed`,
+  `effort_changed`, `deleted`), and `ai.session.started` gains
+  `reason: continued`. An answer's text is never in the audit log; a
+  question's first 80 characters are.
+- Migration 0043 adds four columns and one index on
+  `ai_conversations` (`title`, `title_by`, `live`, `last_message_at`),
+  the tables `ai_chat_pictures`, `ai_questions` and `ai_approvals`,
+  and nine columns and one index on `ai_profiles`. Existing profiles
+  become `confirmed`. Going down drops them. The assistant's journal
+  gets a new conversation kind, `inbox`.
+
+Where this differs from the design spec and from earlier decisions,
+by the owner's decisions:
+
+- **The assistant now writes profiles on its own, and keeps pictures
+  of people it does not know.** ADR 0001 decision 21 forbade both.
+  The owner reversed it; what the assistant makes is `suggested` and
+  gives nobody any standing (decision 23 has the rules and where the
+  code enforces them).
+- **One tool of the assistant can lead to a changed setup.** The
+  spec says no AI tool changes a setting. Installing or removing a
+  model is the one exception, and only after an administrator's
+  approval in the client.
+- **The AI cards are shown on the Assistant page**, not on the
+  Extensions page as the spec has it. The extensions and
+  `/v1/extensions` are unchanged; the Models block stays on the
+  Extensions page.
+- **No settings and no limits as settings.** Every number of this
+  step is a constant: how long things are kept, how many questions
+  may wait, how long a request is open.
+- **No cost tracking.** The person look, the titles and the inbox
+  turns call the model without any count, price or budget (ADR 0001
+  decision 9).
+- No new permission, setting, Go module or npm package.

@@ -40,7 +40,8 @@ const (
 	aiNotesLearnedPerScope = 12 // notes the assistant wrote itself, per camera (and for the whole site)
 	aiNotesLearnedKeep     = 6  // what consolidation brings them down to
 	aiNotesToldPerScope    = 40 // notes a person wrote or told, per camera (and whole site)
-	aiProfilesPerKind      = 50
+	aiProfilesPerKind      = 50 // confirmed people, and confirmed vehicles
+	aiSuggestedPerKind     = 30 // profiles the assistant made itself, per kind
 	aiProfilePicturesMax   = 8
 	aiProfileNameMax       = 60
 	aiProfileDescMax       = 600
@@ -73,6 +74,9 @@ const (
 	auditActionMemoryPictureRemoved  = "memory.picture.removed"
 	auditActionMemoryInstructionDone = "memory.instruction.done"
 	auditActionMemoryConsolidated    = "memory.consolidated"
+	auditActionMemoryConfirmed       = "memory.confirmed"
+	auditActionMemoryMerged          = "memory.merged"
+	auditActionMemoryPictureMoved    = "memory.picture.moved"
 
 	auditResourceMemory = "ai_memory"
 )
@@ -117,6 +121,25 @@ type memoryBy struct {
 	kind          defs.AuditActorKind
 	sourceIP      string
 	correlationID string
+}
+
+// onItsOwn reports whether the assistant writes with nobody asking.
+// What it writes then is only ever a suggestion: see the trust rules
+// at memoryAddProfile.
+func (by memoryBy) onItsOwn() bool {
+	return by.kind == defs.AuditActorKindAI && by.actor.OnBehalfOf == autoOnBehalfOf
+}
+
+// person is the user a write is for: the person, or the user the
+// assistant acts for; "" when the assistant works on its own.
+func (by memoryBy) person() string {
+	switch {
+	case by.onItsOwn():
+		return ""
+	case by.kind == defs.AuditActorKindAI:
+		return by.actor.OnBehalfOf
+	}
+	return by.actor.ID
 }
 
 func (by memoryBy) writtenBy() string {
@@ -257,20 +280,26 @@ func (a *API) enrolledFaces(ctx context.Context) (int, error) {
 	return len(list), nil
 }
 
-// matchFaces says who each found face is. It compares with every
-// enrolled face of the current model; it never stores anything.
+// faceMatch is the best profile for one face, whatever its trust;
+// ProfileID is "" when the face is like nobody on file.
+type faceMatch struct {
+	ProfileID, Name, Trust string
+	Similarity             float64
+	Sure                   bool
+}
+
+// matchFacesAll says who each found face is most like, among every
+// enrolled face of the current model: the owner's people and the ones
+// the assistant noticed itself. It never stores anything.
 //
 // A profile's similarity to a face is the best over that profile's
 // pictures. The best profile is a sure match when it reaches
 // faceMatchSure and beats the next profile by faceMatchLead; a possible
-// one when it reaches faceMatchPossible; otherwise the face is unknown
-// and carries no name. When two faces in one picture claim the same
-// profile, the lower one is only possible: a person is in a picture once.
-func (a *API) matchFaces(ctx context.Context, faces []FoundFace) ([]defs.EventFace, error) {
-	out := make([]defs.EventFace, len(faces))
-	for i := range faces {
-		out[i] = defs.EventFace{Box: faces[i].Box, Match: defs.FaceMatchUnknown}
-	}
+// one when it reaches faceMatchPossible; otherwise the face is like
+// nobody. When two faces in one picture claim the same profile, the
+// lower one is only possible: a person is in a picture once.
+func (a *API) matchFacesAll(ctx context.Context, faces []FoundFace) ([]faceMatch, error) {
+	out := make([]faceMatch, len(faces))
 	if len(faces) == 0 || a.Store == nil {
 		return out, nil
 	}
@@ -282,16 +311,15 @@ func (a *API) matchFaces(ctx context.Context, faces []FoundFace) ([]defs.EventFa
 	if err != nil {
 		return nil, err
 	}
-	raw := make([]float64, len(faces))
 	for i := range faces {
 		best := map[string]float64{}
-		names := map[string]string{}
+		of := map[string]store.AIFaceEmbedding{}
 		for _, e := range enrolled {
 			sim := faceSimilarity(faces[i].Embedding, e.Embedding)
 			if cur, ok := best[e.ProfileID]; !ok || sim > cur {
 				best[e.ProfileID] = sim
 			}
-			names[e.ProfileID] = e.ProfileName
+			of[e.ProfileID] = e
 		}
 		var topID string
 		top, second := math.Inf(-1), math.Inf(-1)
@@ -308,39 +336,69 @@ func (a *API) matchFaces(ctx context.Context, faces []FoundFace) ([]defs.EventFa
 				second = sim
 			}
 		}
-		if topID == "" {
+		if topID == "" || top < faceMatchPossible {
 			continue
 		}
-		switch {
-		case top >= faceMatchSure && top-second >= faceMatchLead:
-			out[i].Match = defs.FaceMatchSure
-		case top >= faceMatchPossible:
-			out[i].Match = defs.FaceMatchPossible
-		default:
-			continue
+		trust := of[topID].Trust
+		if trust == "" {
+			trust = defs.AITrustConfirmed
 		}
-		raw[i] = top
-		out[i].ProfileID, out[i].Name = topID, names[topID]
-		out[i].Similarity = math.Round(math.Min(top, 1)*100) / 100
+		out[i] = faceMatch{
+			ProfileID: topID, Name: of[topID].ProfileName, Trust: trust, Similarity: top,
+			Sure: top >= faceMatchSure && top-second >= faceMatchLead,
+		}
 	}
 	// One person, one sure face.
 	bestOf := map[string]int{}
 	for i := range out {
-		if out[i].Match != defs.FaceMatchSure {
+		if !out[i].Sure {
 			continue
 		}
 		j, taken := bestOf[out[i].ProfileID]
 		switch {
 		case !taken:
 			bestOf[out[i].ProfileID] = i
-		case raw[i] > raw[j]:
-			out[j].Match = defs.FaceMatchPossible
+		case out[i].Similarity > out[j].Similarity:
+			out[j].Sure = false
 			bestOf[out[i].ProfileID] = i
 		default:
-			out[i].Match = defs.FaceMatchPossible
+			out[i].Sure = false
 		}
 	}
 	return out, nil
+}
+
+// eventFaces is what is written on an event from what matchFacesAll
+// found: a match to a profile the assistant made itself becomes
+// "unknown", with no id, no name and no similarity. Only a person the
+// owner confirmed is ever named by a face.
+func eventFaces(faces []FoundFace, all []faceMatch) []defs.EventFace {
+	out := make([]defs.EventFace, len(faces))
+	for i := range faces {
+		out[i] = defs.EventFace{Box: faces[i].Box, Match: defs.FaceMatchUnknown}
+		if i >= len(all) || all[i].ProfileID == "" || all[i].Trust != defs.AITrustConfirmed {
+			continue
+		}
+		out[i].Match = defs.FaceMatchPossible
+		if all[i].Sure {
+			out[i].Match = defs.FaceMatchSure
+		}
+		out[i].ProfileID, out[i].Name = all[i].ProfileID, all[i].Name
+		out[i].Similarity = math.Round(math.Min(all[i].Similarity, 1)*100) / 100
+	}
+	return out
+}
+
+// matchFaces is what is written on an event: matchFacesAll, with every
+// match to a suggested profile turned into "unknown". A confirmed
+// profile is "sure" only when it leads every other profile, suggested
+// ones included, by faceMatchLead.
+func (a *API) matchFaces(ctx context.Context, faces []FoundFace) ([]defs.EventFace, error) {
+	all, err := a.matchFacesAll(ctx, faces)
+	if err != nil {
+		return nil, err
+	}
+	return eventFaces(faces, all), nil
 }
 
 // ---- standing instructions: when one is due ------------------------------
@@ -587,6 +645,9 @@ func (a *API) memoryCheckProfile(ctx context.Context, p *store.AIProfile) error 
 		if err != nil || owner.Kind != defs.AIMemoryPerson {
 			return memErrf(http.StatusBadRequest, "The owner of a vehicle must be a person in the assistant's memory.")
 		}
+		if owner.Trust != defs.AITrustConfirmed {
+			return memErrf(http.StatusBadRequest, "Confirm %s first: a vehicle can only belong to a person you have confirmed.", oneLine(owner.Name))
+		}
 	}
 	if p.Plate != "" {
 		key, ok := plateKey(p.Plate)
@@ -602,8 +663,64 @@ func memoryProfileExists(p *store.AIProfile) error {
 	return memErrf(http.StatusConflict, "A %s named %q is already in the assistant's memory.", p.Kind, p.Name)
 }
 
+// errMemoryOnlyAPerson refuses a write the assistant tried on its own
+// and that only a person may make.
+var errMemoryOnlyAPerson = &memoryError{status: http.StatusForbidden, text: aiMemoryOnlyAPerson}
+
+// The reasons an open question about a profile is withdrawn.
+const (
+	memoryWhyConfirmed = "The profile was confirmed."
+	memoryWhyRemoved   = "The profile was removed."
+	memoryWhyMerged    = "The profile was merged into another."
+)
+
+// memoryWithdrawAbout withdraws the open questions about a profile
+// that was confirmed, merged away or removed (inboxWithdrawAbout). It
+// is set in init: naming the inbox from a memory tool's initializer
+// would make the tool list depend on itself.
+var memoryWithdrawAbout func(a *API, ctx context.Context, aboutKind, aboutID, why string) int
+
+func init() { memoryWithdrawAbout = (*API).inboxWithdrawAbout }
+
+// memoryKindWords is a kind of profile in the plural.
+func memoryKindWords(kind string) string {
+	if kind == defs.AIMemoryVehicle {
+		return "vehicles"
+	}
+	return "people"
+}
+
+// memoryFreeTitle is a working title no other profile in have carries:
+// the title itself, or with " (2)", " (3)"… after it. skipID is the
+// profile being renamed.
+func memoryFreeTitle(have []*store.AIProfile, title, skipID string) string {
+	taken := map[string]bool{}
+	for _, p := range have {
+		if p.ID != skipID {
+			taken[p.Name] = true
+		}
+	}
+	if !taken[title] {
+		return title
+	}
+	for n := 2; ; n++ {
+		suffix := fmt.Sprintf(" (%d)", n)
+		if next := cutRunes(title, aiProfileNameMax-utf8.RuneCountInString(suffix)) + suffix; !taken[next] {
+			return next
+		}
+	}
+}
+
 // memoryAddProfile stores a new person or vehicle. id is the id to
 // give it; empty makes one up.
+//
+// Trust is decided here, for every writer. A profile a person adds, or
+// the assistant adds in a person's conversation, is confirmed. One the
+// assistant adds working on its own is suggested: it has a working
+// title, never an owner, and gives nobody any standing until a
+// signed-in administrator confirms or names it. The rules for the other
+// writes are in memoryUpdateProfile, memoryRemoveProfile,
+// memoryStorePicture, memoryCheckInstruction and ai_profiles_auto.go.
 func (a *API) memoryAddProfile(ctx context.Context, by memoryBy, id string, in memoryProfileIn) (*store.AIProfile, error) {
 	if a.Store == nil {
 		return nil, errMemoryUnavailable
@@ -611,9 +728,17 @@ func (a *API) memoryAddProfile(ctx context.Context, by memoryBy, id string, in m
 	if in.Kind != defs.AIMemoryPerson && in.Kind != defs.AIMemoryVehicle {
 		return nil, memErrf(http.StatusBadRequest, "The kind must be person or vehicle.")
 	}
+	own := by.onItsOwn()
+	if own && in.OwnerID != "" {
+		return nil, errMemoryOnlyAPerson
+	}
 	p := &store.AIProfile{
 		ID: id, Kind: in.Kind, Name: in.Name, Description: in.Description, Notes: in.Notes,
 		OwnerID: in.OwnerID, Plate: in.Plate, WrittenBy: by.writtenBy(),
+		Trust: defs.AITrustConfirmed, ConfirmedBy: by.person(), ConfirmedAt: time.Now(),
+	}
+	if own {
+		p.Trust, p.ConfirmedBy, p.ConfirmedAt = defs.AITrustSuggested, "", time.Time{}
 	}
 	if err := a.memoryCheckProfile(ctx, p); err != nil {
 		return nil, err
@@ -622,12 +747,22 @@ func (a *API) memoryAddProfile(ctx context.Context, by memoryBy, id string, in m
 	if err != nil {
 		return nil, err
 	}
-	if len(have) >= aiProfilesPerKind {
-		what := "people"
-		if in.Kind == defs.AIMemoryVehicle {
-			what = "vehicles"
+	n := 0
+	for _, h := range have {
+		if h.Trust == p.Trust {
+			n++
 		}
-		return nil, memErrf(http.StatusConflict, "There are already %d %s in the assistant's memory. Remove one first.", aiProfilesPerKind, what)
+	}
+	switch {
+	case own && n >= aiSuggestedPerKind:
+		return nil, memErrf(http.StatusConflict, "You already keep %d %s you noticed yourself. Forget one you no longer need first.",
+			aiSuggestedPerKind, memoryKindWords(in.Kind))
+	case !own && n >= aiProfilesPerKind:
+		return nil, memErrf(http.StatusConflict, "There are already %d %s in the assistant's memory. Remove one first.",
+			aiProfilesPerKind, memoryKindWords(in.Kind))
+	}
+	if own {
+		p.Name = memoryFreeTitle(have, p.Name, "")
 	}
 	if err := a.Store.AIProfiles.Insert(ctx, p); err != nil {
 		if errors.Is(err, store.ErrAIProfileExists) {
@@ -635,10 +770,17 @@ func (a *API) memoryAddProfile(ctx context.Context, by memoryBy, id string, in m
 		}
 		return nil, err
 	}
-	a.auditMemory(by, auditActionMemoryRemembered, p.Kind, p.ID, p.Name, nil)
+	a.auditMemory(by, auditActionMemoryRemembered, p.Kind, p.ID, p.Name, map[string]string{"trust": p.Trust})
 	return p, nil
 }
 
+// memoryUpdateProfile changes a person or vehicle.
+//
+// A person, and the assistant in a person's conversation, may change
+// anything; giving a suggested profile another name also confirms it
+// (the owner said who it is). Working on its own the assistant may
+// change only a profile it suggested, never its owner, and a new name
+// is still a working title: the profile stays suggested.
 func (a *API) memoryUpdateProfile(ctx context.Context, by memoryBy, id string, patch memoryProfilePatch) (*store.AIProfile, error) {
 	if a.Store == nil {
 		return nil, errMemoryUnavailable
@@ -647,6 +789,11 @@ func (a *API) memoryUpdateProfile(ctx context.Context, by memoryBy, id string, p
 	if err != nil {
 		return nil, memoryNotFound(err, "profile")
 	}
+	own := by.onItsOwn()
+	if own && (p.Trust != defs.AITrustSuggested || (patch.OwnerID != nil && *patch.OwnerID != p.OwnerID)) {
+		return nil, errMemoryOnlyAPerson
+	}
+	was := p.Name
 	for _, f := range []struct {
 		from *string
 		to   *string
@@ -664,26 +811,56 @@ func (a *API) memoryUpdateProfile(ctx context.Context, by memoryBy, id string, p
 	if err := a.memoryCheckProfile(ctx, p); err != nil {
 		return nil, err
 	}
-	if err := a.Store.AIProfiles.Update(ctx, p); err != nil {
+	renamed := p.Name != was
+	if own && renamed {
+		have, lerr := a.Store.AIProfiles.List(ctx, p.Kind)
+		if lerr != nil {
+			return nil, lerr
+		}
+		p.Name = memoryFreeTitle(have, p.Name, p.ID)
+	}
+	// On its own the store checks the trust again as it writes: the
+	// profile may have been confirmed since it was read.
+	update := a.Store.AIProfiles.Update
+	if own {
+		update = a.Store.AIProfiles.UpdateSuggested
+	}
+	if err := update(ctx, p); err != nil {
 		if errors.Is(err, store.ErrAIProfileExists) {
 			return nil, memoryProfileExists(p)
+		}
+		if errors.Is(err, store.ErrAIProfileNotSuggested) {
+			return nil, errMemoryOnlyAPerson
 		}
 		return nil, memoryNotFound(err, "profile")
 	}
 	a.auditMemory(by, auditActionMemoryUpdated, p.Kind, p.ID, p.Name, nil)
+	if !own && renamed && p.Trust == defs.AITrustSuggested {
+		return a.memoryConfirmProfile(ctx, by, p.ID)
+	}
 	return p, nil
 }
 
 // memoryDeleteProfile removes a person or vehicle, its pictures (the
 // rows, then the files) and every standing instruction that names it.
-// It returns the ids of those instructions.
+// It returns the ids of those instructions. Working on its own the
+// assistant may remove only a profile it suggested.
 func (a *API) memoryDeleteProfile(ctx context.Context, by memoryBy, id string) (*store.AIProfile, []string, error) {
+	return a.memoryRemoveProfile(ctx, by, id, "")
+}
+
+// memoryRemoveProfile is memoryDeleteProfile with the reason the
+// recorder's own upkeep gives in the audit entry.
+func (a *API) memoryRemoveProfile(ctx context.Context, by memoryBy, id, reason string) (*store.AIProfile, []string, error) {
 	if a.Store == nil {
 		return nil, nil, errMemoryUnavailable
 	}
 	p, err := a.Store.AIProfiles.Get(ctx, id)
 	if err != nil {
 		return nil, nil, memoryNotFound(err, "profile")
+	}
+	if by.onItsOwn() && p.Trust != defs.AITrustSuggested {
+		return nil, nil, errMemoryOnlyAPerson
 	}
 	gone := map[string]string{}
 	if list, lerr := a.Store.AIInstructions.List(ctx); lerr == nil {
@@ -701,11 +878,13 @@ func (a *API) memoryDeleteProfile(ctx context.Context, by memoryBy, id string) (
 	a.memoryRemoveFolder(id)
 	a.auditMemory(by, auditActionMemoryForgotten, p.Kind, p.ID, p.Name, map[string]string{
 		"pictures": fmt.Sprint(len(paths)), "instructions": fmt.Sprint(len(instructions)),
+		"trust": p.Trust, "reason": reason,
 	})
 	for _, inID := range instructions {
 		a.auditMemory(by, auditActionMemoryForgotten, defs.AIMemoryInstruction, inID, gone[inID],
 			map[string]string{"with": p.Kind + ":" + p.ID})
 	}
+	memoryWithdrawAbout(a, ctx, defs.AIAboutProfile, p.ID, memoryWhyRemoved)
 	if instructions == nil {
 		instructions = []string{}
 	}
@@ -749,7 +928,8 @@ func uniqueIDs(list []string) []string {
 }
 
 // memoryCheckInstruction checks a standing instruction before it is
-// stored, and tidies its text and its lists.
+// stored, and tidies its text and its lists. It may name confirmed
+// profiles only.
 //
 // keepCameras are camera ids the instruction already had: a camera that
 // was removed stays in a stored instruction and simply never matches,
@@ -764,11 +944,17 @@ func (a *API) memoryCheckInstruction(ctx context.Context, in *store.AIInstructio
 	}
 	in.ProfileIDs, in.CameraIDs = uniqueIDs(in.ProfileIDs), uniqueIDs(in.CameraIDs)
 	for _, id := range in.ProfileIDs {
-		if _, err := a.Store.AIProfiles.Get(ctx, id); err != nil {
+		p, err := a.Store.AIProfiles.Get(ctx, id)
+		if err != nil {
 			if errors.Is(err, store.ErrAIMemoryNotFound) {
 				return memErrf(http.StatusBadRequest, "A person or vehicle the instruction names is not in the assistant's memory.")
 			}
 			return err
+		}
+		// Only a profile the owner confirmed gives anyone standing.
+		if p.Trust != defs.AITrustConfirmed {
+			return memErrf(http.StatusBadRequest,
+				"Confirm %s first: a standing instruction can only name a person or vehicle you have confirmed.", oneLine(p.Name))
 		}
 	}
 	for _, id := range in.CameraIDs {
@@ -787,6 +973,9 @@ func (a *API) memoryCheckInstruction(ctx context.Context, in *store.AIInstructio
 func (a *API) memoryAddInstruction(ctx context.Context, by memoryBy, id string, in memoryInstructionIn) (*store.AIInstruction, error) {
 	if a.Store == nil {
 		return nil, errMemoryUnavailable
+	}
+	if by.onItsOwn() {
+		return nil, errMemoryOnlyAPerson
 	}
 	row := &store.AIInstruction{
 		ID: id, Text: in.Text, Repeat: in.Repeat, ProfileIDs: in.ProfileIDs, CameraIDs: in.CameraIDs,
@@ -818,6 +1007,9 @@ func (a *API) memoryAddInstruction(ctx context.Context, by memoryBy, id string, 
 func (a *API) memoryUpdateInstruction(ctx context.Context, by memoryBy, id string, patch memoryInstructionPatch) (*store.AIInstruction, error) {
 	if a.Store == nil {
 		return nil, errMemoryUnavailable
+	}
+	if by.onItsOwn() {
+		return nil, errMemoryOnlyAPerson
 	}
 	row, err := a.Store.AIInstructions.Get(ctx, id)
 	if err != nil {
@@ -860,6 +1052,9 @@ func (a *API) memoryUpdateInstruction(ctx context.Context, by memoryBy, id strin
 func (a *API) memoryDeleteInstruction(ctx context.Context, by memoryBy, id string) error {
 	if a.Store == nil {
 		return errMemoryUnavailable
+	}
+	if by.onItsOwn() {
+		return errMemoryOnlyAPerson
 	}
 	row, err := a.Store.AIInstructions.Get(ctx, id)
 	if err != nil {
@@ -904,6 +1099,18 @@ func memoryProfileOut(p *store.AIProfile, pictures []*store.AIProfilePicture, na
 		OwnerID: p.OwnerID, OwnerName: names[p.OwnerID], Plate: p.Plate,
 		Pictures:  []defs.AIProfilePicture{},
 		WrittenBy: memoryActorOf(p.WrittenBy), CreatedAt: p.CreatedAt, UpdatedAt: p.UpdatedAt,
+		Trust: p.Trust, SeenCount: p.SeenCount, SeenDays: p.SeenDays, LastSeenCameraID: p.LastSeenCamera,
+	}
+	if out.Trust == "" {
+		out.Trust = defs.AITrustConfirmed
+	}
+	if !p.FirstSeenAt.IsZero() {
+		at := p.FirstSeenAt
+		out.FirstSeenAt = &at
+	}
+	if !p.LastSeenAt.IsZero() {
+		at := p.LastSeenAt
+		out.LastSeenAt = &at
 	}
 	for _, pic := range pictures {
 		if pic.ProfileID != p.ID {

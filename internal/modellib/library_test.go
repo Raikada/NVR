@@ -990,11 +990,13 @@ func TestCloseCancelsARunningInstall(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Close did not return")
 	}
-	require.ErrorContains(t, <-errCh, "shutting down")
+	err := <-errCh
+	require.ErrorContains(t, err, "shutting down")
+	require.ErrorIs(t, err, ErrStopped, "whoever waited can tell a shutdown from a failure")
 	requireNothingLeft(t, l, "c")
 	require.Zero(t, audits.Load(), "a shutdown is not an outcome")
 
-	_, err := l.Install("c", testActor)
+	_, err = l.Install("c", testActor)
 	require.ErrorIs(t, err, errClosed)
 	l.Close() // a second Close is harmless
 }
@@ -1582,4 +1584,19 @@ func TestTwoFilesWithOneNameAreRefused(t *testing.T) {
 	_, err := ensure(t, l, "two")
 	require.ErrorContains(t, err, "twice")
 	requireNothingLeft(t, l, "two")
+}
+
+func TestHostsAreThoseOfTheRealDownloads(t *testing.T) {
+	l := newLib(t, Entry{
+		ID: "h", Name: "H", Version: "1", Source: "https://project.example/page",
+		Files: map[string]File{PlatformAny: {
+			URL: "https://files.one.example/a.bin",
+			With: []File{
+				{URL: "https://files.two.example/b.bin"},
+				{URL: "https://files.one.example/c.bin"},
+			},
+		}},
+	})
+	require.Equal(t, []string{"files.one.example", "files.two.example"}, l.Hosts("h"))
+	require.Empty(t, l.Hosts("no-such"))
 }

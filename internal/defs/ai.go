@@ -88,6 +88,14 @@ type AIChatRequest struct {
 	// SessionID continues a conversation; empty starts one.
 	SessionID string `json:"session_id,omitempty"`
 	Message   string `json:"message"`
+	// Images are pictures sent with the message: JPEG or PNG, base64
+	// in JSON, at most 4, each at most 4 MiB.
+	Images [][]byte `json:"images,omitempty"`
+	// QuestionID, in the inbox only: the message answers this question.
+	QuestionID string `json:"question_id,omitempty"`
+	// Retry asks the last message of the conversation again, in place
+	// of its answer. Message and Images are then left out.
+	Retry bool `json:"retry,omitempty"`
 }
 
 // AIChatEventType names an event of the chat stream.
@@ -109,6 +117,9 @@ const (
 	// AIChatEventCompacted: older parts of the conversation were replaced
 	// by a summary to save space. Message says so in a sentence.
 	AIChatEventCompacted AIChatEventType = "compacted"
+	// AIChatEventApproval: a request for the owner's approval was made
+	// in this turn. Approval holds it.
+	AIChatEventApproval AIChatEventType = "approval"
 )
 
 // AIChatTool is one tool call as the client shows it.
@@ -120,8 +131,13 @@ type AIChatTool struct {
 	// Summary says what the call did, once finished.
 	Summary string `json:"summary,omitempty"`
 	Failed  bool   `json:"failed,omitempty"`
-	// Thumbnails are small JPEGs of pictures the call looked at.
+	// Thumbnails are small JPEGs of pictures the call looked at, on
+	// the live stream.
 	Thumbnails [][]byte `json:"thumbnails,omitempty"`
+	// Pictures are ids of the stored copies of what the call looked
+	// at, when a kept conversation is read back
+	// (GET /v1/ai/conversations/{id}/pictures/{pid}).
+	Pictures []string `json:"pictures,omitempty"`
 }
 
 // AIChatEvent is one event of the chat stream.
@@ -130,6 +146,8 @@ type AIChatEvent struct {
 	SessionID string          `json:"session_id,omitempty"`
 	Text      string          `json:"text,omitempty"`
 	Tool      *AIChatTool     `json:"tool,omitempty"`
+	// Approval is the request, on an approval event.
+	Approval *AIApproval `json:"approval,omitempty"`
 	// Ended says why the answer stopped: answered, steps, refused,
 	// truncated. Set on done.
 	Ended string `json:"ended,omitempty"`

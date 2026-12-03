@@ -852,3 +852,535 @@ func TestEvents_ListByKnownAndPlate(t *testing.T) {
 		}
 	}
 }
+
+// ---- trust, sightings, merging (0043) ----
+
+func mustProfile(t *testing.T, s *Store, p AIProfile) *AIProfile {
+	t.Helper()
+	if p.Kind == "" {
+		p.Kind = "person"
+	}
+	if p.Name == "" {
+		p.Name = p.ID
+	}
+	if err := s.AIProfiles.Insert(context.Background(), &p); err != nil {
+		t.Fatalf("insert profile %s: %v", p.ID, err)
+	}
+	return &p
+}
+
+func mustGetProfile(t *testing.T, s *Store, id string) *AIProfile {
+	t.Helper()
+	p, err := s.AIProfiles.Get(context.Background(), id)
+	if err != nil {
+		t.Fatalf("get profile %s: %v", id, err)
+	}
+	return p
+}
+
+func mustPicture(t *testing.T, s *Store, id, profileID string, sec int) {
+	t.Helper()
+	if err := s.AIProfiles.AddPicture(context.Background(), &AIProfilePicture{
+		ID: id, ProfileID: profileID, Path: profileID + "/" + id + ".jpg", Width: 4, Height: 4, SizeBytes: 9,
+		Source: "event", EventID: "ev-" + id, CreatedAt: memT(sec),
+	}); err != nil {
+		t.Fatalf("add picture %s: %v", id, err)
+	}
+}
+
+// A profile is confirmed unless the caller says it is only suggested;
+// Update changes neither that nor what the assistant counted.
+func TestAIProfiles_Trust(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+
+	byPerson := mustProfile(t, s, AIProfile{ID: "by-person", ConfirmedBy: "u1", ConfirmedAt: memT(5)})
+	if byPerson.Trust != "confirmed" {
+		t.Fatalf("Insert left Trust %q on the struct", byPerson.Trust)
+	}
+	got := mustGetProfile(t, s, "by-person")
+	if got.Trust != "confirmed" || got.ConfirmedBy != "u1" || !got.ConfirmedAt.Equal(memT(5)) || got.SeenCount != 0 ||
+		!got.FirstSeenAt.IsZero() || !got.LastSeenAt.IsZero() {
+		t.Fatalf("a person's profile: %+v", got)
+	}
+	mustProfile(t, s, AIProfile{ID: "by-assistant", Trust: "suggested"})
+	got = mustGetProfile(t, s, "by-assistant")
+	if got.Trust != "suggested" || got.ConfirmedBy != "" || !got.ConfirmedAt.IsZero() {
+		t.Fatalf("the assistant's profile: %+v", got)
+	}
+	if err := s.AIProfiles.Insert(ctx, &AIProfile{ID: "bad", Kind: "person", Name: "bad", Trust: "certain"}); err == nil {
+		t.Fatal("a trust level that does not exist was stored")
+	}
+
+	// List has both, for either kind.
+	mustProfile(t, s, AIProfile{ID: "van", Kind: "vehicle", Trust: "suggested"})
+	if list, err := s.AIProfiles.List(ctx, "person"); err != nil || len(list) != 2 || list[0].ID != "by-assistant" || list[0].Trust != "suggested" || list[1].Trust != "confirmed" {
+		t.Fatalf("people: %+v err %v", list, err)
+	}
+	if list, _ := s.AIProfiles.List(ctx, ""); len(list) != 3 {
+		t.Fatalf("all: %d", len(list))
+	}
+
+	// Update writes the words only.
+	if _, err := s.AIProfiles.Seen(ctx, "by-assistant", memT(10), "2026-12-03", "cam-1"); err != nil {
+		t.Fatal(err)
+	}
+	change := mustGetProfile(t, s, "by-assistant")
+	change.Name, change.Description = "Sam the gardener", "green jacket"
+	change.Trust, change.SeenCount, change.SeenDays, change.LastSeenDay, change.LastSeenCamera = "confirmed", 99, 98, "1999-01-01", "elsewhere"
+	change.FirstSeenAt, change.LastSeenAt, change.ConfirmedAt, change.ConfirmedBy = memT(1), memT(2), memT(3), "u9"
+	if err := s.AIProfiles.Update(ctx, change); err != nil {
+		t.Fatal(err)
+	}
+	got = mustGetProfile(t, s, "by-assistant")
+	if got.Name != "Sam the gardener" || got.Description != "green jacket" {
+		t.Fatalf("Update did not write the words: %+v", got)
+	}
+	if got.Trust != "suggested" || got.SeenCount != 1 || got.SeenDays != 1 || got.LastSeenDay != "2026-12-03" ||
+		got.LastSeenCamera != "cam-1" || !got.FirstSeenAt.Equal(memT(10)) || !got.LastSeenAt.Equal(memT(10)) ||
+		!got.ConfirmedAt.IsZero() || got.ConfirmedBy != "" {
+		t.Fatalf("Update wrote trust or the seen columns: %+v", got)
+	}
+}
+
+// Sightings are counted one by one, days once each.
+func TestAIProfiles_Seen(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	p := mustProfile(t, s, AIProfile{ID: "p", Trust: "suggested"})
+	updated := mustGetProfile(t, s, "p").UpdatedAt
+	day1 := time.Date(2026, 12, 1, 23, 50, 0, 0, time.UTC)
+
+	for i, c := range []struct {
+		at          time.Time
+		day, camera string
+		count, days int
+	}{
+		{day1, "2026-12-01", "gate", 1, 1},
+		{day1.Add(time.Minute), "2026-12-01", "porch", 2, 1},
+		// Twenty minutes later it is the next day in the recorder's zone.
+		{day1.Add(20 * time.Minute), "2026-12-02", "porch", 3, 2},
+		{day1.Add(30 * time.Minute), "2026-12-02", "gate", 4, 2},
+		{day1.Add(49 * time.Hour), "2026-12-04", "gate", 5, 3},
+	} {
+		got, err := s.AIProfiles.Seen(ctx, p.ID, c.at, c.day, c.camera)
+		if err != nil {
+			t.Fatalf("sighting %d: %v", i, err)
+		}
+		if got.SeenCount != c.count || got.SeenDays != c.days || !got.FirstSeenAt.Equal(day1) || !got.LastSeenAt.Equal(c.at) ||
+			got.LastSeenDay != c.day || got.LastSeenCamera != c.camera {
+			t.Fatalf("sighting %d: %+v", i, got)
+		}
+		stored := mustGetProfile(t, s, p.ID)
+		if stored.SeenCount != got.SeenCount || stored.SeenDays != got.SeenDays || !stored.LastSeenAt.Equal(got.LastSeenAt) {
+			t.Fatalf("sighting %d: returned %+v, stored %+v", i, got, stored)
+		}
+	}
+	// A sighting from before the first one moves first_seen_at back.
+	got, err := s.AIProfiles.Seen(ctx, p.ID, day1.Add(-time.Hour), "2026-12-01", "gate")
+	if err != nil || !got.FirstSeenAt.Equal(day1.Add(-time.Hour)) || got.SeenCount != 6 {
+		t.Fatalf("an earlier sighting: %+v err %v", got, err)
+	}
+	if got.Trust != "suggested" || !got.UpdatedAt.Equal(updated) {
+		t.Fatalf("a sighting changed trust or updated_at: %+v", got)
+	}
+	if _, err := s.AIProfiles.Seen(ctx, "nope", day1, "2026-12-01", "gate"); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("a missing profile: %v", err)
+	}
+}
+
+func TestAIProfiles_Confirm(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	mustProfile(t, s, AIProfile{ID: "p", Trust: "suggested"})
+	mustProfile(t, s, AIProfile{ID: "other", Trust: "suggested"})
+	at := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+	if ok, err := s.AIProfiles.Confirm(ctx, "p", "u1", at); err != nil || !ok {
+		t.Fatalf("confirm: ok %v err %v", ok, err)
+	}
+	got := mustGetProfile(t, s, "p")
+	if got.Trust != "confirmed" || got.ConfirmedBy != "u1" || !got.ConfirmedAt.Equal(at) || !got.UpdatedAt.Equal(at) {
+		t.Fatalf("confirmed: %+v", got)
+	}
+	// Once: the second person's name does not replace the first's.
+	if ok, err := s.AIProfiles.Confirm(ctx, "p", "u2", at.Add(time.Hour)); err != nil || ok {
+		t.Fatalf("confirm twice: ok %v err %v", ok, err)
+	}
+	if got := mustGetProfile(t, s, "p"); got.ConfirmedBy != "u1" || !got.ConfirmedAt.Equal(at) {
+		t.Fatalf("after the second confirm: %+v", got)
+	}
+	if got := mustGetProfile(t, s, "other"); got.Trust != "suggested" {
+		t.Fatalf("another profile was confirmed: %+v", got)
+	}
+	if ok, err := s.AIProfiles.Confirm(ctx, "nope", "u1", at); !errors.Is(err, ErrAIMemoryNotFound) || ok {
+		t.Fatalf("a missing profile: ok %v err %v", ok, err)
+	}
+}
+
+func TestAIProfiles_MovePicture(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	mustProfile(t, s, AIProfile{ID: "from", Trust: "suggested"})
+	mustProfile(t, s, AIProfile{ID: "to"})
+	if err := s.AIProfiles.AddPicture(ctx, &AIProfilePicture{
+		ID: "pic", ProfileID: "from", Path: "from/pic.jpg", Width: 4, Height: 4, SizeBytes: 9, Source: "event", EventID: "ev-1",
+		FaceState: "ok", FaceModel: "m", Embedding: unit(128, 3),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustPicture(t, s, "stays", "from", 1)
+
+	if err := s.AIProfiles.MovePicture(ctx, "pic", "to", "to/pic.jpg"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.AIProfiles.GetPicture(ctx, "pic")
+	if err != nil || got.ProfileID != "to" || got.Path != "to/pic.jpg" || got.EventID != "ev-1" || got.FaceState != "ok" || len(got.Embedding) != 128 {
+		t.Fatalf("moved: %+v err %v", got, err)
+	}
+	if list, _ := s.AIProfiles.Pictures(ctx, "from"); len(list) != 1 || list[0].ID != "stays" {
+		t.Fatalf("left behind: %+v", list)
+	}
+	if list, _ := s.AIProfiles.Pictures(ctx, "to"); len(list) != 1 || list[0].ID != "pic" {
+		t.Fatalf("arrived: %+v", list)
+	}
+	// Its face now counts for the profile it went to.
+	faces, _ := s.AIProfiles.FaceEmbeddings(ctx, "m")
+	if len(faces) != 1 || faces[0].ProfileID != "to" || faces[0].Trust != "confirmed" {
+		t.Fatalf("faces: %+v", faces)
+	}
+	if err := s.AIProfiles.MovePicture(ctx, "pic", "nope", "nope/pic.jpg"); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("to a missing profile: %v", err)
+	}
+	if err := s.AIProfiles.MovePicture(ctx, "nope", "to", "to/nope.jpg"); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("a missing picture: %v", err)
+	}
+	if got, _ := s.AIProfiles.GetPicture(ctx, "pic"); got.ProfileID != "to" || got.Path != "to/pic.jpg" {
+		t.Fatalf("a refused move changed the picture: %+v", got)
+	}
+}
+
+// Two profiles turn out to be one person: everything of the other ends
+// up with the one that is kept, and the other is gone.
+func TestAIProfiles_Merge(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	day := func(d, h int) time.Time { return time.Date(2026, 12, d, h, 0, 0, 0, time.UTC) }
+
+	mustProfile(t, s, AIProfile{ID: "keep", Name: "Sam", Description: "the gardener", Trust: "confirmed", ConfirmedBy: "u1"})
+	mustProfile(t, s, AIProfile{ID: "other", Name: "Man in a green jacket", Trust: "suggested"})
+	mustProfile(t, s, AIProfile{ID: "bystander", Trust: "suggested"})
+	// keep: 2 sightings on 1 day. other: 3 sightings on 3 days, one earlier and one later than keep's.
+	for _, c := range []struct {
+		id     string
+		at     time.Time
+		d, cam string
+	}{
+		{"keep", day(2, 9), "2026-12-02", "gate"}, {"keep", day(2, 10), "2026-12-02", "gate"},
+		{"other", day(1, 8), "2026-12-01", "porch"}, {"other", day(2, 8), "2026-12-02", "porch"}, {"other", day(3, 8), "2026-12-03", "yard"},
+		{"bystander", day(3, 9), "2026-12-03", "gate"},
+	} {
+		if _, err := s.AIProfiles.Seen(ctx, c.id, c.at, c.d, c.cam); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustPicture(t, s, "keep-pic", "keep", 1)
+	mustPicture(t, s, "move-1", "other", 2)
+	mustPicture(t, s, "move-2", "other", 3)
+	mustPicture(t, s, "drop-b", "other", 5)
+	mustPicture(t, s, "drop-a", "other", 4)
+	mustPicture(t, s, "bystander-pic", "bystander", 6)
+	// Vehicles: one of other, one of keep already, one of somebody else.
+	mustProfile(t, s, AIProfile{ID: "van", Kind: "vehicle", OwnerID: "other"})
+	mustProfile(t, s, AIProfile{ID: "car", Kind: "vehicle", OwnerID: "keep"})
+	mustProfile(t, s, AIProfile{ID: "bike", Kind: "vehicle", OwnerID: "bystander"})
+	// Instructions: naming other, naming both, naming neither.
+	for _, in := range []*AIInstruction{
+		{ID: "names-other", Text: "t", Repeat: "daily", ProfileIDs: []string{"bystander", "other"}, CameraIDs: []string{"gate"}},
+		{ID: "names-both", Text: "t", Repeat: "daily", ProfileIDs: []string{"other", "keep", "van"}},
+		{ID: "names-neither", Text: "t", Repeat: "daily", ProfileIDs: []string{"bystander"}},
+		{ID: "names-nobody", Text: "t", Repeat: "daily"},
+	} {
+		if err := s.AIInstructions.Insert(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	untouched, _ := s.AIInstructions.Get(ctx, "names-neither")
+
+	removed, err := s.AIProfiles.Merge(ctx, "keep", "other", map[string]string{"move-1": "keep/move-1.jpg", "move-2": "keep/move-2.jpg"})
+	if err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	if len(removed) != 2 || removed[0] != "other/drop-a.jpg" || removed[1] != "other/drop-b.jpg" {
+		t.Fatalf("removed paths: %v", removed)
+	}
+	// other is gone.
+	if _, err := s.AIProfiles.Get(ctx, "other"); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("other after the merge: %v", err)
+	}
+	// Pictures.
+	pics, _ := s.AIProfiles.Pictures(ctx, "keep")
+	if len(pics) != 3 || pics[0].ID != "keep-pic" || pics[1].ID != "move-1" || pics[1].Path != "keep/move-1.jpg" ||
+		pics[2].ID != "move-2" || pics[2].Path != "keep/move-2.jpg" || pics[1].EventID != "ev-move-1" {
+		t.Fatalf("keep's pictures: %+v", pics)
+	}
+	for _, id := range []string{"drop-a", "drop-b"} {
+		if _, err := s.AIProfiles.GetPicture(ctx, id); !errors.Is(err, ErrAIMemoryNotFound) {
+			t.Fatalf("%s after the merge: %v", id, err)
+		}
+	}
+	if all, _ := s.AIProfiles.AllPictures(ctx); len(all) != 4 {
+		t.Fatalf("%d pictures in all, want 4", len(all))
+	}
+	// Numbers: counts summed, days the larger, first the earlier, last the later with its day and camera.
+	keep := mustGetProfile(t, s, "keep")
+	if keep.SeenCount != 5 || keep.SeenDays != 3 || !keep.FirstSeenAt.Equal(day(1, 8)) || !keep.LastSeenAt.Equal(day(3, 8)) ||
+		keep.LastSeenDay != "2026-12-03" || keep.LastSeenCamera != "yard" {
+		t.Fatalf("keep's numbers: %+v", keep)
+	}
+	if keep.Name != "Sam" || keep.Description != "the gardener" || keep.Trust != "confirmed" || keep.ConfirmedBy != "u1" {
+		t.Fatalf("keep's own words changed: %+v", keep)
+	}
+	// Vehicles.
+	for id, owner := range map[string]string{"van": "keep", "car": "keep", "bike": "bystander"} {
+		if got := mustGetProfile(t, s, id); got.OwnerID != owner {
+			t.Fatalf("%s belongs to %q, want %q", id, got.OwnerID, owner)
+		}
+	}
+	// Instructions: other became keep, and keep is named once.
+	for id, want := range map[string]string{
+		"names-other": "bystander keep", "names-both": "keep van", "names-neither": "bystander", "names-nobody": "",
+	} {
+		in, err := s.AIInstructions.Get(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(in.ProfileIDs, " "); got != want {
+			t.Fatalf("%s names %q, want %q", id, got, want)
+		}
+	}
+	if in, _ := s.AIInstructions.Get(ctx, "names-other"); len(in.CameraIDs) != 1 || in.CameraIDs[0] != "gate" || in.Text != "t" {
+		t.Fatalf("an instruction lost something: %+v", in)
+	}
+	if in, _ := s.AIInstructions.Get(ctx, "names-neither"); !in.UpdatedAt.Equal(untouched.UpdatedAt) {
+		t.Fatalf("an instruction that names neither was written")
+	}
+	// The bystander is as it was.
+	by := mustGetProfile(t, s, "bystander")
+	if by.SeenCount != 1 || by.Trust != "suggested" {
+		t.Fatalf("the bystander changed: %+v", by)
+	}
+	if pics, _ := s.AIProfiles.Pictures(ctx, "bystander"); len(pics) != 1 {
+		t.Fatalf("the bystander has %d pictures", len(pics))
+	}
+}
+
+// What Merge refuses, it refuses without changing anything.
+func TestAIProfiles_MergeRefusals(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	mustProfile(t, s, AIProfile{ID: "keep"})
+	mustProfile(t, s, AIProfile{ID: "other", Trust: "suggested"})
+	mustProfile(t, s, AIProfile{ID: "van", Kind: "vehicle"})
+	mustPicture(t, s, "others-pic", "other", 1)
+	mustPicture(t, s, "keeps-pic", "keep", 2)
+	if _, err := s.AIProfiles.Seen(ctx, "other", memT(5), "2026-12-01", "gate"); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, c := range map[string]struct {
+		keep, other string
+		moved       map[string]string
+		want        error
+	}{
+		"no such keep":             {"nope", "other", nil, ErrAIMemoryNotFound},
+		"no such other":            {"keep", "nope", nil, ErrAIMemoryNotFound},
+		"itself":                   {"keep", "keep", nil, ErrAIProfileMerge},
+		"a person and a vehicle":   {"keep", "van", nil, ErrAIProfileMerge},
+		"a picture that is keep's": {"keep", "other", map[string]string{"others-pic": "keep/a.jpg", "keeps-pic": "keep/b.jpg"}, ErrAIMemoryNotFound},
+		"a picture nobody has":     {"keep", "other", map[string]string{"nope": "keep/a.jpg"}, ErrAIMemoryNotFound},
+	} {
+		removed, err := s.AIProfiles.Merge(ctx, c.keep, c.other, c.moved)
+		if !errors.Is(err, c.want) || removed != nil {
+			t.Fatalf("%s: removed %v err %v, want %v", name, removed, err, c.want)
+		}
+		if got := mustGetProfile(t, s, "other"); got.SeenCount != 1 {
+			t.Fatalf("%s: other changed: %+v", name, got)
+		}
+		if got := mustGetProfile(t, s, "keep"); got.SeenCount != 0 {
+			t.Fatalf("%s: keep changed: %+v", name, got)
+		}
+		if pic, err := s.AIProfiles.GetPicture(ctx, "others-pic"); err != nil || pic.ProfileID != "other" || pic.Path != "other/others-pic.jpg" {
+			t.Fatalf("%s: other's picture: %+v err %v", name, pic, err)
+		}
+	}
+
+	// A profile that was never seen, folded into one that was never seen.
+	removed, err := s.AIProfiles.Merge(ctx, "keep", "other", nil)
+	if err != nil || len(removed) != 1 || removed[0] != "other/others-pic.jpg" {
+		t.Fatalf("merge without moving a picture: %v err %v", removed, err)
+	}
+	keep := mustGetProfile(t, s, "keep")
+	if keep.SeenCount != 1 || keep.SeenDays != 1 || !keep.FirstSeenAt.Equal(memT(5)) || keep.LastSeenCamera != "gate" {
+		t.Fatalf("keep took other's numbers: %+v", keep)
+	}
+	mustProfile(t, s, AIProfile{ID: "empty", Trust: "suggested"})
+	if removed, err := s.AIProfiles.Merge(ctx, "keep", "empty", map[string]string{}); err != nil || removed == nil || len(removed) != 0 {
+		t.Fatalf("merging an empty profile: %v err %v", removed, err)
+	}
+	if got := mustGetProfile(t, s, "keep"); got.SeenCount != 1 || !got.FirstSeenAt.Equal(memT(5)) || got.LastSeenDay != "2026-12-01" {
+		t.Fatalf("an empty profile changed keep's numbers: %+v", got)
+	}
+}
+
+func TestAIProfiles_SuggestedSeenBefore(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	ago := func(days int) time.Time { return t0.Add(-time.Duration(days) * 24 * time.Hour) }
+
+	mustProfile(t, s, AIProfile{ID: "seen-long-ago", Trust: "suggested", CreatedAt: ago(100)})
+	mustProfile(t, s, AIProfile{ID: "seen-lately", Trust: "suggested", CreatedAt: ago(100)})
+	mustProfile(t, s, AIProfile{ID: "never-seen-old", Trust: "suggested", CreatedAt: ago(40)})
+	mustProfile(t, s, AIProfile{ID: "never-seen-new", Trust: "suggested", CreatedAt: ago(1)})
+	mustProfile(t, s, AIProfile{ID: "confirmed-long-ago", CreatedAt: ago(100)})
+	mustProfile(t, s, AIProfile{ID: "old-van", Kind: "vehicle", Trust: "suggested", CreatedAt: ago(30)})
+	for id, days := range map[string]int{"seen-long-ago": 50, "seen-lately": 2, "confirmed-long-ago": 90} {
+		if _, err := s.AIProfiles.Seen(ctx, id, ago(days), "d", "cam"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ids := func(list []*AIProfile) string {
+		out := ""
+		for _, p := range list {
+			out += p.ID + " "
+		}
+		return out
+	}
+	got, err := s.AIProfiles.SuggestedSeenBefore(ctx, ago(14))
+	if err != nil || ids(got) != "seen-long-ago never-seen-old old-van " {
+		t.Fatalf("before 14 days ago: %s err %v", ids(got), err)
+	}
+	// Before is strict.
+	if got, _ := s.AIProfiles.SuggestedSeenBefore(ctx, ago(50)); ids(got) != "" || got == nil {
+		t.Fatalf("before the oldest sighting: %s", ids(got))
+	}
+	if got, _ := s.AIProfiles.SuggestedSeenBefore(ctx, t0); ids(got) != "seen-long-ago never-seen-old old-van seen-lately never-seen-new " {
+		t.Fatalf("before now: %s", ids(got))
+	}
+}
+
+// Every enrolled face comes back with its profile's trust, and follows it.
+func TestAIProfiles_FaceEmbeddingsCarryTrust(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	mustProfile(t, s, AIProfile{ID: "p-ann", Name: "Ann"})
+	mustProfile(t, s, AIProfile{ID: "p-stranger", Name: "Stranger 1", Trust: "suggested"})
+	for i, c := range []struct{ id, profile string }{{"ann-1", "p-ann"}, {"stranger-1", "p-stranger"}, {"stranger-2", "p-stranger"}} {
+		if err := s.AIProfiles.AddPicture(ctx, &AIProfilePicture{
+			ID: c.id, ProfileID: c.profile, Path: c.profile + "/" + c.id + ".jpg", Source: "event",
+			FaceState: "ok", FaceModel: "m", Embedding: unit(128, i), CreatedAt: memT(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	trusts := func() string {
+		faces, err := s.AIProfiles.FaceEmbeddings(ctx, "m")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := ""
+		for _, f := range faces {
+			if len(f.Embedding) != 128 {
+				t.Fatalf("embedding of %s has %d values", f.PictureID, len(f.Embedding))
+			}
+			out += f.PictureID + ":" + f.Trust + " "
+		}
+		return out
+	}
+	if got := trusts(); got != "ann-1:confirmed stranger-1:suggested stranger-2:suggested " {
+		t.Fatalf("faces: %s", got)
+	}
+	if ok, err := s.AIProfiles.Confirm(ctx, "p-stranger", "u1", time.Now()); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if got := trusts(); got != "ann-1:confirmed stranger-1:confirmed stranger-2:confirmed " {
+		t.Fatalf("faces after the confirm: %s", got)
+	}
+}
+
+// The writes the assistant makes on its own check the trust as they
+// write: a profile confirmed after it was read takes none of them.
+func TestAIProfiles_SuggestedOnlyWrites(t *testing.T) {
+	s := mustOpenStore(t)
+	ctx := context.Background()
+	mustProfile(t, s, AIProfile{ID: "a", Trust: "suggested"})
+	mustProfile(t, s, AIProfile{ID: "b", Trust: "suggested"})
+	mustProfile(t, s, AIProfile{ID: "c", Trust: "suggested"})
+	mustPicture(t, s, "b-pic", "b", 1)
+
+	// While suggested, all three work.
+	stale := mustGetProfile(t, s, "a")
+	stale.Notes = "walks a dog"
+	if err := s.AIProfiles.UpdateSuggested(ctx, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AIProfiles.AddPictureToSuggested(ctx, &AIProfilePicture{ID: "a-pic", ProfileID: "a", Path: "a/a-pic.jpg", FaceState: "no_face", Source: "event"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AIProfiles.MergeSuggested(ctx, "a", "c", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := mustGetProfile(t, s, "a"); got.Notes != "walks a dog" {
+		t.Fatalf("notes %q", got.Notes)
+	}
+
+	// A person confirms a; the assistant still holds the profile it read before.
+	if ok, err := s.AIProfiles.Confirm(ctx, "a", "ethan", memT(9)); err != nil || !ok {
+		t.Fatalf("confirm: %v %v", ok, err)
+	}
+	stale.Notes = "changed behind the owner's back"
+	if err := s.AIProfiles.UpdateSuggested(ctx, stale); !errors.Is(err, ErrAIProfileNotSuggested) {
+		t.Fatalf("update: %v", err)
+	}
+	if err := s.AIProfiles.AddPictureToSuggested(ctx, &AIProfilePicture{ID: "late", ProfileID: "a", Path: "a/late.jpg", FaceState: "no_face", Source: "event"}); !errors.Is(err, ErrAIProfileNotSuggested) {
+		t.Fatalf("add picture: %v", err)
+	}
+	// Neither as the one kept nor as the one folded away.
+	if _, err := s.AIProfiles.MergeSuggested(ctx, "a", "b", map[string]string{"b-pic": "a/b-pic.jpg"}); !errors.Is(err, ErrAIProfileNotSuggested) {
+		t.Fatalf("merge into confirmed: %v", err)
+	}
+	if _, err := s.AIProfiles.MergeSuggested(ctx, "b", "a", nil); !errors.Is(err, ErrAIProfileNotSuggested) {
+		t.Fatalf("merge confirmed away: %v", err)
+	}
+	if got := mustGetProfile(t, s, "a"); got.Notes != "walks a dog" || got.Trust != "confirmed" {
+		t.Fatalf("a changed: %+v", got)
+	}
+	mustGetProfile(t, s, "b")
+	pics, err := s.AIProfiles.Pictures(ctx, "a")
+	if err != nil || len(pics) != 1 || pics[0].ID != "a-pic" {
+		t.Fatalf("a's pictures: %+v err %v", pics, err)
+	}
+	if pic, err := s.AIProfiles.GetPicture(ctx, "b-pic"); err != nil || pic.ProfileID != "b" {
+		t.Fatalf("b's picture: %+v err %v", pic, err)
+	}
+
+	// A profile that is not there is still "not found".
+	if err := s.AIProfiles.UpdateSuggested(ctx, &AIProfile{ID: "nope", Name: "x"}); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("update missing: %v", err)
+	}
+	if err := s.AIProfiles.AddPictureToSuggested(ctx, &AIProfilePicture{ProfileID: "nope", Path: "nope/x.jpg", Source: "event", FaceState: "no_face"}); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("add picture missing: %v", err)
+	}
+	if _, err := s.AIProfiles.MergeSuggested(ctx, "b", "nope", nil); !errors.Is(err, ErrAIMemoryNotFound) {
+		t.Fatalf("merge missing: %v", err)
+	}
+
+	// A person's writes are as before.
+	if err := s.AIProfiles.AddPicture(ctx, &AIProfilePicture{ID: "owners", ProfileID: "a", Path: "a/owners.jpg", FaceState: "no_face", Source: "event"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AIProfiles.Merge(ctx, "a", "b", nil); err != nil {
+		t.Fatal(err)
+	}
+}

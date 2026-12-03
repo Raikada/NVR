@@ -11,9 +11,11 @@
 // spoken conversation at a camera is ended whatever state it was left
 // in: nothing is run for it and nothing more is said.
 //
-// A sweep keeps the journal small afterwards: it is working state, not
-// a record. The record is the audit log, the case and its saved
-// conversation.
+// A sweep keeps the journal small afterwards. For every kind but two
+// it is working state, not a record: the record is the audit log, the
+// case and its saved conversation. A plain chat and the inbox are kept
+// until the owner deletes them; the sweep only closes them for the
+// provider when they have been quiet.
 package api //nolint:revive
 
 import (
@@ -53,6 +55,10 @@ func aiToolNamed(name string) *aiTool {
 			return &caseChatTools[i]
 		}
 	}
+	// The one tool only the assistant's own work has.
+	if name == askOwnerTool.def.Name {
+		return &askOwnerTool
+	}
 	return nil
 }
 
@@ -65,10 +71,12 @@ func (a *API) aiToolboxOf(c *store.AIConversation) *aiToolbox {
 	}
 	tools := caseChatTools
 	switch c.Kind {
-	case store.AIConvChat:
+	case store.AIConvChat, store.AIConvInbox:
 		tools = aiTools
+	case store.AIConvInvestigation:
+		tools = autoInvestigationTools
 	case store.AIConvGuard:
-		tools = guardTools
+		tools = smartGuardTools
 	case store.AIConvVoice:
 		// A spoken conversation is never settled through its tools
 		// (aiRecover ends it before that), so it is given none.
@@ -150,9 +158,18 @@ func (a *API) aiRecover(ctx context.Context) error {
 			if err := a.aiSettleLeftover(ctx, c, aiCloseRestart); err != nil {
 				return err
 			}
+			if aiKept(c.Kind) {
+				// It stays, interrupted or idle; the session the last
+				// run had open with the provider is over.
+				a.aiEndStored(ctx, c, aiCloseRestart)
+			}
 			continue
 		}
 		switch c.Kind {
+		case store.AIConvChat, store.AIConvInbox:
+			// Kept. The session the last run had open is over; the
+			// next message opens another.
+			a.aiEndStored(ctx, c, aiCloseRestart)
 		case store.AIConvCaseChat:
 			// This covers a stop between closing a failed turn and
 			// saving it.
@@ -170,6 +187,9 @@ func (a *API) aiRecover(ctx context.Context) error {
 			a.aiEndStored(ctx, c, aiCloseRestart)
 		}
 	}
+	// A request the owner approved is carried out, also when the
+	// recorder stopped in the middle of it.
+	a.approvalsResume(ctx)
 	return nil
 }
 
@@ -198,7 +218,7 @@ func (a *API) aiSettleLeftover(ctx context.Context, c *store.AIConversation, why
 		return nil
 	}
 	switch c.Kind {
-	case store.AIConvChat:
+	case store.AIConvChat, store.AIConvInbox:
 		// Cut mid-turn: the person's next message continues it. The
 		// model had finished: nothing was left to do.
 		if c.TurnEnded != "" {
@@ -358,6 +378,21 @@ func (a *API) aiSweep(ctx context.Context, now time.Time) {
 		}
 		quiet := now.Sub(c.UpdatedAt)
 		switch {
+		case aiKept(c.Kind):
+			// Kept until the owner deletes it; the backstop is not for
+			// it. One a turn left running is settled and stays; one
+			// that is open with the provider and quiet is closed for
+			// the provider; one that is closed is left alone.
+			switch {
+			case c.State == store.AIConvRunning:
+				if quiet > aiStuckAfter {
+					if err := a.aiSettleLeftover(ctx, c, aiCloseStuck); err != nil && ctx.Err() == nil {
+						a.Log(logger.Warn, "assistant: a stuck conversation could not be settled (%s): %v", c.ID, err)
+					}
+				}
+			case c.Live && quiet > aiSessionIdle:
+				a.aiEndAnywhere(ctx, c, "idle")
+			}
 		case quiet > aiJournalBackstop:
 			a.aiEndAnywhere(ctx, c, "abandoned")
 		case c.Kind == store.AIConvVoice:
@@ -375,7 +410,7 @@ func (a *API) aiSweep(ctx context.Context, now time.Time) {
 					a.Log(logger.Warn, "assistant: a stuck conversation could not be settled (%s): %v", c.ID, err)
 				}
 			}
-		case c.Kind == store.AIConvChat || c.Kind == store.AIConvCaseChat:
+		case c.Kind == store.AIConvCaseChat:
 			if quiet > aiSessionIdle {
 				a.aiEndAnywhere(ctx, c, "idle")
 			}
@@ -391,6 +426,9 @@ func (a *API) aiSweep(ctx context.Context, now time.Time) {
 			}
 		}
 	}
+	// Questions about things that are gone, questions nobody answered
+	// and requests nobody decided are closed (ai_inbox.go).
+	a.inboxSweep(ctx, now)
 }
 
 // aiEndConnectionStored ends every stored conversation of a connection

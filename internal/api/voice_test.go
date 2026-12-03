@@ -317,6 +317,59 @@ func TestVoiceKnownAndStranger(t *testing.T) {
 	}
 }
 
+// A face that is only like a profile the assistant made itself makes
+// nobody known: the visitor is a stranger, and nothing of the memory
+// reaches the provider.
+func TestVoiceASuggestedProfileIsAStranger(t *testing.T) {
+	env := newVoiceEnv(t)
+	a := env.api
+	ctx := context.Background()
+	courier := &store.AIProfile{Kind: defs.AIMemoryPerson, Name: "Courier in a yellow vest", Description: "carries parcels", Trust: defs.AITrustSuggested}
+	require.NoError(t, a.Store.AIProfiles.Insert(ctx, courier))
+	require.NoError(t, a.Store.AIProfiles.AddPicture(ctx, &store.AIProfilePicture{
+		ProfileID: courier.ID, Path: courier.ID + "/face.jpg", Width: 64, Height: 64, SizeBytes: 1, Source: memoryPictureEvent,
+		FaceState: defs.AIPictureFaceOK, FaceModel: fakeFaceModel, Embedding: []float32{1, 0, 0, 0},
+	}))
+	env.talk.script = func(ask voiceAsk) voiceAnswer {
+		if ask.n == 1 && ask.step == 0 {
+			return voiceCalls(voiceCall("t1", "recall", map[string]any{"query": "courier"}))
+		}
+		return voiceText("Hello.")
+	}
+	env.faces.finds([]FoundFace{{Box: [4]float64{0.4, 0.2, 0.1, 0.2}, Score: 0.95, Embedding: []float32{1, 0, 0, 0}}})
+	ev := env.press(t, env.door)
+	a.watchFaces(ctx, ev)
+	all, err := a.matchFacesAll(ctx, []FoundFace{{Embedding: []float32{1, 0, 0, 0}}})
+	require.NoError(t, err)
+	require.True(t, all[0].Sure, "the face is the suggested profile's for sure")
+	if seen := env.stored(t, ev.ID); seen.Recognised != nil {
+		for _, f := range seen.Recognised.Faces {
+			require.Equal(t, defs.FaceMatchUnknown, f.Match)
+			require.Empty(t, f.ProfileID)
+			require.Empty(t, f.Name)
+		}
+	}
+
+	require.True(t, a.voiceDoorbell(ctx, &ev))
+	env.says(t, env.door, "parcel for you")
+	env.listening(t, env.door)
+	env.elapse(voiceSilenceEnds)
+	env.over(t, env.door, ev.ID)
+
+	asks := env.talk.seen()
+	require.Equal(t, 3, len(asks), "requests to the provider")
+	for _, ask := range asks {
+		require.Equal(t, []string{"look_live", "tell_owner", "instruction_done"}, toolNames(ask.cfg.Tools))
+	}
+	require.Contains(t, asks[0].text, "Nobody at the door was recognised. Treat them as a stranger.\n")
+	require.True(t, asks[2].results[0].IsError)
+	require.Equal(t, "There is no tool named recall.", asks[2].results[0].Text)
+	text := env.talk.everything()
+	for _, private := range []string{"Courier", "yellow vest", "carries parcels", courier.ID, aiMemoryBlockHead, "noticed yourself"} {
+		require.NotContains(t, text, private)
+	}
+}
+
 func TestVoiceSplitter(t *testing.T) {
 	for name, c := range map[string]struct {
 		deltas []string

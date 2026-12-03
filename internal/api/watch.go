@@ -6,6 +6,7 @@
 // that notices them:
 //
 //	bus -> watchEvent -> faces     (a person or doorbell event; local, no provider)
+//	                  -> people    (the same events; who it looks like, one call to the assistant's model)
 //	                  -> vehicles  (a vehicle event; one call to the assistant's model)
 //	                  -> standing instructions
 //
@@ -14,9 +15,15 @@
 // never makes a second event. After each one the standing instructions
 // that name a person or a vehicle are looked at (watch_instructions.go).
 //
+// The looks at people and vehicles also keep the assistant's own
+// profiles: someone or something it keeps seeing gets a suggested
+// profile, which gives nobody any standing until the owner confirms it
+// (watch_people.go).
+//
 // Nothing here is a setting. Face recognition runs when the face model
-// is installed and a face is on file; vehicle looks and standing
-// instructions run when the assistant is on and has a model.
+// is installed and a face is on file; the looks at people and vehicles
+// and standing instructions run when the assistant is on and has a
+// model.
 package api //nolint:revive
 
 import (
@@ -93,6 +100,10 @@ type watchLooks struct {
 	sure    bool
 	best    float64
 	touched time.Time
+	// all is who the faces of the best look are most like, whatever the
+	// trust of the profile: the look at the person reads it. It is never
+	// written on the event.
+	all []faceMatch
 }
 
 func (l *watchLooks) firstOver() { l.firstOnce.Do(func() { close(l.first) }) }
@@ -146,6 +157,11 @@ type watchState struct {
 
 	vehicles    watchQueue
 	vehicleBusy bool
+	// people are the looks at a person that wait; personLooked is when
+	// each event had its look, so that an event gets one.
+	people       watchQueue
+	personBusy   bool
+	personLooked map[string]time.Time
 
 	// turn is held while a standing instruction's turn runs: one at a
 	// time for the whole recorder.
@@ -173,6 +189,7 @@ func (a *API) watch() *watchState {
 			looks: map[string]*watchLooks{}, cameras: map[string]*sync.Mutex{},
 			slots:  make(chan struct{}, watchFacesAtOnce),
 			rested: map[string]time.Time{}, turns: map[string]*watchTurns{},
+			personLooked: map[string]time.Time{},
 		}
 		watchStates[a] = w
 	}
@@ -288,6 +305,9 @@ func (a *API) watchEvent(ctx context.Context, ev events.Event) {
 			defer w.work.Done()
 			a.watchFaces(ctx, ev)
 		}()
+		if first {
+			a.watchQueuePerson(ctx, ev)
+		}
 	case elevate.TypeVehicle:
 		if first {
 			a.watchQueueVehicle(ctx, ev)

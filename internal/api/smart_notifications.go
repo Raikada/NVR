@@ -241,6 +241,10 @@ type smartRun struct {
 	debounce *elevate.Debouncer
 }
 
+// smartGuardSystem is the system prompt of the guard turn: the guard's
+// prompt, and the one sentence on asking the owner. Fixed text.
+const smartGuardSystem = smartGuardPrompt + "\n\n" + "One more tool, ask_owner, puts a question in the owner's inbox for them to read later. " + aiAskOwnerSentence + " Nobody answers during this turn."
+
 func newSmartWorker(a *API) *smartWorker {
 	return &smartWorker{
 		api:          a,
@@ -249,7 +253,7 @@ func newSmartWorker(a *API) *smartWorker {
 		minRemaining: smartMinRemaining,
 		answerMargin: smartAnswerMargin,
 		guardTimeout: smartGuardTurnTimeout,
-		tools:        func() []aiTool { return guardTools },
+		tools:        func() []aiTool { return smartGuardTools },
 	}
 }
 
@@ -899,7 +903,7 @@ func (w *smartWorker) guardTurn(
 	model, effort := aiModelFor(aiPurposeNotification, assistant)
 	_, err := w.api.runAITask(r.ctx, aiTaskSpec{
 		Task: aiTaskNotifications, ConnectionID: assistant.ConnectionID, Model: model, Effort: effort,
-		System: smartGuardPrompt, Brief: smartGuardBrief(in.Event, e.Event.CameraID, in.Loc, dec, in.Recognised, in.Memory),
+		System: smartGuardSystem, Brief: smartGuardBrief(in.Event, e.Event.CameraID, in.Loc, dec, in.Recognised, in.Memory),
 		Tools: w.tools(), OnBehalfOf: autoOnBehalfOf, CorrelationID: e.Event.ID,
 		Timeout:    w.guardTimeout,
 		ExtraAudit: map[string]string{"event": e.Event.ID},

@@ -42,6 +42,9 @@ const (
 	// memoryUpkeepEvery is how often pictures waiting for face
 	// recognition are looked at.
 	memoryUpkeepEvery = time.Minute
+	// memorySuggestedEvery is how often the profiles the assistant made
+	// itself are tidied.
+	memorySuggestedEvery = time.Hour
 	// memoryStrayAfter: a picture file no row names is removed at start
 	// when it is older than this (left by a crash between the file and
 	// the row).
@@ -281,16 +284,91 @@ func cropPicture(src *image.RGBA, box [4]float64, grow float64) *image.RGBA {
 	return dst
 }
 
+// memoryPicture is a picture made ready to be kept: scaled, written as
+// a JPEG, and, for a person, looked at by face recognition.
+type memoryPicture struct {
+	img *image.RGBA
+	jpg []byte
+	// faceState is "" for a vehicle; for a person ok, no_face or pending
+	// (face recognition is not running, or could not read it just now).
+	faceState, faceModel string
+	embedding            []float32
+}
+
+// memoryReadyPicture scales a picture, writes it as a JPEG and, for a
+// person while face recognition is ready, looks for the face in it.
+func (a *API) memoryReadyPicture(ctx context.Context, profile *store.AIProfile, img *image.RGBA) (*memoryPicture, error) {
+	img = fitPicture(img, aiPictureLongSide)
+	jpg, err := frames.JPEG(img, memoryPictureQuality)
+	if err != nil {
+		return nil, err
+	}
+	out := &memoryPicture{img: img, jpg: jpg}
+	if profile.Kind != defs.AIMemoryPerson {
+		return out, nil
+	}
+	out.faceState = defs.AIPictureFacePending
+	if st := a.faceStatus(); st.State == defs.AIFaceReady {
+		switch emb, found, ferr := a.largestFace(ctx, jpg); {
+		case ferr != nil:
+			// Face recognition stopped in the middle, or could not
+			// read this picture now: the picture waits, and the
+			// upkeep pass tries it again.
+			if !a.facesStopped(ctx, ferr) {
+				a.Log(logger.Warn, "assistant memory: face recognition could not read a new picture of %s, it will be tried again: %v", profile.Name, ferr)
+			}
+		case !found:
+			out.faceState, out.faceModel = defs.AIPictureFaceNone, st.Model
+		default:
+			out.faceState, out.faceModel, out.embedding = defs.AIPictureFaceOK, st.Model, emb
+		}
+	}
+	return out, nil
+}
+
 // memoryStorePicture keeps a picture of a profile: scaled, written as
 // a JPEG, and, for a person, looked at by face recognition. id is the
 // id to give it; empty makes one up.
 //
-// For a person while face recognition is ready: no face found means
-// nothing is kept (422). While it is not ready the picture is kept as
-// "pending". A vehicle's picture has no face state.
+// For a person while face recognition is ready and no face is found:
+// with keepWithoutFace the picture is kept all the same, marked
+// "no_face" (a picture the assistant keeps of a sighting: someone seen
+// from behind is still someone to know again by their looks); without
+// it nothing is kept (422), so a person who uploads a picture is told
+// it will not help face recognition. While face recognition is not
+// ready the picture is kept as "pending". A vehicle's picture has no
+// face state.
+//
+// Working on its own the assistant can only add a picture to a profile
+// it suggested: no picture a camera took becomes part of a confirmed
+// identity without a person.
 func (a *API) memoryStorePicture(
 	ctx context.Context, by memoryBy, profile *store.AIProfile, id string, img *image.RGBA, source, eventID string,
+	keepWithoutFace bool,
 ) (*store.AIProfilePicture, error) {
+	if by.onItsOwn() && profile.Trust != defs.AITrustSuggested {
+		return nil, errMemoryOnlyAPerson
+	}
+	if a.MemoryDir == "" {
+		return nil, errMemoryNoFolder
+	}
+	ready, err := a.memoryReadyPicture(ctx, profile, img)
+	if err != nil {
+		return nil, err
+	}
+	return a.memoryStoreReady(ctx, by, profile, id, ready, source, eventID, keepWithoutFace, time.Time{})
+}
+
+// memoryStoreReady keeps a picture that memoryReadyPicture made, under
+// the rules of memoryStorePicture. at is when the picture was taken;
+// zero means now.
+func (a *API) memoryStoreReady(
+	ctx context.Context, by memoryBy, profile *store.AIProfile, id string, ready *memoryPicture, source, eventID string,
+	keepWithoutFace bool, at time.Time,
+) (*store.AIProfilePicture, error) {
+	if by.onItsOwn() && profile.Trust != defs.AITrustSuggested {
+		return nil, errMemoryOnlyAPerson
+	}
 	if a.MemoryDir == "" {
 		return nil, errMemoryNoFolder
 	}
@@ -301,11 +379,10 @@ func (a *API) memoryStorePicture(
 	if len(have) >= aiProfilePicturesMax {
 		return nil, memErrf(http.StatusConflict, "%s already has %d pictures. Remove one first.", profile.Name, aiProfilePicturesMax)
 	}
-	img = fitPicture(img, aiPictureLongSide)
-	jpg, err := frames.JPEG(img, memoryPictureQuality)
-	if err != nil {
-		return nil, err
+	if ready.faceState == defs.AIPictureFaceNone && !keepWithoutFace {
+		return nil, memErrf(http.StatusUnprocessableEntity, memoryNoFace)
 	}
+	img, jpg := ready.img, ready.jpg
 	if id == "" {
 		id = uuid.NewString()
 	}
@@ -313,24 +390,8 @@ func (a *API) memoryStorePicture(
 		ID: id, ProfileID: profile.ID, Path: profile.ID + "/" + id + ".jpg",
 		Width: img.Bounds().Dx(), Height: img.Bounds().Dy(), SizeBytes: int64(len(jpg)),
 		Source: source, EventID: eventID,
-	}
-	if profile.Kind == defs.AIMemoryPerson {
-		row.FaceState = defs.AIPictureFacePending
-		if st := a.faceStatus(); st.State == defs.AIFaceReady {
-			switch emb, found, ferr := a.largestFace(ctx, jpg); {
-			case ferr != nil:
-				// Face recognition stopped in the middle, or could not
-				// read this picture now: the picture waits, and the
-				// upkeep pass tries it again.
-				if !a.facesStopped(ctx, ferr) {
-					a.Log(logger.Warn, "assistant memory: face recognition could not read a new picture of %s, it will be tried again: %v", profile.Name, ferr)
-				}
-			case !found:
-				return nil, memErrf(http.StatusUnprocessableEntity, memoryNoFace)
-			default:
-				row.FaceState, row.FaceModel, row.Embedding = defs.AIPictureFaceOK, st.Model, emb
-			}
-		}
+		FaceState: ready.faceState, FaceModel: ready.faceModel, Embedding: ready.embedding,
+		CreatedAt: at,
 	}
 
 	path := a.memoryFile(row.Path)
@@ -348,8 +409,18 @@ func (a *API) memoryStorePicture(
 		_ = os.Remove(tmp)
 		return nil, err
 	}
-	if err := a.Store.AIProfiles.AddPicture(ctx, row); err != nil {
+	// On its own the store checks the trust again as it writes: the
+	// profile read earlier may have been confirmed since (the face
+	// model ran in between).
+	add := a.Store.AIProfiles.AddPicture
+	if by.onItsOwn() {
+		add = a.Store.AIProfiles.AddPictureToSuggested
+	}
+	if err := add(ctx, row); err != nil {
 		_ = os.Remove(path)
+		if errors.Is(err, store.ErrAIProfileNotSuggested) {
+			return nil, errMemoryOnlyAPerson
+		}
 		return nil, memoryNotFound(err, "profile")
 	}
 	row.Embedding = nil
@@ -394,7 +465,7 @@ func (a *API) memoryUploadPicture(ctx context.Context, by memoryBy, profileID st
 	if err != nil {
 		return nil, err
 	}
-	return a.memoryStorePicture(ctx, by, profile, "", img, memoryPictureUpload, "")
+	return a.memoryStorePicture(ctx, by, profile, "", img, memoryPictureUpload, "", false)
 }
 
 // memoryEventPictureKinds are an event's stored pictures in the order
@@ -468,7 +539,7 @@ func (a *API) memoryEventPicture(ctx context.Context, by memoryBy, profileID, id
 	if box != nil {
 		img = cropPicture(img, *box, memoryFaceGrow)
 	}
-	return a.memoryStorePicture(ctx, by, profile, id, img, memoryPictureEvent, eventID)
+	return a.memoryStorePicture(ctx, by, profile, id, img, memoryPictureEvent, eventID, false)
 }
 
 func (a *API) memoryDeletePicture(ctx context.Context, by memoryBy, id string) error {
@@ -479,15 +550,18 @@ func (a *API) memoryDeletePicture(ctx context.Context, by memoryBy, id string) e
 	if err != nil {
 		return memoryNotFound(err, "picture")
 	}
+	kind, name := "profile", ""
+	if p, perr := a.Store.AIProfiles.Get(ctx, pic.ProfileID); perr == nil {
+		kind, name = p.Kind, p.Name
+		if by.onItsOwn() && p.Trust != defs.AITrustSuggested {
+			return errMemoryOnlyAPerson
+		}
+	}
 	path, err := a.Store.AIProfiles.DeletePicture(ctx, id)
 	if err != nil {
 		return memoryNotFound(err, "picture")
 	}
 	a.memoryRemoveFile(path)
-	kind, name := "profile", ""
-	if p, perr := a.Store.AIProfiles.Get(ctx, pic.ProfileID); perr == nil {
-		kind, name = p.Kind, p.Name
-	}
 	a.auditMemory(by, auditActionMemoryPictureRemoved, kind, pic.ProfileID, name, map[string]string{"picture": id})
 	return nil
 }
@@ -521,10 +595,12 @@ func (a *API) profilePictureJPEG(ctx context.Context, pictureID string, width in
 
 // ---- upkeep ------------------------------------------------------------------
 
-// RunMemoryUpkeep looks after the assistant's profile pictures until
-// ctx ends: once at start it removes picture files a crash left
-// without a row, and every minute it has face recognition look at the
-// pictures that are still waiting for it. It never touches anything
+// RunMemoryUpkeep looks after the assistant's profiles and their
+// pictures until ctx ends: once at start it removes picture files a
+// crash left without a row, every minute it has face recognition look
+// at the pictures that are still waiting for it, and at start and every
+// hour it tidies the profiles the assistant suggested
+// (memorySuggestedUpkeep). It never touches anything
 // outside MemoryDir. Core starts it.
 func (a *API) RunMemoryUpkeep(ctx context.Context) {
 	if a.Store == nil {
@@ -533,14 +609,20 @@ func (a *API) RunMemoryUpkeep(ctx context.Context) {
 	}
 	a.memorySweepFiles(ctx, time.Now())
 	a.memoryEmbedPending(ctx)
+	suggested := time.Now()
+	a.memorySuggestedUpkeep(ctx, suggested)
 	ticker := time.NewTicker(memoryUpkeepEvery)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case now := <-ticker.C:
 			a.memoryEmbedPending(ctx)
+			if now.Sub(suggested) >= memorySuggestedEvery {
+				suggested = now
+				a.memorySuggestedUpkeep(ctx, now)
+			}
 		}
 	}
 }

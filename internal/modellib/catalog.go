@@ -32,7 +32,11 @@ var (
 	ErrUnknown     = errors.New("there is no such model")
 	ErrUnsupported = errors.New("there is no build of this for this recorder's processor")
 	ErrBusy        = errors.New("it is still downloading")
-	ErrChecksum    = errors.New("the downloaded file is not the one this recorder expects")
+	// ErrStopped is an install cut short because the library was
+	// closed. It is not an outcome: the install starts again when it is
+	// next asked for.
+	ErrStopped  = errors.New("the recorder is shutting down")
+	ErrChecksum = errors.New("the downloaded file is not the one this recorder expects")
 )
 
 // Unpack says how a download becomes files.

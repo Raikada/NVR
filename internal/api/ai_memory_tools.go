@@ -1,16 +1,20 @@
 // Package api: the assistant's memory tools.
 //
-// remember, update_memory and forget write to the memory through the
-// same rules a person's request goes through (ai_memory.go); recall
-// reads it; instruction_done says a standing instruction was carried
-// out. All five are for an administrator's conversation and for the
-// recorder's own work: the memory holds people's names and faces.
+// remember, update_memory, forget and merge_profiles write to the
+// memory through the same rules a person's request goes through
+// (ai_memory.go, ai_profiles_auto.go); recall reads it;
+// instruction_done says a standing instruction was carried out. All
+// are for an administrator's conversation and for the recorder's own
+// work: the memory holds people's names and faces.
 //
-// The safety rule is in the code, not in the prompt: when nobody is
-// asking (the assistant works on its own), it may only keep and change
-// its own notes. It can never add or change a person, a vehicle or a
-// standing instruction by itself, so nothing a camera shows or hears
-// can become a profile or an order.
+// The safety rule is in the code, not in the prompt. When nobody is
+// asking (the assistant works on its own), it may keep and change its
+// own notes, and it may add people and vehicles it noticed, but only as
+// suggestions: such a profile gives nobody any standing. It can never
+// change, add a picture to or remove a profile the owner confirmed,
+// never confirm one, never set a vehicle's owner and never add or
+// change a standing instruction. So nothing a camera shows or hears can
+// become a trusted identity or an order.
 package api //nolint:revive
 
 import (
@@ -18,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,7 +36,8 @@ import (
 
 // aiMemoryOnlyAPerson is what the assistant is told when it tries, on
 // its own, to write what only a person may.
-const aiMemoryOnlyAPerson = "Only a person can add or change people, vehicles and standing instructions. Ask the owner in a conversation."
+const aiMemoryOnlyAPerson = "Only a person can do that. Working on your own you can add people and vehicles you noticed as suggestions, " +
+	"and change, merge or forget those. What the owner confirmed, confirming a profile, a vehicle's owner and standing instructions are the owner's."
 
 // aiRecallPictures is how many of a profile's pictures recall shows.
 const aiRecallPictures = 3
@@ -47,7 +53,7 @@ func memoryWriteProps() map[string]any {
 	return map[string]any{
 		"text":        prop("string", "A note: what to remember. A person or vehicle: notes about them. An instruction: what to do."),
 		"camera":      prop("string", "A note: the camera it is about, by id or name. Leave out for the whole site."),
-		"name":        prop("string", "A person or vehicle: their name."),
+		"name":        prop("string", "A person or vehicle: their name. Working on your own: a short working title that describes them, never a name."),
 		"description": prop("string", "A person or vehicle: what they look like and who they are."),
 		"owner":       prop("string", "A vehicle: the person it belongs to, by id or name."),
 		"plate":       prop("string", "A vehicle: its plate. Only a plate the owner told you, or one read with certainty."),
@@ -74,7 +80,8 @@ var memoryTools = []aiTool{
 		def: ai.ToolDef{
 			Name: "remember",
 			Description: "Keep something in the recorder's memory, which you are shown again in later conversations: a note (something to know about the site or one camera), " +
-				"a person or a vehicle the owner wants recognised, or a standing instruction (something the owner asks you to do whenever it applies, such as greeting someone). " +
+				"a person or a vehicle, or a standing instruction (something the owner asks you to do whenever it applies, such as greeting someone). " +
+				"A person or vehicle the owner tells you about is confirmed; one you add working on your own is only a suggestion until the owner confirms it. " +
 				"Remember what will help later, not what an event already records.",
 			Properties: withProps(memoryWriteProps(), map[string]any{
 				"kind": map[string]any{
@@ -92,10 +99,14 @@ var memoryTools = []aiTool{
 	},
 	{
 		def: ai.ToolDef{
-			Name:        "update_memory",
-			Description: "Change something in the recorder's memory. Give its id and only the fields to change; event_id adds a picture to a person or vehicle.",
-			Properties:  withProps(memoryWriteProps(), map[string]any{"id": prop("string", descMemoryID)}),
-			Required:    []string{"id"},
+			Name: "update_memory",
+			Description: "Change something in the recorder's memory. Give its id and only the fields to change; event_id adds a picture to a person or vehicle. " +
+				"When the owner tells you who a suggested person or vehicle is, give its id and the name: that also confirms it.",
+			Properties: withProps(memoryWriteProps(), map[string]any{
+				"id":      prop("string", descMemoryID),
+				"confirm": prop("boolean", "A person or vehicle you suggested: the owner says it is right as it is."),
+			}),
+			Required: []string{"id"},
 		},
 		perm:         rbac.PermSystemSettingsWrite,
 		adminOnly:    true,
@@ -115,6 +126,23 @@ var memoryTools = []aiTool{
 		run:          toolForget,
 		acts:         true,
 		afterRestart: forgetAfterRestart,
+	},
+	{
+		def: ai.ToolDef{
+			Name: "merge_profiles",
+			Description: "Two profiles are the same person or the same vehicle: fold `other` into `keep`. " +
+				"Working on your own you can only merge two profiles you made yourself.",
+			Properties: map[string]any{
+				"keep":  prop("string", "The profile that stays, as the memory shows it (person:… or vehicle:…)."),
+				"other": prop("string", "The profile that is folded into it and then removed."),
+			},
+			Required: []string{"keep", "other"},
+		},
+		perm:         rbac.PermSystemSettingsWrite,
+		adminOnly:    true,
+		run:          toolMergeProfiles,
+		acts:         true,
+		afterRestart: mergeProfilesAfterRestart,
 	},
 	{
 		def: ai.ToolDef{
@@ -174,6 +202,7 @@ type memoryToolArgs struct {
 	Repeat      *string   `json:"repeat"`
 	Profiles    *[]string `json:"profiles"`
 	Cameras     *[]string `json:"cameras"`
+	Confirm     *bool     `json:"confirm"`
 }
 
 func str(p *string) string {
@@ -188,7 +217,7 @@ func (m *memoryToolArgs) given(names ...string) []string {
 	has := map[string]bool{
 		"text": m.Text != nil, "camera": m.Camera != nil, "name": m.Name != nil, "description": m.Description != nil,
 		"owner": m.Owner != nil, "plate": m.Plate != nil, "event_id": m.EventID != nil, "repeat": m.Repeat != nil,
-		"profiles": m.Profiles != nil, "cameras": m.Cameras != nil,
+		"profiles": m.Profiles != nil, "cameras": m.Cameras != nil, "confirm": m.Confirm != nil,
 	}
 	var out []string
 	for _, n := range names {
@@ -205,7 +234,7 @@ func (m *memoryToolArgs) fits(kind string) error {
 	what := "A note"
 	switch kind {
 	case defs.AIMemoryNote:
-		wrong = m.given("name", "description", "owner", "plate", "event_id", "repeat", "profiles", "cameras")
+		wrong = m.given("name", "description", "owner", "plate", "event_id", "repeat", "profiles", "cameras", "confirm")
 	case defs.AIMemoryPerson:
 		what = "A person"
 		wrong = m.given("camera", "owner", "plate", "repeat", "profiles", "cameras")
@@ -214,7 +243,7 @@ func (m *memoryToolArgs) fits(kind string) error {
 		wrong = m.given("camera", "repeat", "profiles", "cameras")
 	case defs.AIMemoryInstruction:
 		what = "A standing instruction"
-		wrong = m.given("camera", "name", "description", "owner", "plate", "event_id")
+		wrong = m.given("camera", "name", "description", "owner", "plate", "event_id", "confirm")
 	}
 	if len(wrong) > 0 {
 		return fmt.Errorf("%s has no %s. Leave it out.", what, strings.Join(wrong, ", ")) //nolint:revive,staticcheck
@@ -366,6 +395,16 @@ func memoryCallPictureID(profileID string) string {
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("raikada:ai-memory-picture:"+profileID)).String()
 }
 
+// memoryRefused marks a call's audit entry as refused when the memory
+// said that only a person may do what was asked, and passes the error on.
+func memoryRefused(attrs map[string]string, err error) error {
+	var me *memoryError
+	if errors.As(err, &me) && me == errMemoryOnlyAPerson {
+		attrs["result"] = "refused"
+	}
+	return err
+}
+
 // memorySaved is what remember and update_memory answer.
 type memorySaved struct {
 	ID    string `json:"id"`
@@ -417,9 +456,15 @@ func toolRemember(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 	if args.ID != "" {
 		return ai.ToolResult{}, attrs, errors.New("remember makes something new and takes no id; use update_memory to change what is there")
 	}
-	if t.onItsOwn() && args.Kind != defs.AIMemoryNote {
+	if args.Confirm != nil {
+		return ai.ToolResult{}, attrs, errors.New("remember takes no confirm; use update_memory on a profile that is there")
+	}
+	// On its own the assistant never adds a standing instruction, and
+	// never gives a vehicle an owner. A person or vehicle it adds is a
+	// suggestion: memoryAddProfile sees to that.
+	if t.onItsOwn() && (args.Kind == defs.AIMemoryInstruction || strings.TrimSpace(str(args.Owner)) != "") {
 		attrs["result"] = "refused"
-		return ai.ToolResult{}, attrs, errors.New(aiMemoryOnlyAPerson)
+		return ai.ToolResult{}, attrs, errMemoryOnlyAPerson
 	}
 	if err := args.fits(args.Kind); err != nil {
 		return ai.ToolResult{}, attrs, err
@@ -471,16 +516,20 @@ func toolRemember(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.Too
 		}
 		p, err := a.memoryAddProfile(ctx, by, id, pin)
 		if err != nil {
-			return ai.ToolResult{}, attrs, err
+			return ai.ToolResult{}, attrs, memoryRefused(attrs, err)
 		}
 		out := memorySaved{ID: p.Kind + ":" + p.ID, Saved: true, Said: p.Name + " is now in the memory as a " + p.Kind + "."}
-		attrs["id"] = out.ID
+		if p.Trust == defs.AITrustSuggested {
+			out.Said = strconv.Quote(p.Name) + " is now in the memory as a " + p.Kind +
+				" you suggested. It gives nobody any standing until the owner confirms it."
+		}
+		attrs["id"], attrs["trust"] = out.ID, p.Trust
 		if eventID := strings.TrimSpace(str(args.EventID)); eventID != "" {
 			attrs["event_id"] = eventID
 			face, said := t.memoryEventPictureFor(ctx, p, memoryCallPictureID(p.ID), eventID)
 			out.Face, out.Said = face, out.Said+said
-		} else if p.Kind == defs.AIMemoryPerson {
-			out.Said += " They have no picture yet, so they cannot be recognised by face; the owner can add one on the Memory screen."
+		} else if p.Kind == defs.AIMemoryPerson && p.Trust != defs.AITrustSuggested {
+			out.Said += " They have no picture yet, so they cannot be recognised by face; the owner can add one in Assistant, Memory."
 		}
 		return memorySavedResult(out, "Remembered "+p.Name), attrs, nil
 	}
@@ -520,7 +569,7 @@ func (t *aiToolbox) memoryOwnNote(ctx context.Context, id string) error {
 		return memoryNotFound(err, defs.AIMemoryNote)
 	}
 	if n.Source != defs.AINoteByAssistant {
-		return errors.New(aiMemoryOnlyAPerson + " A note a person wrote is theirs to change.")
+		return errors.New("Only a person can do that. A note a person wrote is theirs to change.") //nolint:revive,staticcheck
 	}
 	return nil
 }
@@ -543,9 +592,9 @@ func toolUpdateMemory(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 	if args.Kind != "" && args.Kind != kind {
 		return ai.ToolResult{}, attrs, errors.New("the kind of something in the memory cannot be changed")
 	}
-	if t.onItsOwn() && kind != defs.AIMemoryNote {
+	if t.onItsOwn() && kind == defs.AIMemoryInstruction {
 		attrs["result"] = "refused"
-		return ai.ToolResult{}, attrs, errors.New(aiMemoryOnlyAPerson)
+		return ai.ToolResult{}, attrs, errMemoryOnlyAPerson
 	}
 	if err := args.fits(kind); err != nil {
 		return ai.ToolResult{}, attrs, err
@@ -595,15 +644,32 @@ func toolUpdateMemory(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai
 			patch.OwnerID = &v
 		}
 		eventID := strings.TrimSpace(str(args.EventID))
+		confirm := args.Confirm != nil && *args.Confirm
 		fields := patch.Name != nil || patch.Description != nil || patch.Notes != nil || patch.Plate != nil || patch.OwnerID != nil
-		if !fields && eventID == "" {
+		if !fields && eventID == "" && !confirm {
 			return ai.ToolResult{}, attrs, errors.New("say what to change")
+		}
+		was := p.Trust
+		if by.onItsOwn() && (confirm || (eventID != "" && was != defs.AITrustSuggested)) {
+			// Refused before anything is changed.
+			return ai.ToolResult{}, attrs, memoryRefused(attrs, errMemoryOnlyAPerson)
 		}
 		if fields {
 			if p, err = a.memoryUpdateProfile(ctx, by, id, patch); err != nil {
-				return ai.ToolResult{}, attrs, err
+				return ai.ToolResult{}, attrs, memoryRefused(attrs, err)
 			}
 			out.Said = p.Name + " was changed."
+		}
+		if confirm {
+			if p, err = a.memoryConfirmProfile(ctx, by, id); err != nil {
+				return ai.ToolResult{}, attrs, memoryRefused(attrs, err)
+			}
+		}
+		if was == defs.AITrustSuggested && p.Trust == defs.AITrustConfirmed {
+			attrs["confirmed"] = "true"
+			out.Said = strings.TrimSpace(out.Said + " " + p.Name + " is now confirmed: a " + p.Kind + " the owner knows.")
+		} else if confirm && !fields {
+			out.Said = p.Name + " was already confirmed."
 		}
 		if eventID != "" {
 			attrs["event_id"] = eventID
@@ -656,9 +722,9 @@ func toolForget(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolR
 		return ai.ToolResult{}, attrs, err
 	}
 	attrs["kind"] = kind
-	if t.onItsOwn() && kind != defs.AIMemoryNote {
+	if t.onItsOwn() && kind == defs.AIMemoryInstruction {
 		attrs["result"] = "refused"
-		return ai.ToolResult{}, attrs, errors.New(aiMemoryOnlyAPerson)
+		return ai.ToolResult{}, attrs, errMemoryOnlyAPerson
 	}
 	also := []string{}
 	summary := "Forgot a note"
@@ -686,7 +752,7 @@ func toolForget(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolR
 		}
 	}
 	if err != nil {
-		return ai.ToolResult{}, attrs, err
+		return ai.ToolResult{}, attrs, memoryRefused(attrs, err)
 	}
 	return ai.ToolResult{
 		Text:    toJSONText(map[string]any{"id": kind + ":" + id, "forgotten": true, "also": also}),
@@ -790,6 +856,19 @@ func toolRecall(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolR
 		}
 		out := map[string]any{
 			"id": p.Kind + ":" + p.ID, "kind": p.Kind, "name": p.Name, "description": p.Description, "notes": p.Notes,
+			"trust": profileTrust(p),
+		}
+		suggested := p.Trust == defs.AITrustSuggested
+		if suggested {
+			out["name"] = p.Name + " " + memorySuggestedMark
+			out["standing"] = "A working title you gave, not a name. Never greet, name aloud or trust anyone because of this profile."
+		}
+		if p.SeenCount > 0 && !p.LastSeenAt.IsZero() {
+			out["seen"] = map[string]any{
+				"times": p.SeenCount, "days": max(p.SeenDays, 1),
+				"first": profileFirstSeen(p).In(loc).Format(time.RFC3339), "last": p.LastSeenAt.In(loc).Format(time.RFC3339),
+				"last_camera": d.cameraName(p.LastSeenCamera),
+			}
 		}
 		if p.Kind == defs.AIMemoryVehicle {
 			out["plate"] = p.PlateKey
@@ -827,7 +906,11 @@ func toolRecall(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolR
 		case n == 0:
 			out["images"] = "No picture is attached."
 		default:
-			out["images"] = fmt.Sprintf("The %s that follow are pictures the owner keeps of %s.", plural(n, "image", "images"), p.Name)
+			if suggested {
+				out["images"] = fmt.Sprintf("The %s that follow are pictures you kept of sightings of them.", plural(n, "image", "images"))
+			} else {
+				out["images"] = fmt.Sprintf("The %s that follow are pictures the owner keeps of %s.", plural(n, "image", "images"), p.Name)
+			}
 		}
 		res.Text = toJSONText(out)
 		return res, attrs, nil

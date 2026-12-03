@@ -121,40 +121,69 @@ func TestAIChatSurvivesARestart(t *testing.T) {
 	require.Equal(t, "are you still there?", afterTimeLine(t, h[2].Text), "nothing was cut off, so nothing says so")
 	require.Equal(t, p.cfgs[0].System, p.last().System)
 	require.Equal(t, toolNames(p.cfgs[0].Tools), toolNames(p.last().Tools))
-	require.Len(t, auditOf(t, auditActionAISessionStarted, id), 1, "it is the same session, not a new one")
+	// The conversation is the same one. Its session with the provider
+	// ended with the restart and a new one was opened for this message.
+	started := auditOf(t, auditActionAISessionStarted, id)
+	require.Len(t, started, 2)
+	require.Equal(t, "continued", started[1].Attributes["reason"])
+	require.Equal(t, aiCloseRestart, endedReason(t, id))
 	require.NotNil(t, env.api.aiSessions().get(id, "user-1"))
 	require.Equal(t, 2, journalRow(t, env, id).Turn)
+	require.True(t, journalRow(t, env, id).Live)
 
 	// Somebody else's id is not found, restart or not.
 	restartRecorder(env)
-	sess, err := env.api.aiChatSession(context.Background(), id, "user-2", "")
+	_, settings, err := env.api.aiAssistantSettings(context.Background())
 	require.NoError(t, err)
-	require.Nil(t, sess)
+	_, no := env.api.aiContinue(context.Background(), &aiChatCall{
+		userID: "user-2", role: rbac.RoleAdmin, settings: settings, req: defs.AIChatRequest{SessionID: id},
+	}, "")
+	require.NotNil(t, no)
+	require.Equal(t, http.StatusNotFound, no.status)
 
-	// What would end it in memory ends it after a restart too.
-	refused := func(want string, change func()) {
+	// A chat is its user's with the role it was opened with: under
+	// another role it does not exist, and it is not removed.
+	id = open()
+	restartRecorder(env)
+	env.role = rbac.RoleViewer
+	requests := len(p.requests())
+	code, _, msg = env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+	require.Equal(t, http.StatusNotFound, code)
+	require.Contains(t, msg, "conversation has ended")
+	require.Equal(t, requests, len(p.requests()), "the model must not be asked")
+	env.role = rbac.RoleAdmin
+	require.Equal(t, 1, journalRow(t, env, id).Turn, "it is kept, and shows again when the role comes back")
+
+	// A change of the assistant's settings does not end a chat: it is
+	// moved to what the assistant uses now and continued.
+	moved := func(want string, change func()) {
 		t.Helper()
 		id := open()
 		restartRecorder(env)
 		change()
-		requests := len(p.requests())
-		code, _, msg := env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
-		require.Equal(t, http.StatusNotFound, code, want)
-		require.Contains(t, msg, "conversation has ended")
-		require.Equal(t, requests, len(p.requests()), "the model must not be asked")
-		journalGone(t, env, id)
-		require.Equal(t, want, endedReason(t, id))
+		code, events, msg := env.chat(t, defs.AIChatRequest{SessionID: id, Message: "still there?"})
+		require.Equal(t, http.StatusOK, code, msg)
+		require.Equal(t, id, events[0].SessionID)
+		require.Equal(t, "answered", events[len(events)-1].Ended)
+		row := journalRow(t, env, id)
+		require.Equal(t, 2, row.Turn)
+		require.True(t, row.Live)
+		_, settings, err := env.api.aiAssistantSettings(context.Background())
+		require.NoError(t, err)
+		model, effort := aiModelFor(aiPurposeChat, settings)
+		require.Equal(t, model, row.Model, want)
+		require.Equal(t, effort, row.Effort, want)
+		require.Equal(t, model, p.last().Model, want)
+		require.Equal(t, effort, p.last().Effort, want)
 	}
-	refused("role_changed", func() { env.role = rbac.RoleViewer })
-	env.role = rbac.RoleAdmin
 	patch := func(settings map[string]any) {
 		t.Helper()
 		res, body := env.do(t, http.MethodPatch, "/v1/extensions/"+aiExtensionID, defs.ExtensionUpdate{Settings: settings})
 		require.Equal(t, http.StatusOK, res.StatusCode, string(body))
 	}
-	refused("effort_changed", func() { patch(map[string]any{"effort": "low"}) })
-	refused("model_changed", func() { patch(map[string]any{"model": "mystery-1"}) })
-	refused("connection_changed", func() {
+	moved("effort_changed", func() { patch(map[string]any{"effort": "low"}) })
+	moved("model_changed", func() { patch(map[string]any{"model": "mystery-1"}) })
+	moved("connection_changed", func() {
 		code, second, msg := env.connect(t, defs.AIConnectionCreate{
 			Provider: "other", BaseURL: "https://models.example.com/v1", APIKey: "sk-test-other-key-9999",
 		})
@@ -530,18 +559,24 @@ func TestAISweep(t *testing.T) {
 	env.api.aiSweep(ctx, time.Now())
 
 	left := storedIDs(t, env)
+	// A quiet chat is closed for the provider and kept.
+	for _, id := range []string{"chat-quiet", "chat-cut-quiet", heldID} {
+		require.Contains(t, left, id)
+		require.False(t, left[id].Live, id)
+		require.Equal(t, "idle", endedReason(t, id), id)
+	}
 	for id, why := range map[string]string{
-		"chat-quiet": "idle", "chat-cut-quiet": "idle", heldID: "idle",
 		"job-old": "abandoned", "helper-old": "abandoned", "inv-old": "abandoned", "running-old": "abandoned",
 		"guard-stuck": "stuck",
 	} {
 		require.NotContains(t, left, id)
 		require.Equal(t, why, endedReason(t, id), id)
 	}
-	require.True(t, held.closed, "the session in memory was ended with its row")
+	require.True(t, held.closed, "the session in memory was ended")
 	require.Nil(t, env.api.aiSessions().get(heldID, "user-1"))
 
 	require.Equal(t, store.AIConvIdle, left["chat-fresh"].State)
+	require.True(t, left["chat-fresh"].Live)
 	require.Equal(t, store.AIConvRunning, left["chat-live"].State, "a conversation a turn is running is never touched")
 	require.Equal(t, store.AIConvRunning, left["chat-busy"].State, "a running row is given half an hour")
 	require.Contains(t, left, "job-new")
@@ -562,6 +597,7 @@ func TestAISweep(t *testing.T) {
 	// A second sweep right away changes nothing.
 	env.api.aiSweep(ctx, time.Now())
 	require.Len(t, storedIDs(t, env), len(left))
+	require.Len(t, auditOf(t, auditActionAISessionEnded, "chat-quiet"), 1)
 }
 
 // A new chat whose row cannot be stored is a failure of the recorder

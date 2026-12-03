@@ -47,6 +47,10 @@ func TestMigrations_AllTablesExist(t *testing.T) {
 		"audit_log",
 		"cloud_outbox",
 		"system_settings",
+		// 0043
+		"ai_chat_pictures",
+		"ai_questions",
+		"ai_approvals",
 	}
 	ctx := context.Background()
 	for _, table := range tables {

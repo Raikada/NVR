@@ -36,6 +36,9 @@ func (a *API) registerV1AIMemory(r gin.IRouter) {
 	route(http.MethodPatch, "/ai/memory/profiles/:id", write, a.onV1AIMemoryProfilePatch)
 	route(http.MethodDelete, "/ai/memory/profiles/:id", write, a.onV1AIMemoryProfileDelete)
 	route(http.MethodPost, "/ai/memory/profiles/:id/pictures", write, a.onV1AIMemoryPicturePost)
+	route(http.MethodPost, "/ai/memory/profiles/:id/confirm", write, a.onV1AIMemoryProfileConfirm)
+	route(http.MethodPost, "/ai/memory/profiles/:id/merge", write, a.onV1AIMemoryProfileMerge)
+	route(http.MethodPost, "/ai/memory/pictures/:id/move", write, a.onV1AIMemoryPictureMove)
 	route(http.MethodGet, "/ai/memory/pictures/:id", read, a.onV1AIMemoryPictureGet)
 	route(http.MethodDelete, "/ai/memory/pictures/:id", write, a.onV1AIMemoryPictureDelete)
 	route(http.MethodPost, "/ai/memory/instructions", write, a.onV1AIMemoryInstructionPost)
@@ -215,6 +218,54 @@ func (a *API) onV1AIMemoryProfileDelete(ctx *gin.Context) {
 		return
 	}
 	ctx.JSON(http.StatusOK, defs.AIProfileDeleted{DeletedInstructions: instructions})
+}
+
+// onV1AIMemoryProfileConfirm confirms a profile the assistant
+// suggested: the owner says it is right as it is.
+func (a *API) onV1AIMemoryProfileConfirm(ctx *gin.Context) {
+	p, err := a.memoryConfirmProfile(ctx.Request.Context(), memoryByRequest(ctx), ctx.Param("id"))
+	if err != nil {
+		a.writeMemoryError(ctx, err)
+		return
+	}
+	a.writeMemoryProfile(ctx, http.StatusOK, p)
+}
+
+// onV1AIMemoryProfileMerge folds another profile into this one and
+// answers with the one that is kept.
+func (a *API) onV1AIMemoryProfileMerge(ctx *gin.Context) {
+	var in defs.AIProfileMerge
+	if !a.memoryBody(ctx, &in) {
+		return
+	}
+	if in.OtherID == "" {
+		a.writeErrorNoLog(ctx, http.StatusBadRequest, errors.New("Say which profile to merge into this one.")) //nolint:revive,staticcheck
+		return
+	}
+	p, err := a.memoryMergeProfiles(ctx.Request.Context(), memoryByRequest(ctx), ctx.Param("id"), in.OtherID)
+	if err != nil {
+		a.writeMemoryError(ctx, err)
+		return
+	}
+	a.writeMemoryProfile(ctx, http.StatusOK, p)
+}
+
+// onV1AIMemoryPictureMove gives a picture to another profile.
+func (a *API) onV1AIMemoryPictureMove(ctx *gin.Context) {
+	var in defs.AIPictureMove
+	if !a.memoryBody(ctx, &in) {
+		return
+	}
+	if in.ProfileID == "" {
+		a.writeErrorNoLog(ctx, http.StatusBadRequest, errors.New("Say which profile the picture goes to.")) //nolint:revive,staticcheck
+		return
+	}
+	pic, err := a.memoryMovePicture(ctx.Request.Context(), memoryByRequest(ctx), ctx.Param("id"), in.ProfileID)
+	if err != nil {
+		a.writeMemoryError(ctx, err)
+		return
+	}
+	ctx.JSON(http.StatusOK, memoryPictureOut(pic))
 }
 
 // ---- pictures ----

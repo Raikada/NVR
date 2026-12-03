@@ -4,7 +4,11 @@
 // camera's full-resolution picture, has the local face model find the
 // faces in it and compares them with the faces on file. Everything
 // happens on the recorder: no picture and no face leaves it. A face
-// nobody matches is kept on the event as a box and nothing else.
+// nobody matches is kept on the event as a box and nothing else, and so
+// is a face that matches a profile the assistant made itself: only a
+// person the owner confirmed is named on an event by their face. Who
+// such a face is most like is remembered for the look at the person
+// (watch_people.go), which may count a sighting from it.
 package api //nolint:revive
 
 import (
@@ -22,9 +26,9 @@ import (
 )
 
 // facesWanted says whether there is any point in looking for faces:
-// face recognition is running and at least one face is on file.
-// Unknown faces are not collected, so with nobody on file nothing is
-// looked at.
+// face recognition is running and at least one face is on file, of a
+// person the owner confirmed or of one the assistant noticed itself.
+// With nobody on file nothing is looked at.
 func (a *API) facesWanted(ctx context.Context) bool {
 	if a.Faces == nil || a.Store == nil || a.Faces.FaceStatus().State != defs.AIFaceReady {
 		return false
@@ -232,19 +236,25 @@ func (a *API) faceLook(ctx context.Context, ev *events.Event, look *watchLooks) 
 		if len(faces) == 0 {
 			return nil, false
 		}
-		matched, err := a.matchFaces(ctx, faces)
+		all, err := a.matchFacesAll(ctx, faces)
 		if err != nil {
 			a.watchLog(logger.Warn, "the faces on file could not be read: %v", err)
 			return nil, false
 		}
+		// What goes on the event never names a profile the assistant
+		// made itself.
+		matched := eventFaces(faces, all)
 		found, allSure = true, true
-		for _, f := range matched {
-			if f.Match != defs.FaceMatchSure {
+		for _, m := range all {
+			if !m.Sure {
 				allSure = false
 			}
 		}
 		sure, best := faceFacts(matched)
 		w.mu.Lock()
+		if faceMatchesBetter(all, look.all) {
+			look.all = all
+		}
 		// A sure match is never given up for a look that has none,
 		// however alike that one's best face is.
 		better := !look.wrote || (sure && !look.sure) || (sure == look.sure && best > look.best)
@@ -290,6 +300,35 @@ func (a *API) faceLook(ctx context.Context, ev *events.Event, look *watchLooks) 
 		a.watchInstructions(ctx, stored, true)
 	}
 	return found, allSure
+}
+
+// bestFaceMatch is the strongest of a look's matches: a sure one before
+// a possible one, then the higher similarity. ok is false when no face
+// is like anybody.
+func bestFaceMatch(all []faceMatch) (best faceMatch, ok bool) {
+	for _, m := range all {
+		if m.ProfileID == "" {
+			continue
+		}
+		if !ok || (m.Sure && !best.Sure) || (m.Sure == best.Sure && m.Similarity > best.Similarity) {
+			best, ok = m, true
+		}
+	}
+	return best, ok
+}
+
+// faceMatchesBetter says whether a look's matches tell more than the
+// ones kept so far.
+func faceMatchesBetter(all, kept []faceMatch) bool {
+	a, aok := bestFaceMatch(all)
+	b, bok := bestFaceMatch(kept)
+	switch {
+	case !aok:
+		return kept == nil
+	case !bok:
+		return true
+	}
+	return (a.Sure && !b.Sure) || (a.Sure == b.Sure && a.Similarity > b.Similarity)
 }
 
 // faceStepWords is the trail step of a face look: the name and the

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -21,8 +22,9 @@ const (
 	ActionRemoved   = "model.removed"
 )
 
-// errClosed is returned once the library has been closed.
-var errClosed = errors.New("the model library is closed")
+// errClosed is returned once the library has been closed. Like an
+// install the closing cut short, it is ErrStopped.
+var errClosed = fmt.Errorf("the model library is closed: %w", ErrStopped)
 
 // Actor is who asked, for the audit log.
 type Actor struct {
@@ -344,6 +346,30 @@ func (l *Library) Entry(id string) (Entry, bool) {
 	return l.entry(id)
 }
 
+// Hosts returns the hosts the entry's downloads for this platform come
+// from, each once, in the order they are fetched.
+func (l *Library) Hosts(id string) []string {
+	e, ok := l.entry(id)
+	if !ok {
+		return nil
+	}
+	f, _, ok := l.file(e)
+	if !ok {
+		return nil
+	}
+	var hosts []string
+	seen := map[string]bool{}
+	for _, part := range f.all() {
+		u, err := url.Parse(part.URL)
+		if err != nil || u.Hostname() == "" || seen[u.Hostname()] {
+			continue
+		}
+		seen[u.Hostname()] = true
+		hosts = append(hosts, u.Hostname())
+	}
+	return hosts
+}
+
 // startLocked makes sure an install of e is running and returns it; nil
 // when e is already installed. The caller holds l.mu.
 func (l *Library) startLocked(e Entry, by Actor) (*job, error) {
@@ -513,7 +539,7 @@ func (l *Library) run(e Entry, f File, key string, j *job, by Actor) {
 
 	switch {
 	case stopped:
-		err = fmt.Errorf("the install of %s was stopped: the recorder is shutting down", e.Name)
+		err = fmt.Errorf("the install of %s was stopped: %w", e.Name, ErrStopped)
 	case err != nil:
 		l.log("model library: installing %s %s failed: %v", e.ID, e.Version, err)
 	default:

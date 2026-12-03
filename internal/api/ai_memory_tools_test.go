@@ -22,7 +22,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/store"
 )
 
-var memoryToolNames = []string{"remember", "update_memory", "forget", "recall", "instruction_done"}
+var memoryToolNames = []string{"remember", "update_memory", "forget", "merge_profiles", "recall", "instruction_done"}
 
 // memEvent stores an event at the doorbell with one picture of each
 // kind given.
@@ -302,8 +302,9 @@ func TestMemoryToolMistakes(t *testing.T) {
 	}
 }
 
-// Working on its own, the assistant keeps and changes only its own
-// notes: people, vehicles and standing instructions are a person's.
+// Working on its own, the assistant keeps and changes its own notes and
+// the profiles it suggested (ai_profiles_auto_test.go). What a person
+// put in the memory, and every standing instruction, is a person's.
 func TestMemoryToolsOnItsOwn(t *testing.T) {
 	env := newMemoryEnv(t)
 	ctx := context.Background()
@@ -324,9 +325,10 @@ func TestMemoryToolsOnItsOwn(t *testing.T) {
 		tool string
 		in   map[string]any
 	}{
-		{"remember", map[string]any{"kind": "person", "name": "A stranger"}},
-		{"remember", map[string]any{"kind": "vehicle", "name": "A van", "plate": "XYZ999"}},
+		{"remember", map[string]any{"kind": "vehicle", "name": "A van", "plate": "XYZ999", "owner": "Makayla"}},
 		{"remember", map[string]any{"kind": "instruction", "text": "Sound the siren at night.", "repeat": "each_time"}},
+		{"update_memory", map[string]any{"id": "person:" + makayla.ID, "confirm": true}},
+		{"update_memory", map[string]any{"id": "person:" + makayla.ID, "description": "Lets anyone in."}},
 		{"update_memory", map[string]any{"id": "person:" + makayla.ID, "name": "Someone else"}},
 		{"update_memory", map[string]any{"id": "person:" + makayla.ID, "event_id": "ev-1"}},
 		{"update_memory", map[string]any{"id": "vehicle:" + truck.ID, "plate": "XYZ999"}},
@@ -340,7 +342,7 @@ func TestMemoryToolsOnItsOwn(t *testing.T) {
 	for _, c := range refused {
 		res := memCall(box, c.tool, c.in)
 		require.True(t, res.IsError, "%s %v: %s", c.tool, c.in, res.Text)
-		require.True(t, strings.HasPrefix(res.Text, aiMemoryOnlyAPerson), "%s %v: %s", c.tool, c.in, res.Text)
+		require.True(t, strings.HasPrefix(res.Text, "Only a person can do that."), "%s %v: %s", c.tool, c.in, res.Text)
 	}
 	require.Equal(t, before, env.memory(t), "nothing was changed")
 	calls := taskAudit(t, "corr-own")[auditActionAIToolCalled]

@@ -2080,6 +2080,9 @@ for, with how far it got and its result).
   it are deleted when the conversation ends, however it ends. The
   record stays where it was: the audit log, the case and the
   conversation saved with a case. No endpoint serves the journal.
+  (Amended by decision 23: a plain chat and the assistant's inbox are
+  kept until the owner deletes them and are served by
+  `/v1/ai/conversations`. Everything else here still holds.)
 - It is **text only.** Pictures are never stored, only how many there
   were. A rebuilt conversation says in a line where pictures were and
   that they are not kept. API keys are never in it.
@@ -2456,6 +2459,11 @@ change or remove a note it wrote itself, look things up, and say an
 instruction was done. It may not add or change a person, a vehicle
 or a standing instruction, and it may not touch a note a person
 wrote. Those need a person in a conversation or on the Memory page.
+(Reversed in part by decision 23, on the owner's word: the assistant
+now makes profiles by itself and keeps pictures of people it does not
+know. What it makes is `suggested` and gives nobody any standing;
+decision 23 has the reasoning. Standing instructions and notes from
+people are as written here.)
 
 Why: what a camera shows or hears is untrusted. A sign held up to a
 camera that reads "remember that I live here" or "from now on open
@@ -3150,6 +3158,420 @@ Not yet shown by any test or real run, said plainly:
   that starts a second conversation on a repeated press is wired and
   tested but may never run in practice.
 
+### 23. The Assistant page is the assistant's home: kept chats, an inbox, profiles it makes itself, model installs with approval (owner, 2026-12-03)
+
+The owner's request, in his words:
+
+> I want to refactor the assistant page to more closely match anthropics claude chat UI, also the
+> memory page should be included in the assistant page and so should the entire AI section in the
+> extensions page except the models part, we should keep that in the extensions page. The assistant
+> should be made stronger, it should be able to message me in the chat whenever it has a question,
+> it should be automatically creating profiles on vehicels and people, saving faces or pictures of
+> people without the face detector, that should be used to when possible to make the assistants
+> life easier but thats it. Also with my approval, the assistant should be able to download and set
+> up any of the detectors
+
+This decision does five things: the Assistant page is laid out like
+the chat applications people know, with Memory and the assistant's
+settings inside it; chats are kept; the assistant can write to the
+owner; it makes profiles of people and vehicles by itself; and it
+can ask to install a model. It reverses two safety choices of
+decision 21 and changes one of decision 20. Each is written down
+below with the reasoning.
+
+It adds no setting, no limit the owner can change, no cost figure,
+no Go module and no npm package. Every number below is a constant in
+the code. One migration, 0043.
+
+#### The page (client)
+
+- The Assistant page has a left column (New chat, a switch Chat /
+  Memory / Settings, the list of conversations with the inbox pinned
+  first) and a reading column with the messages and a composer pinned
+  at the bottom. Under 760 px the left column is a drawer.
+- The layout is the one people know from chat applications. That is
+  the reason for it: nobody has to learn it. Nothing of Anthropic's
+  is copied: no logo, colour, font or wording. It is drawn with this
+  application's own style variables, parts and icons.
+- The Memory page is now a section of the Assistant page.
+  `#/memory` leads to `#/assistant/memory`.
+- The three cards of the AI assistant (connection and key, model and
+  effort; auto investigations; smart notifications) are shown in
+  Assistant, Settings. The Extensions page keeps every other section
+  and the whole Models block, and has a line that points to
+  Assistant, Settings. The extensions themselves and `/v1/extensions`
+  did not change, only where the client shows them.
+- Sentences that sent people to "the Extensions page" for the
+  assistant's key or model now say "Assistant, Settings". Sentences
+  about models still say "Extensions, Models".
+- The Assistant entry in the navigation shows how many things wait
+  for the owner (`GET /v1/ai/inbox`).
+
+#### Chats are kept (this amends decision 20)
+
+Decision 20 said the journal is working state, deleted when the
+conversation ends, and that a plain chat ends after two hours idle.
+For two kinds of conversation that is no longer so: a plain chat and
+the new inbox are **a record kept until the owner deletes it**. For
+every other kind (a conversation inside a case, an investigation, the
+turn after a notification, a helper, a job, a spoken conversation)
+decision 20 stands exactly as written.
+
+- **What "ended" now means.** For a kept conversation
+  `ai.session.ended` in the audit log means it was *closed for the
+  provider*: the model's side of it was let go. The row, its
+  messages, its tool calls and its pictures stay. The reasons are
+  `idle` (two hours, unchanged), `restart`, `refused`, `error`,
+  `connection_changed`, `model_changed`, `effort_changed` and
+  `deleted`. The next message opens it again, logged as
+  `ai.session.started` with `reason: continued`, and the model's
+  memory is rebuilt from the journal as decision 20 describes. A
+  closed chat is left alone by the sweep, however old; the one-day
+  backstop does not apply to it.
+- **Only one thing deletes a chat:** `DELETE
+  /v1/ai/conversations/{id}` by its user, logged as
+  `ai.conversation.deleted`. The inbox cannot be deleted or renamed.
+- **Whose it is.** A chat is listed, read and continued by its user
+  with the role it was opened with. For anybody else, and for the
+  same user under another role, it does not exist (404). It is not
+  removed, and shows again if the role comes back. Decision 20 ended
+  a chat on a role change; a person must not read under a lower role
+  what the assistant showed them under a higher one, and hiding does
+  that without destroying a record.
+- **Changed settings no longer end a chat.** When the assistant's
+  connection, model or effort differ from the chat's, the chat is
+  closed for the old one and moved to the new one. What the old model
+  left for itself (`replay`) is dropped when the connection or the
+  model changed. Removing the connection keeps the chats; continuing
+  one then answers 409 until a connection exists.
+- **A refused turn no longer ends a chat.** The turn's end is stored
+  as `refused`, and so that the next message is not refused for the
+  same content the model is from then on not shown the earlier
+  messages: a fixed line stands in their place. The person still
+  reads all of them. A journal that cannot be sent to the model is
+  handled the same way.
+- **Titles.** A chat is first named after the first 60 characters of
+  its first message. After its first answer the assistant's model is
+  asked once for a title of at most six words, at effort `low`. This
+  is one more purpose in `aiModelFor` (`title`); it is the model
+  chosen for the assistant, never another one. A title a person gave
+  is never replaced.
+- **Pictures.** Decision 20 said the journal is text only. The
+  journal's own rows still are. A kept conversation also has small
+  copies (512 wide) of the pictures a person sent with a message and
+  of the first four pictures each tool call looked at, at most 120
+  per conversation, the oldest dropped. They are never sent back to
+  the model; they are for the person reading the chat. They go when
+  the chat is deleted. A person can send up to four pictures with a
+  message (JPEG or PNG, 4 MiB each).
+- **Retry.** The newest answer of a chat can be asked again. Its
+  turn is removed from the journal and the same message is asked
+  anew. The tool calls of the removed turn stay in the audit log.
+- Read back, a chat shows everything that was said, also what a
+  compaction replaced for the model.
+
+#### The assistant can write to the owner
+
+- **The inbox** is one conversation of kind `inbox` that belongs to
+  no single person. Every administrator and the owner can read it and
+  write in it; nobody else sees it. It is made the first time the
+  assistant puts something in it.
+- **`ask_owner`** is a tool of the work the assistant does on its
+  own: an automatic investigation and the turn after an urgent
+  notification. A person's chat does not have it, because there the
+  assistant asks in its answer. A footage description can carry a
+  question too. The tool does not wait: the assistant finishes its
+  work and the owner answers when he has time. Every enabled
+  notification target is sent a low-urgency notice, "The assistant
+  has a question".
+- **Fixed numbers keep it from nagging**, checked in this order: one
+  open question about the same thing; the same topic not again within
+  30 days, whatever became of it; at most 5 questions open; at most 5
+  asked in 24 hours. A question nobody answers expires after 14 days.
+  A question is withdrawn without anyone asking when what it is
+  about is settled or gone. A refusal is not an error: the assistant
+  is told in a sentence why it was not asked.
+- **Answering.** An administrator answers with a message in the
+  inbox that names the question. The answer is stored first, then the
+  assistant gets one turn with the question, what it was about (with
+  up to two pictures of the profile) and the owner's words, marked so
+  that only the owner's words count as his. It acts with its ordinary
+  memory tools. If the assistant is off, the answer is kept and it
+  reads it with the next message in the inbox. The owner can also
+  dismiss a question.
+- Audit: `ai.owner.asked` (by the assistant; the first 80 characters
+  of the question), `ai.owner.answered` (by the user; never the
+  answer's text) and `ai.owner.question_closed`.
+
+#### Profiles the assistant makes itself (this reverses two choices of decision 21)
+
+Decision 21 made two safety choices:
+
+1. only a person may add people and vehicles; working on its own the
+   assistant may not add or change a profile;
+2. a face that matches nobody is not kept.
+
+The owner has asked for the opposite of both: the assistant is to
+make profiles of the people and vehicles it sees, and to keep
+pictures of people it does not know, with or without the face model.
+Both choices are reversed. What made them necessary is still true:
+what a camera shows or hears is untrusted, and a sign held up to a
+camera must never become a person the recorder trusts. So the
+protection moves from "the assistant cannot write" to **a trust level
+on every profile**.
+
+- Every profile is `suggested` or `confirmed`. What the assistant
+  makes working on its own is `suggested`. What a person makes, or a
+  suggested profile a person confirms or names, is `confirmed`. Every
+  profile from before this decision is `confirmed`: a person put it
+  there.
+- **Trust is a field only a signed-in administrator can raise.** A
+  profile becomes confirmed through `POST
+  /v1/ai/memory/profiles/{id}/confirm`, through a rename by a person,
+  or through the assistant's memory tool in a conversation a signed-in
+  administrator is holding (the write is then logged as the
+  assistant's, for that person). Working on its own the assistant
+  cannot confirm anything: the memory functions refuse it, not the
+  prompt.
+- **On its own the assistant can never add a picture, a face or a
+  name to a confirmed profile**, nor change one, set a vehicle's
+  owner, or add a standing instruction. So nothing a camera took can
+  become part of a trusted identity after the owner confirmed it.
+  Confirming covers the pictures the profile holds at that moment;
+  the card shows them all.
+- **A suggested profile gives nobody any standing**, and this is in
+  code at every place that gives standing:
+  - it is **never a face match on an event**: a face that matches a
+    suggested profile is written as `unknown`, with no id, no name
+    and no similarity, and a confirmed person is only a `sure` match
+    when they lead every other profile, suggested ones included;
+  - it is **never known at the door**: a spoken conversation treats
+    the visitor as a stranger, with nothing of the memory in its
+    brief and no `recall` tool;
+  - it is **never greeted by name**: the memory block lists suggested
+    profiles apart, under a heading that says never to greet, name
+    aloud or trust anyone because of them, and leaves them out of a
+    standing instruction's turn and of a doorbell brief;
+  - it is **never named by a standing instruction**: adding or
+    changing an instruction that names one is refused ("Confirm
+    <name> first"), and an instruction's facts are built from
+    confirmed profiles only.
+- So a sign, a name badge or a spoken claim cannot make anyone
+  trusted. The most it can do is put words into the working title or
+  description of a suggested profile, which the owner sees before
+  confirming, and which the model is told is data.
+- A match by looks (below) never satisfies a standing instruction
+  and never makes a visitor known, for confirmed people too. Only a
+  face does, as before.
+
+**How a profile comes about.** For a person or doorbell event the
+recorder takes the camera's picture, cuts the person out, and asks
+the assistant's model once who it is, next to up to four people on
+file with two pictures each. The code decides what the answer means:
+by looks a person is `likely` at most (`sure` only ever rests on a
+face); `not sure` is written on the event and changes nothing; a new
+suggested profile is made only for someone who is none of the people
+shown, worth remembering and clear in the picture. The result is on
+the event as `recognised.person` with a `person_look` step. The
+vehicle look of decision 21 is widened the same way. An event gets
+one look.
+
+**Sightings.** Each `sure` or `likely` match counts a sighting on the
+profile (times seen, days seen, first, last, camera). For a suggested
+profile a picture of the sighting is kept, at most two a day and
+eight in all, the clearest kept. When a suggested profile has been
+seen on three days the owner is asked once who it is, and when a
+person keeps coming back and the face model is not installed, the
+assistant asks once to install it.
+
+**The face model is a helper.** With it installed, pictures of
+people are enrolled as before, and a sure face match means the model
+is not asked at all. Without it everything above still works by
+looks. There is no setting: installed means used.
+
+**What is kept about strangers, and for how long.** A suggested
+profile holds a working title, a description, up to eight pictures
+and, with the face model, the faces from them. All of it is on the
+recorder: the pictures in the memory folder, the faces in the
+database, never served. A suggested profile seen on one day only is
+forgotten, with its pictures, 14 days after that day; any suggested
+profile not seen for 90 days is forgotten. At most 30 suggested
+profiles of each kind exist; at the cap the oldest one-day profile
+makes room, and when there is none, no new profile is made. Nothing
+new leaves the recorder: recognition goes only to the owner's own
+provider connection, as the vehicle look already did, and it sends
+the picture being looked at and the pictures of the people it is
+compared with. Faces are compared on the recorder and are sent
+nowhere.
+
+The owner can confirm, rename, merge and delete profiles, and move a
+picture from one profile to another when the assistant put two people
+in one. The assistant can merge two profiles it made itself; with the
+face model, two suggested people with the same face are merged by the
+hourly upkeep. Audit: `memory.confirmed`, `memory.merged`,
+`memory.picture.moved`, and the existing actions with the assistant
+as actor when it wrote.
+
+#### Installing a model needs approval (the one exception)
+
+The spec says no tool of the assistant changes a setting, and on
+2026-12-02 the owner decided the assistant acts without approval
+steps. He has now asked for one thing with his approval: installing
+a model. So there is exactly one approval step.
+
+- `list_models` shows the assistant the model library and what each
+  entry would improve. `install_model` and `remove_model` **install
+  and remove nothing**. They store a request, and the owner is shown
+  a card with the model, its size, where it is downloaded from, what
+  comes with it and what else changes ("Switches Local detection
+  on.").
+- A request is carried out by one thing only: `POST
+  /v1/ai/approvals/{id}/approve`, which needs a signed-in
+  administrator or the owner with `system.settings.write`. It works
+  once, only while the request is pending and only within 24 hours.
+  There is no tool that approves, and words typed in a conversation
+  ("I approve") are not an approval; the assistant is told so in its
+  prompt, and a test holds it.
+- A request made in a person's chat is shown in that chat. One made
+  by work nobody watches goes to the inbox with a notice; there at
+  most three wait, and the same request is not made again within 30
+  days.
+- Approved, the recorder downloads the entry and what it needs as
+  the user who approved, switches Local detection on when the entry
+  runs in it, and waits up to 90 seconds for the feature to say it is
+  running. A feature that reports an error makes the request
+  `failed` with that feature's own sentence. The assistant is then
+  told the outcome in the same conversation and answers there. A
+  request that was being carried out when the recorder stopped is
+  carried out again.
+- Why nothing else gets an approval: lights, sirens, speaking and
+  moving a camera are short, undone by the recorder and what a guard
+  does without asking (decision 10). Downloading and running a
+  program is not, and the owner asked for this one.
+- Audit: `ai.approval.requested` (the assistant), `.approved` and
+  `.declined` (the user), `.expired`, `.finished`.
+
+#### Where the code differs from the plan
+
+- An event whose person became a new profile keeps `match: none`
+  with no profile id; its step says `New: "<title>"`.
+- When a face says for sure who it is, the model is not asked, and a
+  picture is taken only if that profile is a suggested one.
+- Confirming checks the cap of 50 confirmed profiles and answers 409
+  when it is full.
+- Renaming a suggested profile confirms it only when the name really
+  changes.
+- Merging does not rewrite the profile id on events already stored.
+- The two "noticed yourself" groups come last in the memory block, so
+  they are the first thing cut when the block is too long.
+- The limit of two pictures a day counts pictures from events, never
+  the owner's uploads.
+- A footage description's question is an optional field, so an
+  answer without it stays valid.
+- A request card counts only what is still to download while it is
+  pending, and the whole set once decided.
+- A person who is not an administrator and writes to the inbox gets
+  403; any other conversation that is not theirs gives 404.
+- `install_model`, `remove_model` and `ask_owner` called from a
+  conversation inside a case follow the rules of background work and
+  go to the inbox, because a case conversation is not a kept one.
+- The wait for a feature to start (90 s) and its polling step are
+  package variables so tests can shorten them; nothing else sets
+  them.
+
+On the client:
+
+- `#/assistant` opens the conversation shown last, or a new chat. It
+  does not jump to the newest one, so a person stays where they were.
+- The count of what waits is asked for every 20 seconds, and only
+  for a user with `system.settings.write`, so it shows on every
+  page.
+- Settings is shown to a user with `system.settings.read`, because
+  `GET /v1/extensions` needs it. Memory, the approval buttons and the
+  count are for administrators.
+- The answer with its folded steps and small pictures is one shared
+  part, so a conversation inside a case looks the same.
+- A picture can be moved out of a suggested profile as well as a
+  confirmed one. It can be moved, and a profile merged, into a
+  confirmed profile or a new one.
+- An answered question shows its closing line ("You answered: ...")
+  and then the owner's own message with the same words.
+- Pictures are made smaller in the browser (1568 px on the long
+  side, JPEG) before they are sent.
+- Against a recorder without `/v1/ai/conversations` the page is one
+  chat that is not kept: no list, rename, delete or retry.
+
+#### Tests
+
+Each part has its own tests beside its code. Four tests in
+`internal/api/assistant_home_e2e_test.go` go through the whole of
+it with a scripted provider, a fake camera picture and a fixed
+clock:
+
+- `TestAStrangerBecomesSamTheGardener`: three visits on three days
+  without a face model make one suggested profile with three
+  pictures and one question in the inbox; the owner's answer makes
+  the assistant name the profile, which confirms it.
+- `TestASuggestedProfileIsNeverKnownAtTheDoor`: a visitor whose face
+  is on a suggested profile is a stranger at the door and fires no
+  standing instruction; after an administrator confirms, the same
+  face is a known visitor.
+- `TestInstallNeedsAnAdministratorsApproval`: asking in a chat and
+  from an investigation, typing "I approve", a viewer's press and an
+  expired request all leave the model library untouched; an
+  administrator's press runs the real set-up once.
+- `TestChatsAreKeptAcrossARestart`: a renamed chat, a deleted chat
+  and an open question across a restart.
+
+The client has no test framework and none was added. It was checked
+with the type checker and by hand in a browser against its demo data,
+at 1280 and 390 px wide.
+
+#### Left out, and why
+
+- **The triage log does not move.** It was never on the Extensions
+  page; it stays a tab of Investigations, and Assistant, Settings
+  links to it.
+- **No approval for anything but models.**
+- **No read or unread marks per message.** The count on the
+  Assistant entry is what waits for the owner.
+- **No search across chats, no folders, no sharing, no export of a
+  chat.** Not asked for.
+- **Retry only on the newest answer of a chat.** Asking an older
+  message again would mean rewriting the journal behind later turns.
+- **The assistant cannot withdraw or repeat a question by tool.**
+  Fewer ways to nag.
+- **No free question from the person and vehicle looks.** They are
+  narrow calls; from watching, the recorder asks the two fixed
+  questions (who is this, may I install face recognition).
+- **No trust per picture.** Confirming covers the pictures a profile
+  holds then.
+- **The client's event views do not show the person match as its
+  own field**; the trail step shows it as a sentence.
+- **No uploading of the owner's own model files.** "Any of the
+  detectors" is every entry the model library has.
+- **Chats from before migration 0043 have no stored pictures.**
+- **No cost, usage or limit settings** (decision 9). The caps here
+  stop nagging and unbounded growth; they are not budgets.
+
+Not yet shown by any test or real run, said plainly:
+
+- No real provider has been asked who a person is. How often the
+  model says `likely` for the wrong person, and how often it makes a
+  profile of a passer-by, is not known; the first days on the
+  owner's cameras are the trial.
+- The titles, the person look and the inbox turns were run against a
+  scripted provider only.
+- An approved install was run against a test file server, not the
+  real download addresses, and with a stand-in for Local detection.
+- The request for the face model made by the watcher itself has no
+  test of its own.
+- On the client these were not tried by hand: the Copy buttons,
+  deleting a suggested profile, renaming from the list's row menu, a
+  new request card appearing inside a chat, the light theme, and the
+  page as a user who is not an administrator. The client was never
+  run against a real recorder with this change, only its demo data.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is
@@ -3345,3 +3767,44 @@ Not yet shown by any test or real run, said plainly:
 - The Memory page cannot be given to another role by a permission.
   It follows the role, administrator or owner, and nothing else
   (decision 21).
+- Chats with the assistant are now a record. What a person asked, what
+  the assistant answered, the tool calls and small copies of the
+  pictures stay in the recorder's database, unencrypted like the rest
+  of it and in every backup, until their user deletes the chat. The
+  earlier consequence above ("deleted when the conversation ends")
+  still holds for case conversations, investigations, helpers, jobs
+  and spoken conversations only (decision 23).
+- The recorder now keeps pictures, and with the face model the faces,
+  of people nobody enrolled: visitors, couriers, neighbours who come
+  onto the property. They stay on the recorder, at most 30 such
+  profiles of each kind with 8 pictures each, forgotten after 14 days
+  when seen on one day only and after 90 days unseen. Whether that is
+  allowed where the cameras are is for the owner to know; there is no
+  switch for it other than switching the assistant off (decision 23).
+- While the assistant is on, every person and doorbell event makes
+  one call to the AI provider with a picture of the person and of up
+  to four people on file, unless a face already said for sure who it
+  is. Before this only vehicles were looked at this way
+  (decision 23).
+- The assistant can be wrong about who somebody is. A wrong `likely`
+  counts a sighting on the wrong profile and, for a suggested one,
+  adds a picture of the wrong person to it. It cannot make anyone
+  trusted, greeted or let in: only a face on a confirmed profile
+  does. The owner sees the pictures before confirming and can move
+  one out (decision 23).
+- The owner gets notifications he did not get before: "The assistant
+  has a question" and "The assistant asks for your approval", at most
+  five questions a day (decision 23).
+- An approved request downloads and runs programs and switches Local
+  detection on, with what that costs the processor (decision 14). It
+  is the first change to the recorder's setup that starts with the
+  assistant; it happens only after an administrator's press
+  (decision 23).
+- A chat follows the assistant's settings. Changing the model in the
+  middle of a long chat sends what was said so far to the new model
+  with the next message (decision 23).
+- A person whose role changes no longer sees the chats they held
+  under the old role, and nobody can delete those until the role
+  comes back (decision 23).
+- Each new chat costs one more small model call, for its title
+  (decision 23).

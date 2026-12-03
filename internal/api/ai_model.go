@@ -4,7 +4,7 @@
 // recorder uses that model for everything: a chat, scoring an
 // incident, building a case, deciding about a notification and
 // describing footage, recognising a vehicle, carrying out a standing
-// instruction and tidying its own notes. Nothing else in the recorder
+// instruction, tidying its own notes and naming a conversation. Nothing else in the recorder
 // picks a model, with one exception that is written down below: a live
 // spoken turn at a camera.
 package api //nolint:revive
@@ -26,6 +26,7 @@ const (
 	aiPurposeRecognition   aiPurpose = "recognition"   // looking at a vehicle: which one it is, and its plate
 	aiPurposeInstruction   aiPurpose = "instruction"   // carrying out a standing instruction
 	aiPurposeVoice         aiPurpose = "voice"         // one live spoken turn at a camera
+	aiPurposeTitle         aiPurpose = "title"         // naming a kept conversation after its first answer
 )
 
 // The one exception to "one model for everything" (owner, 2026-12-03:
@@ -54,6 +55,9 @@ func aiModelFor(purpose aiPurpose, assistant aiSettings) (model, effort string) 
 		// One call for every stretch of footage, in the background:
 		// being quick matters more here than thinking long.
 		return assistant.Model, footageDescribeEffort
+	case aiPurposeTitle:
+		// A few words, written once, in the background.
+		return assistant.Model, aiTitleEffort
 	case aiPurposeVoice:
 		if assistant.Provider == string(ai.ProviderAnthropic) {
 			return aiVoiceModelAnthropic, aiVoiceEffort

@@ -403,10 +403,11 @@ func (s *Service) Judge(ctx context.Context, eventID string, j Judgement) (*Even
 // event is gone.
 //
 // Faces, when given, replace the faces already there; a vehicle, when
-// given, replaces the vehicle. The trail keeps one step per kind of
-// recognition (the same By and Said): a later look replaces the earlier
-// one. Such a step is added even to a full trail, since an event has at
-// most two of them. The event's type, severity, label, times, report
+// given, replaces the vehicle, and a person the person. The trail keeps
+// one step per kind of recognition (the same By and Said): a later look
+// replaces the earlier one. Such a step is added even to a full trail,
+// since an event has at most three of them (face, vehicle, person_look;
+// the last only by the assistant). The event's type, severity, label, times, report
 // count and the assistant's judgement do not change.
 func (s *Service) Recognise(ctx context.Context, eventID string, r Recognition) (*Event, error) {
 	if eventID == "" {
@@ -415,7 +416,13 @@ func (s *Service) Recognise(ctx context.Context, eventID string, r Recognition) 
 	if r.Step.By != defs.EventByFaceRecognition && r.Step.By != defs.EventByAssistant {
 		return nil, fmt.Errorf("recognise: a recognition step cannot be by %q", r.Step.By)
 	}
-	if r.Step.Said != defs.EventSaidFace && r.Step.Said != defs.EventSaidVehicle {
+	switch r.Step.Said {
+	case defs.EventSaidFace, defs.EventSaidVehicle:
+	case defs.EventSaidPersonLook:
+		if r.Step.By != defs.EventByAssistant {
+			return nil, fmt.Errorf("recognise: a %q step cannot be by %q", r.Step.Said, r.Step.By)
+		}
+	default:
 		return nil, fmt.Errorf("recognise: a recognition step cannot say %q", r.Step.Said)
 	}
 	step := r.Step
@@ -443,9 +450,13 @@ func (s *Service) Recognise(ctx context.Context, eventID string, r Recognition) 
 		v := *r.Vehicle
 		rec.Vehicle = &v
 	}
+	if r.Person != nil {
+		p := *r.Person
+		rec.Person = &p
+	}
 
 	recJSON := ""
-	if len(rec.Faces) > 0 || rec.Vehicle != nil {
+	if len(rec.Faces) > 0 || rec.Vehicle != nil || rec.Person != nil {
 		raw, _ := json.Marshal(rec)
 		recJSON = string(raw)
 	}
@@ -476,7 +487,7 @@ func (s *Service) Recognise(ctx context.Context, eventID string, r Recognition) 
 
 // knownOf is the stored list of the profiles an event's recognition
 // names for certain enough to search by: every face matched "sure", and
-// the vehicle when its match is "sure" or "likely". Each id stands
+// the vehicle and the person when their match is "sure" or "likely". Each id stands
 // between spaces (" id id "); "" when there are none.
 func knownOf(rec defs.EventRecognition) string {
 	var ids []string
@@ -498,6 +509,9 @@ func knownOf(rec defs.EventRecognition) string {
 	}
 	if v := rec.Vehicle; v != nil && (v.Match == defs.VehicleMatchSure || v.Match == defs.VehicleMatchLikely) {
 		add(v.ProfileID)
+	}
+	if p := rec.Person; p != nil && (p.Match == defs.PersonMatchSure || p.Match == defs.PersonMatchLikely) {
+		add(p.ProfileID)
 	}
 	if len(ids) == 0 {
 		return ""
@@ -524,7 +538,7 @@ func rowRecognised(r *store.Event) *defs.EventRecognition {
 	if err := json.Unmarshal([]byte(r.RecognisedJSON), &rec); err != nil {
 		return nil
 	}
-	if len(rec.Faces) == 0 && rec.Vehicle == nil {
+	if len(rec.Faces) == 0 && rec.Vehicle == nil && rec.Person == nil {
 		return nil
 	}
 	return &rec

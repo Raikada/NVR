@@ -98,7 +98,8 @@ func TestAutoOpensACaseAndAddsTheNextIncidentToIt(t *testing.T) {
 	env.model.mu.Unlock()
 	require.Equal(t, autoInvestigatorPrompt, cfg.System)
 	require.Equal(t, "claude-opus-5-5", cfg.Model)
-	require.Equal(t, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)), toolNames(cfg.Tools))
+	require.Equal(t, toolNames(aiToolDefsOf(autoInvestigationTools, aiServiceRole)), toolNames(cfg.Tools))
+	require.Equal(t, "ask_owner", cfg.Tools[len(cfg.Tools)-1].Name)
 	require.Contains(t, brief, "[Current time:")
 	require.Contains(t, brief, "[Written by the recorder's auto investigations, not by a person.]")
 	require.Contains(t, brief, "this investigation was opened for it")
@@ -502,9 +503,23 @@ func TestAutoInvestigatorHasNoToolThatActsOutward(t *testing.T) {
 	require.Equal(t, map[string]bool{
 		"look_live": true, "move_camera": true, "sound_siren": true, "set_light": true, "speak": true, "talk_with": true,
 	}, guard)
-	for _, tool := range aiToolDefsOf(caseChatTools, aiServiceRole) {
+	for _, tool := range aiToolDefsOf(autoInvestigationTools, aiServiceRole) {
 		name := tool.Name
 		if guard[name] {
+			continue
+		}
+		switch name {
+		case "install_model", "remove_model":
+			// These only ask: the owner is shown a card, and nothing is
+			// installed or removed until an administrator approves it
+			// (TestInstallNeedsAnAdministratorsApproval).
+			continue
+		case "ask_owner":
+			// Puts a question in the owner's inbox; the fixed limits
+			// keep it from nagging (TestAskOwnerRefusals).
+			continue
+		case "merge_profiles":
+			// The recorder's own memory, like the tools below.
 			continue
 		}
 		for _, verb := range []string{"delete", "remove", "export", "ptz", "move", "talk", "speak", "notify", "send", "setting", "config", "close", "review", "user"} {

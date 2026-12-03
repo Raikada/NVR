@@ -40,7 +40,7 @@ func helperReport(t *testing.T, text string) (report string, steps, frames int) 
 }
 
 // The plain chat has the tools that read, then the memory tools, then
-// delegate, then the guard tools. A helper has everything that only
+// delegate, then the guard tools, then the tools about models. A helper has everything that only
 // looks and nothing else, so no memory tool; the guard turn has no
 // delegate.
 func TestAIToolsOrderAndHelperTools(t *testing.T) {
@@ -49,11 +49,15 @@ func TestAIToolsOrderAndHelperTools(t *testing.T) {
 		want = append(want, aiReadTools[i].def.Name)
 	}
 	looking := append(append([]string{}, want...), "look_live")
-	want = append(want, "remember", "update_memory", "forget", "recall", "instruction_done")
+	for i := range memoryTools {
+		want = append(want, memoryTools[i].def.Name)
+	}
+	require.Subset(t, want, []string{"remember", "update_memory", "forget", "recall", "instruction_done"})
 	want = append(want, "delegate")
 	for i := range guardTools {
 		want = append(want, guardTools[i].def.Name)
 	}
+	want = append(want, "list_models", "install_model", "remove_model")
 	var got []string
 	for i := range aiTools {
 		got = append(got, aiTools[i].def.Name)

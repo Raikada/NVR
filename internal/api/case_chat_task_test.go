@@ -47,16 +47,18 @@ func insertCameras(t *testing.T, env *caseTestEnv) {
 // The tools a background job gets by default can look, add to its one
 // case, and act on a camera the ways a guard can (look live, move,
 // light, siren, speak through its loudspeaker, start a spoken
-// conversation at it). A tool that could
+// conversation at it). It can ask the owner to approve installing or
+// removing a model, which does nothing by itself. A tool that could
 // remove, export, change a setting or notify must not join this list
 // unnoticed.
 func TestAITaskToolsCannotChangeAnything(t *testing.T) {
 	require.Equal(t, []string{
 		"list_cameras", "search_events", "search_footage", "get_event", "list_recordings", "get_contact_sheet", "get_frames", "link_to",
 		"search_audit", "audit_summary", "audit_anomalies", "verify_audit_chain",
-		"remember", "update_memory", "forget", "recall", "instruction_done",
+		"remember", "update_memory", "forget", "merge_profiles", "recall", "instruction_done",
 		"delegate",
 		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with",
+		"list_models", "install_model", "remove_model",
 		"get_case", "add_clip", "add_snapshot", "add_frame_sequence", "add_event", "add_audit_excerpt", "add_note", "set_summary",
 	}, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)))
 }

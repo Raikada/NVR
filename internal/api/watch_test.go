@@ -23,12 +23,18 @@ import (
 )
 
 // watchModel stands in for the assistant's model. A conversation that
-// asks for structured output is a vehicle look; one with tools is the
-// turn of a standing instruction.
+// asks for structured output is a look at a vehicle or, with the
+// person prompt, at a person; one with tools is the turn of a standing
+// instruction.
 type watchModel struct {
 	mu sync.Mutex
 	// vehicle answers a vehicle look; n counts them from 0.
 	vehicle func(n int, text string) (ai.Turn, error)
+	// person answers a look at a person; n counts them from 0. Nil says
+	// that nobody is in the picture, so nothing is written.
+	person       func(n int, text string) (ai.Turn, error)
+	personLooks  []string
+	personImages []int
 	// turn answers an instruction's turn: n is which turn, from 0, and
 	// step counts its replies.
 	turn func(n, step int, results []ai.ToolResult) ai.Turn
@@ -70,6 +76,24 @@ type watchConv struct {
 
 func (c *watchConv) first(text string, images [][]byte, onText func(string)) (*ai.Turn, error) {
 	m := c.m
+	if c.cfg.Output != nil && c.cfg.System == aiPersonPrompt {
+		m.mu.Lock()
+		n := len(m.personLooks)
+		m.personLooks = append(m.personLooks, text)
+		m.personImages = append(m.personImages, len(images))
+		script := m.person
+		m.mu.Unlock()
+		if script == nil {
+			script = func(int, string) (ai.Turn, error) {
+				return personAnswer(personReply{Confidence: "no", NothingSeen: true})
+			}
+		}
+		t, err := script(n, text)
+		if err != nil {
+			return nil, err
+		}
+		return finishTurn(&t, c.cfg.Model), nil
+	}
 	if c.cfg.Output != nil {
 		m.mu.Lock()
 		n := len(m.looks)
@@ -125,6 +149,18 @@ func (c *watchConv) Continue(_ context.Context, onText func(string)) (*ai.Turn, 
 func vehicleAnswer(r vehicleReply) (ai.Turn, error) {
 	b, _ := json.Marshal(r)
 	return ai.Turn{Text: string(b), Stop: ai.StopEnd}, nil
+}
+
+// personAnswer is a well-formed answer to a look at a person.
+func personAnswer(r personReply) (ai.Turn, error) {
+	b, _ := json.Marshal(r)
+	return ai.Turn{Text: string(b), Stop: ai.StopEnd}, nil
+}
+
+func (m *watchModel) peopleLooked() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.personLooks)
 }
 
 // seqFaces stands in for local face recognition. Each look gets the
@@ -912,18 +948,25 @@ func TestVehicleDecision(t *testing.T) {
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, text := vehicleDecision(c.reply, profiles, owners, "claude-opus-5-5")
+			got, text, fresh := vehicleDecision(c.reply, profiles, owners, "claude-opus-5-5")
 			require.NotNil(t, got)
+			require.Nil(t, fresh, "nothing here is both worth keeping and clear")
 			want := c.want
 			want.Model = "claude-opus-5-5"
+			if want.ProfileID != "" {
+				want.Trust = defs.AITrustConfirmed
+			}
 			require.Equal(t, want, *got)
 			require.Equal(t, c.text, text)
 		})
 	}
 
-	got, text := vehicleDecision(vehicleReply{NothingSeen: true, Vehicle: "v-truck", Confidence: "sure", Plate: "ABC1234", PlateReadable: true}, profiles, owners, "m")
+	got, text, fresh := vehicleDecision(vehicleReply{
+		NothingSeen: true, Vehicle: "v-truck", Confidence: "sure", Plate: "ABC1234", PlateReadable: true, Keep: true, Clear: true,
+	}, profiles, owners, "m")
 	require.Nil(t, got, "nothing seen means nothing is written")
 	require.Empty(t, text)
+	require.Nil(t, fresh)
 }
 
 // One look: the picture is cut to the vehicle, kept on the event, and
@@ -972,7 +1015,7 @@ func TestWatchVehicleLooksOnceAndWritesWhatTheCodeDecides(t *testing.T) {
 	require.Equal(t, &defs.EventVehicle{
 		Match: defs.VehicleMatchSure, How: defs.VehicleHowLookAndPlate, ProfileID: truck.ID, Name: "Makayla's truck",
 		OwnerID: makayla.ID, OwnerName: "Makayla", Plate: "ABC1234", PlateReadable: true, Description: "white pickup",
-		Model: "claude-opus-5-5",
+		Model: "claude-opus-5-5", Trust: defs.AITrustConfirmed,
 	}, got.Recognised.Vehicle)
 	steps := stepsBy(got, defs.EventByAssistant, defs.EventSaidVehicle)
 	require.Len(t, steps, 1)
