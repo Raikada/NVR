@@ -75,6 +75,16 @@ type voiceConv struct {
 	// a conversation that began with words of the recorder's own.
 	lead         string
 	visitorTurns int
+	// unheard counts, in a row, the times someone spoke and no words
+	// were made out.
+	unheard int
+	// cut: the last turn was stopped because the visitor spoke on while
+	// the assistant was thinking. owed: what they said before that is
+	// still to be answered. pending: what was heard during that turn and
+	// is still to be dealt with. All three belong to talk's goroutine;
+	// a turn's watcher writes pending and is waited for.
+	cut, owed bool
+	pending   []voice.Heard
 	// synthFails counts sentences in a row that could not be made into speech.
 	synthFails int
 	// frames counts what the microphone sent since it was last listened to.
@@ -295,7 +305,7 @@ func (c *voiceConv) talk() string {
 
 	if ev != nil {
 		// A press: the model's first turn is the greeting.
-		if why, over := c.turn(brief, images); over {
+		if why, over := c.turn(brief, images, false); over {
 			return why
 		}
 	} else {
@@ -320,68 +330,120 @@ func (c *voiceConv) talk() string {
 	if !c.listen() {
 		return c.stopped()
 	}
+	// answer runs one turn for what the visitor said and listens again.
+	answer := func(question string) (why string, over bool) {
+		if why, over := c.turn(question, nil, true); over {
+			return why, true
+		}
+		if c.cut {
+			// The visitor spoke on while the assistant was thinking: its
+			// answer was dropped before a word of it was said, and it is
+			// asked again once they have finished. The microphone was
+			// never closed.
+			c.owed = true
+			c.lead = voiceWentOnNote
+			arm(voiceSpeechHold)
+			return "", false
+		}
+		c.owed = false
+		if !c.listen() {
+			return c.stopped(), true
+		}
+		arm(voiceSilenceEnds)
+		return "", false
+	}
 	for {
-		select {
-		case <-ctx.Done():
-			return c.stopped()
-		case <-maxLength:
-			hearing.Mute(true)
-			c.say(voiceGoodbye)
-			if ctx.Err() != nil {
+		var h voice.Heard
+		if len(c.pending) > 0 {
+			// What was heard while the assistant was thinking.
+			h, c.pending = c.pending[0], c.pending[1:]
+		} else {
+			select {
+			case <-ctx.Done():
 				return c.stopped()
-			}
-			return defs.ConversationEndedTime
-		case <-silence:
-			// Silence is only "nobody answered" while the recorder could
-			// hear: a stream that stopped is a fault.
-			if c.micGone() {
-				a.Log(logger.Warn, "conversation: the microphone of camera %s stopped sending sound", c.cameraID)
-				return failed
-			}
-			return defs.ConversationEndedSilence
-		case h, ok := <-hearing.Heard():
-			if !ok {
+			case <-maxLength:
+				hearing.Mute(true)
+				c.say(voiceGoodbye)
 				if ctx.Err() != nil {
 					return c.stopped()
 				}
-				a.Log(logger.Warn, "conversation: the hearing at camera %s ended", c.cameraID)
-				return failed
-			}
-			switch h.Kind {
-			case voice.HeardReady:
-				ready = true
-				arm(voiceSilenceEnds)
-			case voice.HeardSpeechStart:
-				// Someone is speaking: the silence clock waits for what
-				// they said, but not for ever.
-				arm(voiceSpeechHold)
-			case voice.HeardFailed:
-				a.Log(logger.Warn, "conversation: the hearing at camera %s failed: %s", c.cameraID, oneLine(h.Text))
-				return failed
-			case voice.HeardFinal:
-				text := voiceHeardText(h.Text)
-				if text == "" {
-					arm(voiceSilenceEnds)
+				return defs.ConversationEndedTime
+			case <-silence:
+				if c.owed {
+					// They began to speak again and nothing came of it:
+					// what they said before is still to be answered.
+					if why, over := answer(voiceResumeMessage); over {
+						return why
+					}
 					continue
 				}
-				// One turn at a time: nothing is heard while it runs.
-				hearing.Mute(true)
+				// Silence is only "nobody answered" while the recorder could
+				// hear: a stream that stopped is a fault.
+				if c.micGone() {
+					a.Log(logger.Warn, "conversation: the microphone of camera %s stopped sending sound", c.cameraID)
+					return failed
+				}
+				return defs.ConversationEndedSilence
+			case heard, ok := <-hearing.Heard():
+				if !ok {
+					if ctx.Err() != nil {
+						return c.stopped()
+					}
+					a.Log(logger.Warn, "conversation: the hearing at camera %s ended", c.cameraID)
+					return failed
+				}
+				h = heard
+			}
+		}
+		switch h.Kind {
+		case voice.HeardReady:
+			ready = true
+			arm(voiceSilenceEnds)
+		case voice.HeardSpeechStart:
+			// Someone is speaking: the silence clock waits for what
+			// they said, but not for ever.
+			arm(voiceSpeechHold)
+		case voice.HeardFailed:
+			a.Log(logger.Warn, "conversation: the hearing at camera %s failed: %s", c.cameraID, oneLine(h.Text))
+			return failed
+		case voice.HeardFinal:
+			text := voiceHeardText(h.Text)
+			question := voiceHeardMessage(text)
+			switch {
+			case text != "":
+				c.unheard = 0
+			case c.owed:
+				// Nothing more was made out: what they said before is
+				// answered.
+				question = voiceResumeMessage
+			case h.Ended.Sub(h.Started) < voiceUnheardMin || c.unheard >= voiceUnheardMax:
+				// A short sound is taken for a noise, and after
+				// voiceUnheardMax in a row nothing more is asked.
+				arm(voiceSilenceEnds)
+				continue
+			default:
+				// Someone spoke and no words were made out (they began
+				// while the loudspeaker still played, or spoke too
+				// softly). The assistant is told so, and decides what to
+				// say: without this the visitor is left in silence.
+				c.unheard++
+				a.Log(logger.Info, "conversation: someone spoke at camera %s and no words were made out", c.cameraID)
+				question = voiceUnheardMessage
+			}
+			if text != "" {
 				c.addLine(defs.ConversationLineVisitor, text)
 				c.visitorTurns++
 				if c.visitorTurns > voiceMaxTurns {
+					hearing.Mute(true)
 					c.say(voiceGoodbye)
 					if ctx.Err() != nil {
 						return c.stopped()
 					}
 					return defs.ConversationEndedTime
 				}
-				if why, over := c.turn(voiceHeardMessage(text), nil); over {
-					return why
-				}
-				if !c.listen() {
-					return c.stopped()
-				}
-				arm(voiceSilenceEnds)
+			}
+			if why, over := answer(question); over {
+				return why
 			}
 		}
 	}
@@ -416,13 +478,87 @@ func voiceHeardMessage(text string) string {
 
 // turn runs one model turn and says its reply while it arrives. over
 // is true when the conversation ends with it; why then says how.
-func (c *voiceConv) turn(question string, images [][]byte) (why string, over bool) {
+//
+// With hearOn the microphone stays open while the assistant thinks, up
+// to the first sentence it says: nothing plays then, so there is
+// nothing of its own to hear. Should the visitor speak in that time,
+// the turn is stopped before a word of it is said and c.cut is set;
+// what was heard is left in c.pending. Without hearOn (the greeting)
+// nothing is heard for the whole turn.
+func (c *voiceConv) turn(question string, images [][]byte, hearOn bool) (why string, over bool) {
 	a, ctx := c.a, c.ctx
-	c.hearing.Mute(true)
+	tctx, stopTurn := context.WithCancel(ctx)
+	defer stopTurn()
+	c.cut = false
+	var (
+		mu sync.Mutex
+		// speaking: the first sentence was handed over and the
+		// microphone closed. cut: the visitor spoke before that.
+		speaking, cut bool
+	)
+	if !hearOn {
+		c.hearing.Mute(true)
+		speaking = true
+	}
 	reply := c.startReply(ctx)
-	split := &voiceSplitter{emit: reply.say}
+	split := &voiceSplitter{emit: func(sentence string) {
+		mu.Lock()
+		if cut {
+			mu.Unlock()
+			return
+		}
+		if !speaking {
+			speaking = true
+			c.hearing.Mute(true)
+		}
+		mu.Unlock()
+		reply.say(sentence)
+	}}
 	lead := c.lead
 	c.lead = ""
+
+	// The microphone is watched while the assistant thinks.
+	stopWatch, watched := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(watched)
+		if !hearOn {
+			return
+		}
+		for {
+			select {
+			case <-stopWatch:
+				return
+			case h, ok := <-c.hearing.Heard():
+				mu.Lock()
+				if ok && speaking {
+					// Closed meanwhile: this was on its way and is dropped.
+					mu.Unlock()
+					continue
+				}
+				stop := !ok
+				switch {
+				case !ok:
+				case h.Kind == voice.HeardSpeechStart:
+					stop = true
+				case h.Kind == voice.HeardFinal && voiceHeardText(h.Text) == "" && h.Ended.Sub(h.Started) < voiceUnheardMin:
+					// A noise.
+				case h.Kind == voice.HeardReady:
+					c.pending = append(c.pending, h)
+				default:
+					c.pending = append(c.pending, h)
+					stop = true
+				}
+				if stop {
+					cut = true
+				}
+				mu.Unlock()
+				if stop {
+					stopTurn()
+					return
+				}
+			}
+		}
+	}()
 
 	// Whatever happens in the turn, the reply's goroutines are let go
 	// and the session is not left locked.
@@ -435,7 +571,7 @@ func (c *voiceConv) turn(question string, images [][]byte) (why string, over boo
 	out := func() *aiTurnOutcome {
 		c.sess.mu.Lock()
 		defer c.sess.mu.Unlock()
-		return a.runAITurnCore(ctx, aiTurn{
+		return a.runAITurnCore(tctx, aiTurn{
 			sess: c.sess,
 			call: &aiChatCall{userID: autoOnBehalfOf, role: aiServiceRole, settings: c.means.settings},
 			lead: lead, question: question, images: images,
@@ -452,8 +588,20 @@ func (c *voiceConv) turn(question string, images [][]byte) (why string, over boo
 			},
 		}, nil)
 	}()
+	close(stopWatch)
+	<-watched
+	mu.Lock()
+	wasCut := cut
+	mu.Unlock()
 	if out.sessionEnded {
 		c.sessEnded = true
+	}
+	if wasCut && ctx.Err() == nil && !out.sessionEnded {
+		finished = true
+		_, _, _ = reply.finish()
+		c.cut = true
+		a.Log(logger.Info, "conversation: the visitor at camera %s spoke on, so the assistant's answer was dropped and is asked for again", c.cameraID)
+		return "", false
 	}
 	broke := out.err != nil || out.ended == ai.EndedRefused
 	if !broke {

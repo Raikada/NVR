@@ -8287,9 +8287,12 @@ paths:
       description: |
         The recorder's own voice (`local`) needs no key and is the
         default. With an ElevenLabs API key the assistant speaks with a
-        voice of that account; the words it says, and nothing else, are
-        then sent to ElevenLabs, and a sentence ElevenLabs cannot say in
-        time is said by the recorder's own voice. Needs
+        voice of that account, and a conversation at a camera is heard
+        by ElevenLabs: the words the assistant says are sent there, and
+        so is the sound of the camera's microphone while a conversation
+        listens. A sentence ElevenLabs cannot say in time is said by the
+        recorder's own voice, and a conversation it cannot hear is heard
+        by the recorder's own hearing. Needs
         `system.settings.read`. The key is never sent back.
       responses:
         '200':

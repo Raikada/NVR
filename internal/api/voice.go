@@ -11,8 +11,11 @@
 // voice_conv.go, speaking in voice_say.go, what the model is told in
 // voice_prompt.go and its tools in voice_tools.go.
 //
-// Sound is never written to disk here and never sent anywhere but the
-// camera's loudspeaker. Only the words go to the owner's AI connection.
+// Sound is never written to disk here. Only the words go to the owner's
+// AI connection. When the owner has connected an ElevenLabs key, the
+// assistant's words are sent there to be spoken and the microphone's
+// sound is sent there to be turned into words, while the conversation
+// listens; without a key no sound leaves the recorder.
 package api //nolint:revive
 
 import (
@@ -64,6 +67,22 @@ const (
 	voiceStartTimeout = 5 * time.Second
 	// voiceEndWait is how long voiceEnd waits for the loudspeaker.
 	voiceEndWait = 3 * time.Second
+	// voiceUnheardMin: speech at least this long that no words were made
+	// out of is told to the assistant; anything shorter is a noise.
+	voiceUnheardMin = 300 * time.Millisecond
+	// voiceUnheardMax is how often in a row the assistant is told that
+	// someone spoke and was not understood.
+	voiceUnheardMax = 2
+	// voiceResumeMessage is what the assistant is asked with when the
+	// visitor began to speak again while it was thinking and no more
+	// words came of it.
+	voiceResumeMessage = "The visitor made a sound and no more words were made out. Answer what they said before."
+	// voiceWentOnNote goes in front of what a visitor said after they
+	// spoke on while the assistant was thinking.
+	voiceWentOnNote = "[The visitor went on speaking before you had answered, so nothing of your answer was said. Answer everything they have said.]\n\n"
+	// voiceUnheardMessage is what the assistant is told when someone
+	// spoke and was not understood.
+	voiceUnheardMessage = "The visitor said something, but the microphone did not catch the words."
 	// voiceTellOwnerMax is how often tell_owner sends in one conversation.
 	voiceTellOwnerMax = 3
 	// voiceHeardMaxChars is the most that is kept of one thing a visitor said.
@@ -348,7 +367,7 @@ func (a *API) voiceCheck(ctx context.Context, row *store.Camera, keep bool) (*vo
 	}
 
 	// The hearing and the microphone.
-	m.listener, err = newVoiceListener(a)
+	m.listener, err = a.voiceListenerNow(ctx)
 	if err != nil {
 		return nil, voiceRefuse("no_hearing", err.Error())
 	}

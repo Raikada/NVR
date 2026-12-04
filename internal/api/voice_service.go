@@ -1,11 +1,15 @@
-// Package api: which voice the assistant speaks with.
+// Package api: which voice the assistant speaks with, and what hears
+// for it.
 //
 // The recorder's own voice (internal/tts, a Piper voice from the model
-// library) is the default and needs no key. With an ElevenLabs API key
-// the assistant speaks with a voice from that account instead; then the
-// words it says, and nothing else, are sent to ElevenLabs. The
-// recorder's own voice stays as the fallback: a sentence ElevenLabs
-// cannot say in time is said by it.
+// library) and its own hearing (internal/listen) are the default and
+// need no key. With an ElevenLabs API key the assistant speaks with a
+// voice from that account instead, and a conversation at a camera is
+// heard by ElevenLabs: the words the assistant says are sent there,
+// and so is the sound of the camera's microphone while a conversation
+// listens. The recorder's own voice and hearing stay as the fallback:
+// a sentence ElevenLabs cannot say in time is said by the one, and a
+// conversation ElevenLabs cannot hear is heard by the other.
 //
 // The key is kept encrypted with the credential vault, in one system
 // setting that the settings endpoint never sends out.
@@ -24,10 +28,12 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/bluenviron/mediamtx/internal/defs"
+	"github.com/bluenviron/mediamtx/internal/listen"
 	"github.com/bluenviron/mediamtx/internal/logger"
 	"github.com/bluenviron/mediamtx/internal/modellib"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 	"github.com/bluenviron/mediamtx/internal/tts"
+	"github.com/bluenviron/mediamtx/internal/voice"
 )
 
 const (
@@ -379,6 +385,51 @@ func (a *API) speechVoiceNow(ctx context.Context, by modellib.Actor) (speechVoic
 			return v, nil
 		}
 		a.Log(logger.Warn, "voice: %v, so the recorder's own voice is used", eerr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return local, nil
+}
+
+// listenerWithFallback hears with the first hearing and, when that one
+// cannot start, with the second.
+type listenerWithFallback struct {
+	a             *API
+	first, second voice.Listener
+}
+
+func (l listenerWithFallback) Name() string { return l.first.Name() }
+
+func (l listenerWithFallback) Listen(ctx context.Context, f voice.AudioFormat) (voice.Hearing, error) {
+	h, err := l.first.Listen(ctx, f)
+	if err == nil || l.second == nil || ctx.Err() != nil {
+		return h, err
+	}
+	l.a.Log(logger.Warn, "voice: %v The recorder's own hearing is used.", err)
+	return l.second.Listen(ctx, f)
+}
+
+// voiceListenerNow gives the hearing a conversation uses: ElevenLabs'
+// when a key is connected, with the recorder's own behind it, and the
+// recorder's own otherwise. With ElevenLabs the sound of the camera's
+// microphone is sent there for as long as the conversation listens.
+func (a *API) voiceListenerNow(ctx context.Context) (voice.Listener, error) {
+	local, err := newVoiceListener(a)
+	stored, serr := a.voiceServiceStored(ctx)
+	if serr != nil {
+		a.Log(logger.Warn, "voice: the voice service could not be read, so the recorder's own hearing is used: %v", serr)
+	}
+	if stored != nil {
+		e, eerr := a.eleven(stored)
+		if eerr == nil {
+			l := listenerWithFallback{a: a, first: &listen.Eleven{Key: e.Key, BaseURL: aiElevenBaseURL, Log: a.Log}}
+			if err == nil {
+				l.second = local
+			}
+			return l, nil
+		}
+		a.Log(logger.Warn, "voice: %v, so the recorder's own hearing is used", eerr)
 	}
 	if err != nil {
 		return nil, err

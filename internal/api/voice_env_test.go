@@ -236,6 +236,16 @@ func (h *voiceHearing) send(kind voice.HeardKind, text string) {
 	}
 }
 
+// mumble is speech of the given length that no words were made out of.
+func (h *voiceHearing) mumble(d time.Duration) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.closed {
+		at := time.Unix(1000, 0)
+		h.heard <- voice.Heard{Kind: voice.HeardFinal, Started: at, Ended: at.Add(d)}
+	}
+}
+
 func (h *voiceHearing) state() (muted bool, mutes int, closed bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -619,10 +629,22 @@ func (e *voiceEnv) says(t *testing.T, camera, text string) {
 	h := e.listener.last()
 	_, before, _ := h.state()
 	h.send(voice.HeardFinal, text)
+	// Answered: the microphone closes when the assistant begins to
+	// speak, not before.
 	require.True(t, waitFor(func() bool {
 		_, now, _ := h.state()
 		return now > before
-	}), "what the visitor said was not taken up")
+	}), "what the visitor said was not answered")
+}
+
+// tells has the visitor say something and waits only until the
+// assistant was asked: for an assistant that then does not answer.
+func (e *voiceEnv) tells(t *testing.T, camera, text string) {
+	t.Helper()
+	e.listening(t, camera)
+	asked := len(e.talk.seen())
+	e.listener.last().send(voice.HeardFinal, text)
+	require.True(t, waitFor(func() bool { return len(e.talk.seen()) > asked }), "the assistant was not asked")
 }
 
 // over waits until the conversation at a camera is over and returns

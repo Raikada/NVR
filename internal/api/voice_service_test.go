@@ -2,19 +2,24 @@ package api //nolint:revive
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/modellib"
 	"github.com/bluenviron/mediamtx/internal/tts"
+	"github.com/bluenviron/mediamtx/internal/voice"
 )
 
 const elevenGoodKey = "eleven-good-key-0123456789"
@@ -26,6 +31,48 @@ type fakeEleven struct {
 	voices string
 	fail   bool
 	said   []string
+	// hears makes speech to text work; say is what it hears next, once
+	// sound that is not silence arrives; loud counts the chunks of sound
+	// it was sent.
+	hears bool
+	say   string
+	loud  int
+}
+
+// listen is ElevenLabs' real-time speech to text.
+func (f *fakeEleven) listen(w http.ResponseWriter, r *http.Request) {
+	conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.Close() //nolint:errcheck
+	_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"message_type":"session_started"}`))
+	for {
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		var m struct {
+			Audio string `json:"audio_base_64"`
+		}
+		_ = json.Unmarshal(raw, &m)
+		pcm, _ := base64.StdEncoding.DecodeString(m.Audio)
+		sound := false
+		for _, b := range pcm {
+			sound = sound || b != 0
+		}
+		f.mu.Lock()
+		say := ""
+		if sound {
+			f.loud++
+			say, f.say = f.say, ""
+		}
+		f.mu.Unlock()
+		if say != "" {
+			out, _ := json.Marshal(map[string]string{"message_type": "committed_transcript", "text": say})
+			_ = conn.WriteMessage(websocket.TextMessage, out)
+		}
+	}
 }
 
 func (f *fakeEleven) heard() []string {
@@ -44,6 +91,13 @@ func useFakeEleven(t *testing.T) *fakeEleven {
 		if r.Header.Get("xi-api-key") != elevenGoodKey {
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = w.Write([]byte(`{"detail":{"message":"Invalid API key"}}`))
+			return
+		}
+		f.mu.Lock()
+		hears := f.hears
+		f.mu.Unlock()
+		if hears && r.URL.Path == "/v1/speech-to-text/realtime" {
+			f.listen(w, r)
 			return
 		}
 		f.mu.Lock()
@@ -201,5 +255,163 @@ func TestVoiceSpeaksWithElevenLabs(t *testing.T) {
 		"assistant: Hello. How can I help?",
 		"visitor: Is this number twelve?",
 		"assistant: Okay.",
+	}, voiceLines(conv))
+	require.NotNil(t, env.listener.last(), "the recorder's own hearing heard what ElevenLabs could not")
+}
+
+// With a key, a conversation is heard by ElevenLabs: the microphone's
+// sound goes there and the words come back. The recorder's own hearing
+// is not started.
+func TestVoiceHearsWithElevenLabs(t *testing.T) {
+	env := newVoiceEnv(t)
+	eleven := useFakeEleven(t)
+	eleven.hears = true
+	connectEleven(t, env.api, "pre-2", "Alice")
+
+	ev := env.ring(t)
+	eleven.mu.Lock()
+	eleven.say = "Is this number twelve?"
+	eleven.mu.Unlock()
+	require.True(t, waitFor(func() bool {
+		said := eleven.heard()
+		return len(said) > 0 && said[len(said)-1] == "pre-2: Okay."
+	}), "what ElevenLabs heard was not answered: %v", eleven.heard())
+	require.Nil(t, env.listener.last(), "the recorder's own hearing was started")
+	// It listens again: sound is sent once more.
+	loud := func() int {
+		eleven.mu.Lock()
+		defer eleven.mu.Unlock()
+		return eleven.loud
+	}
+	before := loud()
+	require.True(t, waitFor(func() bool {
+		c := env.api.voiceAt(env.door)
+		return c != nil && loud() >= before+3 && c.frames.Load() > 0
+	}), "the conversation did not come to listen again")
+
+	env.elapse(voiceSilenceEnds)
+	conv := env.over(t, env.door, ev.ID)
+	require.Equal(t, defs.ConversationEndedSilence, conv.Ended)
+	require.Equal(t, []string{
+		"assistant: Hello. How can I help?",
+		"visitor: Is this number twelve?",
+		"assistant: Okay.",
+	}, voiceLines(conv))
+}
+
+// Someone spoke and no words were made out: the assistant is told, so
+// the visitor is not left in silence. A short noise is ignored, and it
+// is not asked more than twice in a row.
+func TestVoiceToldWhenTheVisitorWasNotUnderstood(t *testing.T) {
+	env := newVoiceEnv(t)
+	env.talk.script = func(ask voiceAsk) voiceAnswer {
+		switch {
+		case ask.n == 0:
+			return voiceText("Hello.")
+		case strings.Contains(ask.text, voiceUnheardMessage):
+			return voiceText("Sorry, could you say that again?")
+		}
+		return voiceText("Okay.")
+	}
+	ev := env.ring(t)
+	env.listening(t, env.door)
+	hearing := env.listener.last()
+
+	// taken sends speech with no words and waits until the assistant was
+	// asked about it.
+	taken := func() {
+		t.Helper()
+		env.listening(t, env.door)
+		_, before, _ := hearing.state()
+		hearing.mumble(time.Second)
+		require.True(t, waitFor(func() bool {
+			_, now, _ := hearing.state()
+			return now > before
+		}), "the assistant was not told")
+	}
+
+	// A click is not speech.
+	hearing.mumble(100 * time.Millisecond)
+	// Speech with no words, three times: asked about twice.
+	taken()
+	taken()
+	env.listening(t, env.door)
+	hearing.mumble(time.Second)
+	env.says(t, env.door, "I have a parcel")
+	// Understood once, so it counts afresh.
+	taken()
+	env.listening(t, env.door)
+
+	env.elapse(voiceSilenceEnds)
+	conv := env.over(t, env.door, ev.ID)
+	require.Equal(t, []string{
+		"assistant: Hello.",
+		"assistant: Sorry, could you say that again?",
+		"assistant: Sorry, could you say that again?",
+		"visitor: I have a parcel",
+		"assistant: Okay.",
+		"assistant: Sorry, could you say that again?",
+	}, voiceLines(conv))
+}
+
+// The microphone stays open while the assistant thinks. A visitor who
+// speaks on is not talked over: the answer in the making is dropped
+// before a word of it is said, and the assistant is asked again with
+// what they added.
+func TestVoiceHearsWhileTheAssistantThinks(t *testing.T) {
+	env := newVoiceEnv(t)
+	// The assistant is asked three times: for the greeting, for an
+	// answer it is still thinking about when the visitor speaks on, and
+	// again (its memory rebuilt from the journal) with what they added.
+	var asks atomic.Int32
+	env.talk.script = func(voiceAsk) voiceAnswer {
+		switch asks.Add(1) {
+		case 1:
+			return voiceText("Hello.")
+		case 2:
+			return voiceAnswer{stuck: true}
+		}
+		return voiceText("Yes, the blue door.")
+	}
+	ev := env.ring(t)
+	env.listening(t, env.door)
+	hearing := env.listener.last()
+	_, mutes, _ := hearing.state()
+
+	hearing.send(voice.HeardFinal, "Is this number twelve?")
+	require.True(t, waitFor(func() bool { return asks.Load() == 2 }))
+	muted, now, _ := hearing.state()
+	require.False(t, muted, "the microphone was closed while the assistant was thinking")
+	require.Equal(t, mutes, now)
+
+	hearing.send(voice.HeardSpeechStart, "")
+	hearing.send(voice.HeardFinal, "The one with the blue door.")
+	require.True(t, waitFor(func() bool {
+		said := env.voice.heard()
+		return len(said) > 0 && said[len(said)-1] == "Yes, the blue door."
+	}), "what the visitor added was not answered: %v", env.voice.heard())
+	// The assistant was told why it is asked again.
+	rows := env.voiceRows(t)
+	require.Len(t, rows, 1)
+	msgs, err := env.api.Store.AIConversations.Messages(context.Background(), rows[0].ID, 0)
+	require.NoError(t, err)
+	told := ""
+	for _, m := range msgs {
+		if strings.Contains(m.Text, "The one with the blue door") {
+			told = m.Lead
+		}
+	}
+	require.Contains(t, told, "went on speaking")
+	require.Equal(t, []string{"Hello.", "Yes, the blue door."}, env.voice.heard())
+
+	env.listening(t, env.door)
+	env.elapse(voiceSilenceEnds)
+	conv := env.over(t, env.door, ev.ID)
+	require.Equal(t, defs.ConversationEndedSilence, conv.Ended)
+	require.Equal(t, []string{
+		"assistant: Hello.",
+		"visitor: Is this number twelve?",
+		"visitor: The one with the blue door.",
+		"assistant: Yes, the blue door.",
 	}, voiceLines(conv))
 }

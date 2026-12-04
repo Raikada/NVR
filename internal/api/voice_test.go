@@ -843,7 +843,7 @@ func TestVoiceEnds(t *testing.T) {
 			return voiceAnswer{stuck: true}
 		}
 		ev := env.ring(t)
-		env.says(t, env.door, "hello")
+		env.tells(t, env.door, "hello")
 		require.True(t, waitFor(func() bool { return len(env.talk.seen()) == 2 }), "the provider was not asked")
 		// The turn is given up when the conversation is ended.
 		require.True(t, env.api.voiceEnd(env.door, defs.ConversationEndedStopped))
