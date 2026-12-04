@@ -154,6 +154,10 @@ const (
 	PermCaseWrite  Permission = "case.write"
 	PermCaseExport Permission = "case.export"
 	PermCaseDelete Permission = "case.delete"
+
+	// remote_access.manage — turn remote access on and off, pair with
+	// the cloud, see and disconnect remote viewers. Owner and admin.
+	PermRemoteAccessManage Permission = "remote_access.manage"
 )
 
 // allPermissions is the master list of every Permission constant,
@@ -182,6 +186,7 @@ var allPermissions = []Permission{
 	PermSystemSettingsRead, PermSystemSettingsWrite, PermSystemTLSWrite, PermSystemRetentionRun,
 	PermAuditRead, PermAuditPurge,
 	PermCaseRead, PermCaseWrite, PermCaseExport, PermCaseDelete,
+	PermRemoteAccessManage,
 }
 
 // viewerPermissions is the read-only / live-view subset granted to viewers.

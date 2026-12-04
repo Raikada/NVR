@@ -14,7 +14,7 @@ type LocalUser struct {
 	Username            string
 	DisplayName         string // optional; defaults to Username when empty
 	PasswordHash        string
-	IsAdmin             bool   // legacy; prefer RoleID
+	IsAdmin             bool // legacy; prefer RoleID
 	IsActive            bool
 	MustChangePassword  bool
 	RoleID              string // FK roles.id; empty when unassigned
@@ -25,6 +25,13 @@ type LocalUser struct {
 	LastLoginAt         time.Time // zero if never logged in
 	FailedLoginAttempts int
 	LockedUntil         time.Time // zero if not locked
+	// CloudAccountID is the Raikada cloud account this user is linked
+	// to; empty for a user that exists only on this recorder.
+	CloudAccountID string
+	CloudLinkedAt  time.Time // zero if not linked
+	// CloudRoleCap, when set, is the highest role (a role name such as
+	// "viewer") this user gets when connecting through the cloud.
+	CloudRoleCap string
 }
 
 // LocalUsersRepo provides CRUD over local_users.
@@ -203,19 +210,21 @@ SELECT id, username, COALESCE(display_name, ''), password_hash, is_admin,
        is_active, must_change_password,
        COALESCE(role_id, ''), COALESCE(email, ''), language,
        created_at, updated_at, COALESCE(last_login_at, ''),
-       failed_login_attempts, COALESCE(locked_until, '')
+       failed_login_attempts, COALESCE(locked_until, ''),
+       COALESCE(cloud_account_id, ''), COALESCE(cloud_linked_at, ''), cloud_role_cap
 FROM local_users
 `
 
 func scanLocalUser(row rowScanner) (*LocalUser, error) {
 	var u LocalUser
-	var createdAt, updatedAt, lastLoginAt, lockedUntil string
+	var createdAt, updatedAt, lastLoginAt, lockedUntil, cloudLinkedAt string
 	var isAdmin, isActive, mustChange int
 	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.PasswordHash,
 		&isAdmin, &isActive, &mustChange,
 		&u.RoleID, &u.Email, &u.Language,
 		&createdAt, &updatedAt, &lastLoginAt,
-		&u.FailedLoginAttempts, &lockedUntil); err != nil {
+		&u.FailedLoginAttempts, &lockedUntil,
+		&u.CloudAccountID, &cloudLinkedAt, &u.CloudRoleCap); err != nil {
 		return nil, err
 	}
 	u.IsAdmin = isAdmin != 0
@@ -238,6 +247,10 @@ func scanLocalUser(row rowScanner) (*LocalUser, error) {
 	if lockedUntil != "" {
 		t, _ = ParseTime(lockedUntil)
 		u.LockedUntil = t
+	}
+	if cloudLinkedAt != "" {
+		t, _ = ParseTime(cloudLinkedAt)
+		u.CloudLinkedAt = t
 	}
 	return &u, nil
 }
@@ -288,6 +301,58 @@ func (r *LocalUsersRepo) SetLanguage(ctx context.Context, id, lang string) error
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
+		return ErrLocalUserNotFound
+	}
+	return nil
+}
+
+// GetByCloudAccount fetches the user linked to a cloud account.
+// Returns sql.ErrNoRows if none is.
+func (r *LocalUsersRepo) GetByCloudAccount(ctx context.Context, accountID string) (*LocalUser, error) {
+	row := r.db.QueryRowContext(ctx, localUserSelect+`
+		WHERE cloud_account_id = ?
+	`, accountID)
+	return scanLocalUser(row)
+}
+
+// LinkCloudAccount links a user to a cloud account. An account is
+// linked to one user at a time: linking it here unlinks it from any
+// other user.
+func (r *LocalUsersRepo) LinkCloudAccount(ctx context.Context, id, accountID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := Now()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE local_users SET cloud_account_id = NULL, cloud_linked_at = NULL, updated_at = ?
+		WHERE cloud_account_id = ? AND id <> ?
+	`, now, accountID, id); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `
+		UPDATE local_users SET cloud_account_id = ?, cloud_linked_at = ?, updated_at = ? WHERE id = ?
+	`, accountID, now, now, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrLocalUserNotFound
+	}
+	return tx.Commit()
+}
+
+// SetCloudRoleCap sets the highest role the user gets through the
+// cloud; an empty cap removes the limit.
+func (r *LocalUsersRepo) SetCloudRoleCap(ctx context.Context, id, role string) error {
+	res, err := r.db.ExecContext(ctx, `
+		UPDATE local_users SET cloud_role_cap = ?, updated_at = ? WHERE id = ?
+	`, role, Now(), id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrLocalUserNotFound
 	}
 	return nil

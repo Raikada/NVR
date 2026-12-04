@@ -35,6 +35,7 @@ import (
 	"github.com/bluenviron/mediamtx/internal/onvif"
 	"github.com/bluenviron/mediamtx/internal/protocols/httpp"
 	"github.com/bluenviron/mediamtx/internal/rbac"
+	"github.com/bluenviron/mediamtx/internal/remoteaccess"
 	"github.com/bluenviron/mediamtx/internal/retention"
 	"github.com/bluenviron/mediamtx/internal/schedule"
 	"github.com/bluenviron/mediamtx/internal/store"
@@ -143,6 +144,9 @@ type API struct {
 	Vendors *camvendor.Registry
 	// talk is what two-way audio remembers between requests.
 	talk talkState
+	// remote is remote access through the cloud; nil when the recorder
+	// has no store or identity (api_v1_remote_access.go).
+	remote *remoteaccess.Service
 	// MicPaths is the path manager: a conversation reads a camera's
 	// microphone from its stream through it. Nil means no camera can be
 	// listened to.
@@ -339,6 +343,7 @@ func (a *API) Initialize() error {
 	a.registerV1CaseExports(group)
 	a.registerV1CaseChat(group)
 	a.registerV1Users(group)
+	a.registerV1RemoteAccess(group)
 
 	// Auth endpoint renamed mechanism-neutrally per ADR 0009 §D7.
 	// ADR 0011 picked JWT/JWKS for user-facing flows and mTLS X.509
@@ -518,6 +523,8 @@ func (a *API) Initialize() error {
 		return err
 	}
 
+	a.startRemoteAccess(router)
+
 	str := "listener opened on " + a.Address
 	if !a.Encryption {
 		str += " (TCP/HTTP)"
@@ -533,6 +540,9 @@ func (a *API) Initialize() error {
 func (a *API) Close() {
 	a.Log(logger.Info, "listener is closing")
 	a.talk.hangUp()
+	if a.remote != nil {
+		a.remote.Close()
+	}
 	a.httpServer.Close()
 }
 
@@ -594,6 +604,11 @@ func (a *API) middlewarePreflightRequests(ctx *gin.Context) {
 // prefix matched; route-shape changes must update this list explicitly.
 func isPreAuthBypassPath(method, path string) bool {
 	if method == http.MethodPost && (path == "/v1/recorder/login" || path == "/v1/auth/login") {
+		return true
+	}
+	// The cloud exchange authenticates by the token in its body, and
+	// answers only requests that arrived over the remote access tunnel.
+	if method == http.MethodPost && path == cloudExchangePath {
 		return true
 	}
 	if method != http.MethodGet {

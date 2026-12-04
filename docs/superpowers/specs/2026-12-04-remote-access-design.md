@@ -1,7 +1,7 @@
 ---
 title: Remote Access — Design
 date: 2026-12-04
-status: Draft
+status: Draft (cloud skeleton and recorder agent core implemented; see repo `Raikada/cloud` and `internal/remoteaccess`)
 scope: Reaching a recorder from outside its LAN (consumer launch), with the account model shaped so integrators and enterprise fit later
 related:
   - docs/superpowers/specs/2026-05-07-consumer-nvr-foundation-design.md (local users, RBAC, cloud-outbox seam)
@@ -260,6 +260,13 @@ A short-lived JWT minted by the API Worker for one connection attempt.
 | `jti` | Unique; the recorder rejects reuse |
 | `exp` | 5 minutes |
 
+Tokens are signed with **ES256**, and the JWKS carries P-256 keys. The
+recorder refuses any other algorithm, and any token that expires more
+than 15 minutes ahead. A token opens **one session**: it is spent when
+the recorder reads the offer, even if the offer then fails. An ICE
+restart re-sends the session's original token with the new offer; the
+recorder accepts it only on that session, without checking expiry again.
+
 The recorder verifies the token against the cloud JWKS. It fetches the
 JWKS on connect, caches it on disk, and receives `jwks` updates through
 the WebSocket on rotation. A cached JWKS means **a recorder can verify
@@ -296,7 +303,10 @@ The cloud relays the SDP, so a compromised signalling path could swap the
 DTLS fingerprint and sit in the middle. To narrow that, the recorder
 signs its answer's DTLS fingerprint with its identity key
 (`fingerprintSig`), and the browser checks it against the recorder public
-key the cloud registered at pairing.
+key the cloud registered at pairing. The signed string is
+`raikada-fingerprint/1|<sid>|<fingerprint>`, where `<fingerprint>` is the
+value of the answer's `a=fingerprint:` line (e.g. `sha-256 AB:CD:…`).
+Signature encoding is in §7.1.
 
 This protects against tampering in transit through the hub. It does not
 protect against a fully compromised cloud, which could also lie about the
@@ -390,6 +400,10 @@ Messages on a `req` channel:
 
 - **Chunk size:** at most 16 KiB per message (safe across browser SCTP
   implementations).
+- **Closing:** the viewer closes the channel once it has read the
+  response's last message. The recorder closes it only if the viewer
+  hasn't within 10 s. (Closing straight after sending can lose the
+  tail of the response.)
 - **Backpressure:** each side stops sending when the channel's
   `bufferedAmount` exceeds 1 MiB and resumes on `bufferedamountlow`
   (256 KiB). The recorder applies the same rule to its pion channel and
@@ -405,6 +419,11 @@ Messages on a `req` channel:
   workarounds for EventSource/WebSocket aren't needed on the tunnel but
   still work.
 
+Messages on the `ctl` channel are JSON text: `{"t":"ping","n":…}` is
+answered with `{"t":"pong","n":…}` (same `n`), and `{"t":"bye"}` ends the
+session. Unknown values of `t` are ignored. Closing `ctl` ends the
+session.
+
 ### 6.2 Recorder dispatch
 
 The agent turns each `req` channel into an `*http.Request` and calls the
@@ -414,9 +433,12 @@ socket and no TLS hop. Specifically:
 - `RemoteAddr = "tunnel:<sessionId>"`, plus a request-context value
   marking it as a tunnel request (for audit and for
   `/v1/auth/cloud-exchange`, which only accepts tunnel requests).
-- The `ResponseWriter` implements `http.Flusher` (for streaming) and
-  `http.Hijacker` (for the talkback WebSocket upgrade, presenting the
-  data channel as a `net.Conn`).
+- The `ResponseWriter` implements `http.Flusher` (for streaming).
+- A WebSocket upgrade (talkback) is served on an in-memory connection
+  (`net.Pipe`) by a throwaway `http.Server` around the same handler, so
+  the handler upgrades exactly as on the LAN. The agent is the WebSocket
+  client on the other end and copies messages between the socket and
+  the data channel. Still no loopback socket and no TLS.
 - Allowed prefixes are `/v1/`, `/hls/` and `/playback/`. The API handler
   already serves all three: `/hls/*` and `/playback/*` are its same-origin
   media proxies (`internal/api/api.go`), which is what the console uses
@@ -455,31 +477,55 @@ transport it is on.
 
 ### 7.1 Authentication
 
-- Endpoint: `wss://connect.raikada.com/v1/recorder` (from the configured
-  endpoint, §8).
+- Endpoint: `wss://connect.raikada.com/v1/recorder?recorder=<recorderId>`.
+  The cloud returns the URL with a pairing code (`connectUrl`), and the
+  recorder keeps it with its binding. The recorder ID in the query is
+  how the cloud finds that recorder's hub; it proves nothing.
 - On connect the hub sends `challenge{nonce}`. The recorder replies
-  `hello{recorderId, protocol:1, version, sig}`, where `sig` is an ECDSA
-  P-256 signature over `nonce|recorderId|timestamp` with its identity key.
-  The hub checks it against `recorders.public_key`.
-- Unpaired recorders don't hold a WebSocket. Pairing requests
-  (`POST /v1/pairing/codes`) are signed the same way, with the public key
-  included; that key is what gets registered at claim.
+  `hello{recorderId, protocol:1, version, ts, sig}`, where `ts` is Unix
+  seconds and `sig` is an ECDSA P-256 signature over
+  `nonce|recorderId|ts` with its identity key. The hub checks it against
+  `recorders.public_key`.
+- **Signature encoding** (here and for `fingerprintSig`): SHA-256, the
+  two 32-byte integers `r` and `s` joined, base64url without padding.
+  That is the form WebCrypto's `verify` takes, so the Worker and the
+  browser need no ASN.1.
+- An unpaired recorder holds a WebSocket only while it is showing a
+  pairing code: the hub checks its `hello` against the key sent with the
+  code, answers `pending`, and sends `welcome` the moment the code is
+  claimed. Without a live code, an unpaired recorder is closed with
+  code 4003.
+- Pairing requests (`POST /v1/pairing/codes`) carry
+  `{recorderId, publicKey, name, ts, sig}`. `publicKey` is SPKI DER in
+  base64, `sig` signs `pairing|<recorderId>|<publicKey>|<ts>`, and that
+  key is what gets registered at claim. The answer is
+  `{code, expiresAt, claimUrl, connectUrl}`.
+- Hub close codes: 4001 update required, 4003 not authenticated or not
+  paired, 4004 replaced by a newer connection from the same recorder,
+  4005 unpaired.
 
 ### 7.2 Messages (JSON, one per WebSocket frame)
+
+Each frame is an object whose `type` is the name below; the other
+fields sit beside it. `iceServers` entries have the browser's
+`RTCIceServer` shape with `urls` always an array. `candidate` is an
+`RTCIceCandidateInit`.
 
 | From → to | Type | Purpose |
 |---|---|---|
 | hub → rec | `challenge` | Start authentication |
 | rec → hub | `hello` | Authenticate (above) |
-| hub → rec | `welcome` | `{siteId, jwks, iceServers, settings}` |
-| hub → rec | `offer` | `{sid, sdp, siteAccessToken}` |
-| rec → hub | `answer` | `{sid, sdp, fingerprintSig}` |
+| hub → rec | `pending` | Hello accepted; waiting for the pairing code to be claimed |
+| hub → rec | `welcome` | `{siteId, account, jwks, iceServers, settings}`. `account` is `{id, email, name}` of whoever claimed the recorder, sent every time so a recorder that missed `paired` still links its owner (§4.3) |
+| hub → rec | `offer` | `{sid, sdp, siteAccessToken, protocols}` |
+| rec → hub | `answer` | `{sid, sdp, fingerprintSig, protocols}` |
 | both | `candidate` | `{sid, candidate}`; `{sid, done:true}` at end of gathering |
-| rec → hub | `reject` | `{sid, reason}`: `unauthorized`, `busy`, `disabled` |
+| rec → hub | `reject` | `{sid, reason}`: `unauthorized`, `busy`, `disabled`, `protocol` (no tunnel version in common) |
 | both | `close` | `{sid}` |
 | hub → rec | `jwks` | Rotated cloud keys |
 | hub → rec | `ice` | Fresh TURN credentials (sent hourly) |
-| hub → rec | `paired` / `unpaired` | Binding changes |
+| hub → rec | `paired` / `unpaired` | Binding changes. `paired{siteId, account}` is followed at once by `welcome` |
+| rec → hub | `unpair` | The owner turned remote access off on the recorder; the hub removes the recorder and closes with 4005 |
 | rec → hub | `status` | `{version, cameraCount, online}` on change, at most once a minute |
 
 Unknown message types are ignored on both sides (forward compatibility).
@@ -506,7 +552,7 @@ Settings → Remote access.
 | Settings (DB, `system_settings`) | `remote_access.enabled` (bool, default off), `remote_access.endpoint` (default `https://api.raikada.com`; bootstrap YAML can override it, which is how a self-hosted or staging cloud is targeted later), `remote_access.max_sessions` (16) |
 | Identity | Unchanged; reuses the existing ECDSA key |
 | `local_users` migration | `cloud_account_id`, `cloud_linked_at`, `cloud_role_cap` |
-| New endpoints | `GET/POST /v1/remote-access` (status, turn on/off), `POST /v1/remote-access/pairing-code`, `GET /v1/remote-access/sessions` (who is connected, path type, bytes), `DELETE /v1/remote-access/sessions/{sid}`, `POST /v1/auth/cloud-exchange` (tunnel only) |
+| New endpoints | `GET/POST /v1/remote-access` (status, turn on/off), `POST /v1/remote-access/pairing-code`, `GET /v1/remote-access/sessions` (who is connected, path type; byte counts are not reported yet), `DELETE /v1/remote-access/sessions/{sid}`, `POST /v1/auth/cloud-exchange` (tunnel only) |
 | RBAC | New permission `remote_access.manage` (owner, admin) |
 | Audit | Actions listed in §4.5 |
 | Console (LAN) | Settings → Remote access page: on/off, pairing code + QR, account, connected sessions with path type, disconnect |
@@ -550,8 +596,28 @@ POST   /v1/pairing/claim                 user: {code, siteName}
 GET    /.well-known/jwks.json            keys the recorder trusts
 ```
 
-Signalling for viewers: `wss://connect.raikada.com/v1/recorders/{id}/signal`,
-authenticated with the cloud session plus the site-access token.
+Signalling for viewers: `wss://connect.raikada.com/v1/recorders/{id}/signal`.
+A browser can't set headers on a WebSocket, so the viewer offers the
+subprotocols `raikada-signal.1, <siteAccessToken>` and the Worker checks
+the token (signature, issuer, audience, expiry) before the socket
+reaches the hub. The token is at most five minutes old and was issued
+to a signed-in session, so the cloud session isn't sent again.
+
+One socket is one session. The hub picks the `sid` and sends
+`ready{sid, online}` first. The viewer then sends `offer{sdp, protocols}`,
+`candidate{candidate}` / `candidate{done:true}` and `close`, without a
+`sid` or token: the hub adds both before passing them to the recorder.
+From the recorder the viewer gets `answer`, `candidate`, `reject` and
+`close`; after `reject` or `close` the hub closes the socket. If the
+recorder isn't connected, an offer is answered `reject{reason:"offline"}`.
+
+`connect` also returns `recorderPublicKey` (to check `fingerprintSig`),
+`signalProtocol`, `online` and `lastSeenAt`. `recorders` has an `online`
+column the hub sets on connect and disconnect, so the site list doesn't
+have to ask each hub.
+
+Signed-in API requests send the cloud session as
+`Authorization: Bearer <token>`.
 
 ## 10. Pricing and relay cost controls
 
