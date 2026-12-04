@@ -336,7 +336,7 @@ func toolSpeak(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolRe
 	}
 
 	// The voice.
-	voice, err := newSpeechVoice(ctx, a, modellib.Actor{
+	voice, err := a.speechVoiceNow(ctx, modellib.Actor{
 		Kind: defs.AuditActorKindAI, ID: t.actorID, For: defs.ModelUserSpeak, SourceIP: t.sourceIP, CorrelationID: t.correlationID,
 	})
 	var settingUp *speechSettingUp

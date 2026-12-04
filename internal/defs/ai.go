@@ -162,3 +162,40 @@ type AIChatEvent struct {
 	// on an error and on "steps".
 	Resumable bool `json:"resumable,omitempty"`
 }
+
+// AIVoiceService says which voice the assistant speaks with through a
+// camera's loudspeaker: the recorder's own ("local"), or a voice at
+// ElevenLabs ("elevenlabs"). It is the reply of GET /v1/ai/voice and of
+// PUT /v1/ai/voice/elevenlabs. The key is never sent back.
+type AIVoiceService struct {
+	Service   string `json:"service"`
+	KeyLast4  string `json:"key_last4,omitempty"`
+	VoiceID   string `json:"voice_id,omitempty"`
+	VoiceName string `json:"voice_name,omitempty"`
+}
+
+// Values of AIVoiceService.Service.
+const (
+	AIVoiceServiceLocal      = "local"
+	AIVoiceServiceElevenLabs = "elevenlabs"
+)
+
+// AIVoiceServiceUpdate is the body of PUT /v1/ai/voice/elevenlabs: a
+// key (the first, or a replacement), a choice of voice, or both.
+type AIVoiceServiceUpdate struct {
+	APIKey  *string `json:"api_key,omitempty"`
+	VoiceID *string `json:"voice_id,omitempty"`
+}
+
+// AIVoiceChoice is one voice the connected account can speak with.
+type AIVoiceChoice struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Category string `json:"category,omitempty"`
+	About    string `json:"about,omitempty"`
+}
+
+// AIVoiceChoiceList is the reply of GET /v1/ai/voice/elevenlabs/voices.
+type AIVoiceChoiceList struct {
+	Items []AIVoiceChoice `json:"items"`
+}

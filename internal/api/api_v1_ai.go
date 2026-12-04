@@ -75,6 +75,8 @@ func (a *API) registerV1AI(r gin.IRouter) {
 	r.PATCH("/ai/connections/:id", write, a.onV1AIConnectionPatch)
 	r.DELETE("/ai/connections/:id", write, a.onV1AIConnectionDelete)
 	r.GET("/ai/connections/:id/models", read, a.onV1AIConnectionModels)
+	// Which voice the assistant speaks with: voice_service.go.
+	a.registerV1AIVoice(r)
 	// Chat is open to every signed-in user; each tool checks what
 	// that user may see.
 	r.POST("/ai/chat", a.onV1AIChat)

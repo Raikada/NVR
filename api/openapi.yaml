@@ -3686,6 +3686,38 @@ components:
           type: array
           items: { $ref: '#/components/schemas/AIModel' }
 
+    AIVoiceService:
+      type: object
+      required: [service]
+      properties:
+        service: { type: string, enum: [local, elevenlabs], description: 'The recorder''s own voice, or a voice at ElevenLabs.' }
+        key_last4: { type: string, description: 'The last four characters of the ElevenLabs key. Empty for `local`.' }
+        voice_id: { type: string, description: 'The ElevenLabs voice. Empty for `local`.' }
+        voice_name: { type: string, description: 'What that voice is called.' }
+
+    AIVoiceServiceUpdate:
+      type: object
+      properties:
+        api_key: { type: string, maxLength: 256, description: 'An ElevenLabs API key: the first, or a replacement.' }
+        voice_id: { type: string, maxLength: 64, description: 'The voice to speak with, from the list of voices.' }
+
+    AIVoiceChoice:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        category: { type: string, description: 'premade, cloned, generated or professional.' }
+        about: { type: string, description: 'A few words on how the voice sounds.' }
+
+    AIVoiceChoiceList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AIVoiceChoice' }
+
     AIChatRequest:
       type: object
       properties:
@@ -8243,6 +8275,94 @@ paths:
                 $ref: '#/components/schemas/Error'
         '502':
           description: The provider could not be reached or refused the request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /v1/ai/voice:
+    get:
+      tags: [AI]
+      summary: Which voice the assistant speaks with through a camera's loudspeaker.
+      description: |
+        The recorder's own voice (`local`) needs no key and is the
+        default. With an ElevenLabs API key the assistant speaks with a
+        voice of that account; the words it says, and nothing else, are
+        then sent to ElevenLabs, and a sentence ElevenLabs cannot say in
+        time is said by the recorder's own voice. Needs
+        `system.settings.read`. The key is never sent back.
+      responses:
+        '200':
+          description: The voice in use.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIVoiceService'
+
+  /v1/ai/voice/elevenlabs:
+    put:
+      tags: [AI]
+      summary: Connect an ElevenLabs key, replace it, or choose another voice.
+      description: |
+        Needs `system.settings.write`. A key is checked with ElevenLabs
+        before it is saved (it must be allowed to list voices and to
+        make speech) and is stored encrypted. With a key and no voice,
+        the voice in use is kept, or one is chosen from the account's
+        list. `voice_id` alone changes the voice of a connected key.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AIVoiceServiceUpdate'
+      responses:
+        '200':
+          description: The voice now in use.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIVoiceService'
+        '400':
+          description: Nothing was saved - no key, a key ElevenLabs did not accept, or a voice the account does not have.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [AI]
+      summary: Remove the ElevenLabs key and go back to the recorder's own voice.
+      description: Needs `system.settings.write`. Succeeds when no key is connected.
+      responses:
+        '200':
+          description: The voice now in use, which is `local`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIVoiceService'
+
+  /v1/ai/voice/elevenlabs/voices:
+    get:
+      tags: [AI]
+      summary: List the voices the connected ElevenLabs account can speak with.
+      description: |
+        Asks ElevenLabs, each time. Needs `system.settings.read`. The
+        account's own voices come first, then the premade ones, each
+        group by name.
+      responses:
+        '200':
+          description: The voices.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AIVoiceChoiceList'
+        '404':
+          description: No ElevenLabs key is connected.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: ElevenLabs could not be reached or refused the request.
           content:
             application/json:
               schema:

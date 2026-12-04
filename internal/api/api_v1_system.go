@@ -87,6 +87,9 @@ func (a *API) onV1SystemSettingsGet(ctx *gin.Context) {
 	// Redact the SMTP password ciphertext / nonce from the response.
 	delete(all, "smtp_password_ciphertext")
 	delete(all, "smtp_password_nonce")
+	// The voice service holds an encrypted key; GET /v1/ai/voice is
+	// where it is read.
+	delete(all, aiVoiceSettingKey)
 	if _, has := all["smtp_password_ciphertext"]; has || a.smtpPasswordSet(ctx.Request.Context()) {
 		all["smtp_password_set"] = "true"
 	}

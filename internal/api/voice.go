@@ -336,7 +336,7 @@ func (a *API) voiceCheck(ctx context.Context, row *store.Camera, keep bool) (*vo
 	m.via = found.via
 
 	// The voice. Its files are installed, so this does not wait.
-	m.speaker, err = newSpeechVoice(ctx, a, modellib.Actor{
+	m.speaker, err = a.speechVoiceNow(ctx, modellib.Actor{
 		Kind: defs.AuditActorKindSystem, ID: "recorder", For: defs.ModelUserConversation,
 	})
 	var settingUp *speechSettingUp
