@@ -37,15 +37,15 @@ func (a *API) registerV1Users(r gin.IRouter) {
 }
 
 type userWire struct {
-	ID                 string    `json:"id"`
-	Username           string    `json:"username"`
-	DisplayName        string    `json:"display_name,omitempty"`
-	Email              string    `json:"email,omitempty"`
-	Role               string    `json:"role"`
-	IsActive           bool      `json:"is_active"`
-	MustChangePassword bool      `json:"must_change_password"`
-	CreatedAt          time.Time `json:"created_at"`
-	LastLoginAt        time.Time `json:"last_login_at,omitempty"`
+	ID                 string     `json:"id"`
+	Username           string     `json:"username"`
+	DisplayName        string     `json:"display_name,omitempty"`
+	Email              string     `json:"email,omitempty"`
+	Role               string     `json:"role"`
+	IsActive           bool       `json:"is_active"`
+	MustChangePassword bool       `json:"must_change_password"`
+	CreatedAt          time.Time  `json:"created_at"`
+	LastLoginAt        *time.Time `json:"last_login_at,omitempty"` // absent until the first sign-in
 }
 
 func userToWire(u *store.LocalUser) userWire {
@@ -55,12 +55,17 @@ func userToWire(u *store.LocalUser) userWire {
 	if u.IsAdmin {
 		role = string(rbac.RoleAdmin)
 	}
-	return userWire{
+	w := userWire{
 		ID: u.ID, Username: u.Username, DisplayName: u.DisplayName,
 		Email: u.Email, Role: role,
 		IsActive: u.IsActive, MustChangePassword: u.MustChangePassword,
-		CreatedAt: u.CreatedAt, LastLoginAt: u.LastLoginAt,
+		CreatedAt: u.CreatedAt,
 	}
+	if !u.LastLoginAt.IsZero() {
+		t := u.LastLoginAt
+		w.LastLoginAt = &t
+	}
+	return w
 }
 
 // roleIDForName maps the wire role name (admin/viewer) to the
