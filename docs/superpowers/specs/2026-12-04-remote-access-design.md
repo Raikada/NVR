@@ -57,8 +57,10 @@ How it works:
   protocol versioning, and a configurable cloud endpoint are in from day
   one, even though consumers only ever see one personal organisation.
 - **Bounded relay cost.** Relayed sessions are measured, default to lower
-  bitrates, and can be capped per account without breaking peer-to-peer
-  use.
+  bitrates, and can be capped per organisation without breaking
+  peer-to-peer use.
+- **Paid, and profitable at a low price.** Remote access is a yearly
+  subscription that covers its own costs, relay included (§10).
 
 ## Non-goals (deferred until a customer asks)
 
@@ -342,7 +344,11 @@ pairing_codes       (code_hash, kind,               -- 'display' (v1) | 'claim_t
                      recorder_id, public_key, expires_at, claimed_by, claimed_at,
                      attempts)
 
-relay_usage         (account_id, day, sessions, relayed_sessions, relayed_bytes)
+subscriptions       (org_id, stripe_customer_id, stripe_subscription_id,
+                     plan,                          -- 'remote_yearly' (later: per-site business plans)
+                     status,                        -- mirrors Stripe: active | past_due | canceled ...
+                     current_period_end, updated_at)
+relay_usage         (org_id, day, sessions, relayed_sessions, relayed_bytes)
 audit_events        (id, at, actor_account_id, org_id, site_id, action, detail_json)
 ```
 
@@ -522,6 +528,7 @@ same WebSocket.
 | STUN | `stun.cloudflare.com:3478` | |
 | Email | External provider (e.g. Resend or Postmark) | Verification, invites, password reset |
 | Rate limiting | Workers rate-limiting binding | Pairing-code claims, login, connect |
+| Billing | Stripe Checkout + Customer Portal; a webhook Worker keeps `subscriptions` in sync | No card data touches Raikada |
 
 API surface (v1, JSON):
 
@@ -546,7 +553,53 @@ GET    /.well-known/jwks.json            keys the recorder trusts
 Signalling for viewers: `wss://connect.raikada.com/v1/recorders/{id}/signal`,
 authenticated with the cloud session plus the site-access token.
 
-## 10. Relay cost controls
+## 10. Pricing and relay cost controls
+
+### 10.1 Decision
+
+- **Remote access is a paid subscription**, billed **yearly** through the
+  web (Stripe). Everything on the LAN stays free and works without an
+  account.
+- **TURN is included.** Connections that need the relay are not refused.
+  If peer to peer fails, the whole connection fails (the data channel
+  carries everything, not only video), so refusing TURN would leave
+  roughly 10–20% of connection attempts (mostly cellular, office and
+  hotel networks) unable to reach the recorder at all, while saving only
+  about $0.05 per user per month.
+- **Proposed price: $10/year.** The floor that covers fees and hosting is
+  about $5/year; the margin above that pays for support. Final price to
+  be confirmed before launch.
+- **Not sold inside iOS/Android apps** at launch, to avoid the 15–30%
+  store fee; native apps sign in to an account that already has a
+  subscription.
+
+### 10.2 Cost basis (as of 2026-12; re-check before launch)
+
+| Cost | Per user per month | Notes |
+|---|---|---|
+| Signalling (Durable Objects) + API (Workers, D1) | ≈ $0.01 | Hibernated WebSockets; keep-alive pings don't wake the object |
+| TURN | ≈ $0.05 for a heavy viewer | ~30 min/day of sub-stream (~1 Mbps) ≈ 7 GB/month, ~15% relayed ≈ 1 GB at $0.05/GB. The first ~1 TB/month across all users is free |
+| Stripe (2.9% + $0.30 per charge, ~0.7% billing) | ≈ $0.06 at $10/year | Yearly billing pays the $0.30 once, not 12 times |
+| Fixed: Workers Paid, email provider, domain | ≈ $5–25/month total | Independent of user count |
+
+At $10/year a user nets roughly $9 a year after fees and hosting, so a
+few users cover the fixed costs. At $1/month the fees alone would take a
+third of the revenue.
+
+### 10.3 Entitlement
+
+- `POST /v1/sites/{id}/connect` requires an **active subscription on the
+  site's org**. Without one, it returns `402` with a link to subscribe,
+  and the console says so. Nothing on the LAN, and nothing on the
+  recorder, depends on payment state.
+- The subscription belongs to the **org**, not the person, so invited
+  family members connect under the owner's subscription. Business orgs
+  can later be billed per site through the same table.
+- A lapsed subscription stops new remote connections; open sessions run
+  to their natural end. Pairing and memberships are kept, so renewing
+  restores access with no setup.
+
+### 10.4 Relay cost controls
 
 - **Measure:** after connecting, the browser reads the selected candidate
   pair (`getStats`) and reports the path type and, at the end, bytes, to
@@ -555,8 +608,9 @@ authenticated with the cloud session plus the site-access token.
 - **Cheaper defaults when relayed:** when the path is relayed, the
   console switches multi-camera grids to sub-streams and shows main
   streams only for a single enlarged camera.
-- **Caps:** a per-account monthly relayed-bytes allowance (number to be
-  set). Over the cap, connect still returns STUN servers but no TURN
+- **Caps:** a per-org monthly relayed allowance, proposed at **15 GB**
+  (≈ $0.75, about one month of revenue at $10/year; a typical user relays
+  around 1 GB). Over the cap, connect still returns STUN servers but no TURN
   credentials: peer-to-peer and LAN keep working, and a relay-only
   network sees "Remote access is limited this month".
 - **No TURN on LAN:** host candidates win when the viewer is at home, so
@@ -569,7 +623,7 @@ authenticated with the cloud session plus the site-access token.
 | 1. Protocol + cloud skeleton | Worker, D1 schema, accounts (password + passkey), sites, pairing, RecorderHub, TURN credential minting, JWKS | A scripted recorder (Go test client) can pair and receive a relayed offer |
 | 2. Recorder agent | `internal/remoteaccess`: control WS, pairing, pion peer, tunnel dispatch, cloud exchange, linked users, settings page, audit | A Go test viewer can run the full `/v1` smoke suite over the tunnel, P2P and with relay forced |
 | 3. Client | Cloud shell (sign-in, site list, claim page), `TunnelTransport`, the four call sites in §6.3, path indicator | The console on `app.raikada.com` passes the same manual checklist as on the LAN, off-LAN on cellular |
-| 4. Hardening | ICE restart on network change, fingerprint verification, relay stats + caps, invites, rate limits, recorder session list | Relay share and connect-time metrics visible; caps enforced |
+| 4. Hardening + billing | ICE restart on network change, fingerprint verification, relay stats + caps, invites, rate limits, recorder session list, Stripe subscription + entitlement check (§10.3) | Relay share and connect-time metrics visible; caps enforced; connect requires an active subscription |
 | 5. Optional: WebRTC media | Live view and talkback as WebRTC media tracks on the same peer connection (MediaMTX stream → pion track), keeping HLS-over-tunnel as fallback | Sub-second live view remotely |
 
 ## 12. Testing
@@ -594,8 +648,9 @@ authenticated with the cloud session plus the site-access token.
 
 ## 13. Open questions
 
-1. **Relay allowance:** how many relayed GB per account per month are
-   free, and is relay a paid feature beyond that?
+1. **Price and trial:** confirm $10/year and the 15 GB relay cap
+   (§10.1, §10.4), and decide whether there is a free trial (e.g. 30
+   days) after pairing.
 2. **Sign-in methods at launch:** email + password + passkeys, or add
    email magic links?
 3. **Recorder minimum version policy:** `app.raikada.com` always serves
