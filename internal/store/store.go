@@ -87,7 +87,7 @@ func Open(path string) (*Store, error) {
 		dsn = path + "?_pragma=foreign_keys(ON)&_pragma=busy_timeout(5000)"
 	}
 
-	db, err := sql.Open("sqlite", dsn)
+	db, err := openSteady(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
