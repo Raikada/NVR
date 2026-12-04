@@ -477,6 +477,8 @@ func (d *Dispatcher) dispatchSmart(ctx context.Context, wsender *WebhookSender, 
 			return outbox.ResultRetry, "smtp send: " + err.Error(), nil
 		}
 		return outbox.ResultDelivered, "", nil
+	case TargetKindCloud:
+		return d.dispatchCloud(ctx, smartAlert(&p))
 	default:
 		return outbox.ResultDead, "unknown kind: " + tgt.Kind, nil
 	}

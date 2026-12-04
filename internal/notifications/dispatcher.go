@@ -26,6 +26,7 @@ import (
 type SubscriptionView struct {
 	ID                    string
 	TargetID              string
+	TargetKind            string
 	EventTypeID           string
 	CameraID              string
 	MinSeverity           string
@@ -59,6 +60,9 @@ type Dispatcher struct {
 	// detections says what local detection sees at a camera, when the
 	// recorder has it. Guarded by mu like gate.
 	detections DetectionSource
+	// cloud is the way to the Raikada cloud, when remote access is
+	// there. Guarded by mu like gate.
+	cloud CloudSender
 	// smartMu is held while a combined notification is read and sent
 	// (the ticker, on the bus consumer) and while a decision is
 	// carried out (the smart worker's goroutine). Without it the
@@ -227,6 +231,12 @@ func (d *Dispatcher) eventRows(
 			continue
 		}
 		if !matches(sub, ev, now) && (alsoAs == "" || !matches(sub, was, now)) {
+			continue
+		}
+		// A phone is not told of every movement: plain motion stays on
+		// the recorder, and reaches the cloud only once it is known what
+		// moved.
+		if sub.TargetKind == TargetKindCloud && ev.TypeID == elevate.TypeMotion {
 			continue
 		}
 		p := Build(uuid.New().String(), d.site, &ev, cam, evType)
@@ -447,7 +457,7 @@ func (d *Dispatcher) subscriptions(ctx context.Context) ([]SubscriptionView, err
 	out := make([]SubscriptionView, len(rows))
 	for i, r := range rows {
 		out[i] = SubscriptionView{
-			ID: r.ID, TargetID: r.TargetID,
+			ID: r.ID, TargetID: r.TargetID, TargetKind: r.TargetKind,
 			EventTypeID: r.EventTypeID, CameraID: r.CameraID, MinSeverity: r.MinSeverity,
 			QuietHoursStartMinute: r.QuietHoursStartMinute,
 			QuietHoursEndMinute:   r.QuietHoursEndMinute,
@@ -575,6 +585,8 @@ func (d *Dispatcher) runOutbox(ctx context.Context) {
 					return outbox.ResultRetry, "smtp send: " + err.Error(), nil
 				}
 				return outbox.ResultDelivered, "", nil
+			case TargetKindCloud:
+				return d.dispatchCloud(ctx, eventAlert(&p))
 			default:
 				return outbox.ResultDead, "unknown kind: " + tgt.Kind, nil
 			}
@@ -627,6 +639,8 @@ func (d *Dispatcher) dispatchCase(ctx context.Context, wsender *WebhookSender, t
 			return outbox.ResultRetry, "smtp send: " + err.Error(), nil
 		}
 		return outbox.ResultDelivered, "", nil
+	case TargetKindCloud:
+		return d.dispatchCloud(ctx, caseAlert(&p))
 	default:
 		return outbox.ResultDead, "unknown kind: " + tgt.Kind, nil
 	}
@@ -736,6 +750,16 @@ func (d *Dispatcher) SendTest(ctx context.Context, targetID string) (TestResult,
 		}
 		if err := SendEmail(ctx, ss, tgt.EmailAddress, subject, html); err != nil {
 			res.Error = err.Error()
+			return res, nil
+		}
+		res.Status = 200
+		return res, nil
+	case TargetKindCloud:
+		al := eventAlert(p)
+		al.Title = "Test notification"
+		al.Body = "Notifications from " + d.site.Name + " reach this device."
+		if result, reason, _ := d.dispatchCloud(ctx, al); result != outbox.ResultDelivered {
+			res.Error = reason
 			return res, nil
 		}
 		res.Status = 200

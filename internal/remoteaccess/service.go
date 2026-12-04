@@ -69,6 +69,9 @@ type ServiceConfig struct {
 	// default client.
 	HTTPClient *http.Client
 	Log        logger.Writer
+	// OnBinding, when set, is called after the recorder was paired or
+	// unpaired. It runs on its own goroutine.
+	OnBinding func()
 
 	includeLoopback bool
 }
@@ -342,6 +345,7 @@ func (s *Service) TurnOff(ctx context.Context, userID string) error {
 	if err := s.clearBinding(ctx, userID); err != nil {
 		return err
 	}
+	s.bindingChanged()
 	if wasPaired {
 		s.audit(defs.AuditLogEntryInput{
 			ActorKind: defs.AuditActorKindLocalUser,
@@ -369,6 +373,30 @@ func (s *Service) clearBinding(ctx context.Context, userID string) error {
 	}, userID)
 }
 
+func (s *Service) bindingChanged() {
+	if s.cfg.OnBinding != nil {
+		go s.cfg.OnBinding()
+	}
+}
+
+// Paired says whether a cloud account has claimed the recorder.
+func (s *Service) Paired(ctx context.Context) bool {
+	return s.setting(ctx, settingSiteID) != ""
+}
+
+// SendAlert hands an alert to the cloud, which tells the site's people
+// on their phones and browsers. It fails while remote access is off or
+// the cloud cannot be reached.
+func (s *Service) SendAlert(al Alert) error {
+	s.mu.Lock()
+	agent := s.agent
+	s.mu.Unlock()
+	if agent == nil {
+		return errors.New("remote access is off")
+	}
+	return agent.SendAlert(al)
+}
+
 // onUnpairedByCloud runs when the cloud says the recorder was removed
 // from its site.
 func (s *Service) onUnpairedByCloud(agent *Agent) {
@@ -387,6 +415,7 @@ func (s *Service) onUnpairedByCloud(agent *Agent) {
 	if err := s.clearBinding(ctx, ""); err != nil {
 		s.log(logger.Error, "forgetting the pairing: %v", err)
 	}
+	s.bindingChanged()
 	s.log(logger.Info, "unpaired by the cloud; remote access is off")
 	s.audit(defs.AuditLogEntryInput{
 		ActorKind:  defs.AuditActorKindSystem,
@@ -425,6 +454,7 @@ func (s *Service) onPaired(siteID string, account PairedAccount) {
 		s.log(logger.Error, "saving the pairing: %v", err)
 		return
 	}
+	s.bindingChanged()
 	s.log(logger.Info, "paired with %s (site %s)", account.Email, siteID)
 	s.audit(defs.AuditLogEntryInput{
 		ActorKind: defs.AuditActorKindCloudUser,

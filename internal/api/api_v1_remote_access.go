@@ -1,17 +1,24 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
 	"github.com/bluenviron/mediamtx/internal/logger"
+	"github.com/bluenviron/mediamtx/internal/notifications"
 	"github.com/bluenviron/mediamtx/internal/rbac"
 	"github.com/bluenviron/mediamtx/internal/remoteaccess"
+	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 // Remote access: reaching this recorder from outside its network
@@ -53,6 +60,11 @@ func (a *API) startRemoteAccess(router http.Handler) {
 		StateDir: filepath.Join(a.Identity.Dir(), "remote-access"),
 		Audit:    a.emitAudit,
 		Log:      a,
+		OnBinding: func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			a.syncCloudNotifications(ctx)
+		},
 	})
 	if err != nil {
 		a.Log(logger.Error, "remote access is unavailable: %v", err)
@@ -60,6 +72,111 @@ func (a *API) startRemoteAccess(router http.Handler) {
 	}
 	a.remote = svc
 	svc.Start()
+
+	if a.NotifDispatcher != nil {
+		a.NotifDispatcher.SetCloudSender(func(_ context.Context, al notifications.CloudAlert) error {
+			return svc.SendAlert(remoteaccess.Alert{
+				ID: al.ID, Title: al.Title, Body: al.Body, Camera: al.Camera, At: al.At, Path: al.Path,
+			})
+		})
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		a.syncCloudNotifications(ctx)
+	}()
+}
+
+// Notifications to phones and browsers go through the cloud as one
+// notification target of kind "cloud", so they follow the same
+// subscriptions and the same decisions of the assistant as mail and
+// webhooks do. The recorder keeps that target itself: it exists while
+// the recorder is paired and the owner has not turned it off.
+const (
+	// settingRemoteNotifications is "" (never decided: on), "on" or "off".
+	settingRemoteNotifications = "remote_access.notifications"
+	cloudTargetName            = "Phones and browsers"
+)
+
+var cloudNotificationsMu sync.Mutex
+
+func (a *API) remoteNotificationsPref(ctx context.Context) string {
+	st, err := a.Store.SystemSettings.Get(ctx, settingRemoteNotifications)
+	if err != nil || st == nil {
+		return ""
+	}
+	return st.Value
+}
+
+// syncCloudNotifications makes the cloud target match the pairing and
+// the owner's choice.
+func (a *API) syncCloudNotifications(ctx context.Context) {
+	if a.remote == nil || a.Store == nil {
+		return
+	}
+	cloudNotificationsMu.Lock()
+	defer cloudNotificationsMu.Unlock()
+
+	all, err := a.Store.NotificationTargets.List(ctx)
+	if err != nil {
+		a.Log(logger.Warn, "remote access: reading notification targets: %v", err)
+		return
+	}
+	var have []*store.NotificationTarget
+	for _, t := range all {
+		if t.Kind == notifications.TargetKindCloud {
+			have = append(have, t)
+		}
+	}
+	pref := a.remoteNotificationsPref(ctx)
+	changed := false
+	switch {
+	case !a.remote.Paired(ctx) || pref == "off":
+		for _, t := range have {
+			if err := a.Store.NotificationTargets.Delete(ctx, t.ID); err == nil {
+				changed = true
+			}
+		}
+	case len(have) > 0:
+		// There already.
+	case pref == "on":
+		// It was there and is gone: the owner deleted it among the
+		// notification targets, which is turning it off.
+		a.Store.SystemSettings.Upsert(ctx, settingRemoteNotifications, "off", "") //nolint:errcheck
+	default:
+		t := &store.NotificationTarget{
+			ID: uuid.NewString(), Kind: notifications.TargetKindCloud, Name: cloudTargetName, Enabled: true,
+		}
+		if err := a.Store.NotificationTargets.Insert(ctx, t); err != nil {
+			a.Log(logger.Warn, "remote access: adding the notification target: %v", err)
+			return
+		}
+		// Subscribed to everything: the assistant, when it is on, decides
+		// what of that is worth telling, and plain motion is never sent
+		// to the cloud (notifications.Dispatcher).
+		sub := &store.NotificationSubscription{
+			ID: uuid.NewString(), TargetID: t.ID, QuietHoursStartMinute: -1, QuietHoursEndMinute: -1,
+		}
+		if err := a.Store.NotificationSubscriptions.Insert(ctx, sub); err != nil {
+			a.Log(logger.Warn, "remote access: adding the notification subscription: %v", err)
+		}
+		a.Store.SystemSettings.Upsert(ctx, settingRemoteNotifications, "on", "") //nolint:errcheck
+		changed = true
+	}
+	if changed {
+		a.invalidateNotificationCache()
+	}
+}
+
+// remoteAccessStatus is the service's status and whether notifications
+// go to phones and browsers.
+type remoteAccessStatus struct {
+	*remoteaccess.ServiceStatus
+	Notifications bool `json:"notifications"`
+}
+
+func (a *API) remoteStatus(ctx context.Context, st *remoteaccess.ServiceStatus) remoteAccessStatus {
+	return remoteAccessStatus{ServiceStatus: st, Notifications: a.remoteNotificationsPref(ctx) != "off"}
 }
 
 // remoteAccess returns the service, or answers 503 and returns nil.
@@ -76,11 +193,12 @@ func (a *API) onV1RemoteAccessGet(ctx *gin.Context) {
 	if svc == nil {
 		return
 	}
-	ctx.JSON(http.StatusOK, svc.Status(ctx.Request.Context()))
+	ctx.JSON(http.StatusOK, a.remoteStatus(ctx.Request.Context(), svc.Status(ctx.Request.Context())))
 }
 
 type remoteAccessRequest struct {
-	Enabled *bool `json:"enabled"`
+	Enabled       *bool `json:"enabled"`
+	Notifications *bool `json:"notifications"`
 }
 
 // onV1RemoteAccessPost turns remote access on or off. Turning it on
@@ -97,16 +215,35 @@ func (a *API) onV1RemoteAccessPost(ctx *gin.Context) {
 		return
 	}
 	var req remoteAccessRequest
-	if err := json.Unmarshal(body, &req); err != nil || req.Enabled == nil {
-		a.writeErrorNoLog(ctx, http.StatusBadRequest, errors.New(`body must be {"enabled": true} or {"enabled": false}`))
+	if err := json.Unmarshal(body, &req); err != nil || (req.Enabled == nil && req.Notifications == nil) {
+		a.writeErrorNoLog(ctx, http.StatusBadRequest, errors.New(`body must set "enabled" or "notifications" to true or false`))
 		return
+	}
+	if req.Notifications != nil {
+		// "" rather than "on": the target is made again if it is not there.
+		value := "off"
+		if *req.Notifications {
+			value = ""
+		}
+		if err := a.Store.SystemSettings.Upsert(ctx.Request.Context(), settingRemoteNotifications, value, a.localUserSub(ctx)); err != nil {
+			a.writeError(ctx, http.StatusInternalServerError, err)
+			return
+		}
+		a.syncCloudNotifications(ctx.Request.Context())
+		a.emitMutationAudit(ctx, "remote.notifications_changed", "remote_access", "", map[string]string{
+			"notifications": strconv.FormatBool(*req.Notifications),
+		})
+		if req.Enabled == nil {
+			ctx.JSON(http.StatusOK, a.remoteStatus(ctx.Request.Context(), svc.Status(ctx.Request.Context())))
+			return
+		}
 	}
 	if !*req.Enabled {
 		if err := svc.TurnOff(ctx.Request.Context(), a.localUserSub(ctx)); err != nil {
 			a.writeError(ctx, http.StatusInternalServerError, err)
 			return
 		}
-		ctx.JSON(http.StatusOK, svc.Status(ctx.Request.Context()))
+		ctx.JSON(http.StatusOK, a.remoteStatus(ctx.Request.Context(), svc.Status(ctx.Request.Context())))
 		return
 	}
 	a.remoteAccessTurnOn(ctx, svc)
@@ -134,7 +271,7 @@ func (a *API) remoteAccessTurnOn(ctx *gin.Context, svc *remoteaccess.Service) {
 		a.writeError(ctx, http.StatusBadGateway, err)
 		return
 	}
-	ctx.JSON(http.StatusOK, st)
+	ctx.JSON(http.StatusOK, a.remoteStatus(ctx.Request.Context(), st))
 }
 
 func (a *API) onV1RemoteAccessSessions(ctx *gin.Context) {

@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -100,6 +101,30 @@ type message struct {
 	Candidate       *webrtc.ICECandidateInit `json:"candidate,omitempty"`
 	Done            bool                     `json:"done,omitempty"`
 	Reason          string                   `json:"reason,omitempty"`
+
+	// alert
+	ID     string `json:"id,omitempty"`
+	Title  string `json:"title,omitempty"`
+	Body   string `json:"body,omitempty"`
+	Camera string `json:"camera,omitempty"`
+	At     string `json:"at,omitempty"`
+	Path   string `json:"path,omitempty"`
+}
+
+// Alert is something the cloud should tell the site's people about on
+// their phones and browsers.
+type Alert struct {
+	// ID names what the alert is about (an event, a notification), so
+	// a later alert about the same thing replaces the earlier one.
+	ID string
+	// Title is required: one line.
+	Title string
+	Body  string
+	// Camera is the camera's name, when the alert is about one camera.
+	Camera string
+	At     time.Time
+	// Path is the place in the console to open.
+	Path string
 }
 
 // PairedAccount is the cloud account that claimed the recorder.
@@ -383,6 +408,22 @@ func (a *Agent) send(m *message) error {
 	}
 	a.ws.SetWriteDeadline(time.Now().Add(writeTimeout)) //nolint:errcheck
 	return a.ws.WriteJSON(m)
+}
+
+// SendAlert hands an alert to the cloud. It fails while the recorder is
+// not connected; the cloud does not say what became of it.
+func (a *Agent) SendAlert(al Alert) error {
+	if strings.TrimSpace(al.Title) == "" {
+		return errors.New("an alert needs a title")
+	}
+	if !a.Status().Connected {
+		return errors.New("not connected to the cloud")
+	}
+	m := &message{Type: "alert", ID: al.ID, Title: al.Title, Body: al.Body, Camera: al.Camera, Path: al.Path}
+	if !al.At.IsZero() {
+		m.At = al.At.UTC().Format(time.RFC3339)
+	}
+	return a.send(m)
 }
 
 // Unpair tells the cloud this recorder is leaving its site. The cloud

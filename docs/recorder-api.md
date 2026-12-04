@@ -154,7 +154,7 @@ Not yet in `api/openapi.yaml`.
 | Endpoint | Permission | What |
 |---|---|---|
 | `GET /v1/remote-access` | `remote_access.manage` | The status below. |
-| `POST /v1/remote-access` | `remote_access.manage` | Body `{"enabled": true}` or `{"enabled": false}`. Returns the status. |
+| `POST /v1/remote-access` | `remote_access.manage` | Body `{"enabled": true}` or `{"enabled": false}`, and/or `{"notifications": true}` or `{"notifications": false}`. Returns the status. |
 | `POST /v1/remote-access/pairing-code` | `remote_access.manage` | A fresh pairing code, for when the one on screen has run out. `409` once paired. Returns the status. |
 | `GET /v1/remote-access/sessions` | `remote_access.manage` | `{items: [{id, account_id, email, name, role, started_at, path, peer_addr}]}`: who is connected now. `path` is `direct` (same network), `p2p` or `relay`. |
 | `DELETE /v1/remote-access/sessions/:sid` | `remote_access.manage` | Disconnects one viewer. `204`, or `404`. |
@@ -176,7 +176,8 @@ Not yet in `api/openapi.yaml`.
   "last_error": "",
   "min_version": "",
   "max_sessions": 16,
-  "sessions": 0
+  "sessions": 0,
+  "notifications": true
 }
 ```
 
@@ -185,6 +186,19 @@ Not yet in `api/openapi.yaml`.
 recorder version; `min_version` is the oldest it accepts). `account`,
 `site_id` and `paired_at` are present once paired; `pairing` only while
 a code is live. `claimUrl` is what the QR code holds.
+
+**Notifications on phones and browsers.** While the recorder is paired
+and `notifications` is true, the recorder keeps one notification target
+of kind `cloud` ("Phones and browsers"), subscribed to every event. It
+is listed, tested, disabled and deleted with the other targets
+(`/v1/notification-targets`) but cannot be created there; deleting it
+sets `notifications` to false. What is queued for it goes over the
+cloud connection as a few words (title, summary, camera name, time, and
+where in the console to open) and the cloud pushes it to everyone who
+can open the site and has turned notifications on. Pictures and video
+are never sent. Plain motion is not sent to it: an event reaches the
+cloud once it is more than motion, and with the assistant deciding
+notifications, only what the assistant sends does.
 
 **Turning on.** If the recorder is not paired, the recorder asks the
 cloud for a pairing code (signed with its identity key) and holds a

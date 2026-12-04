@@ -201,3 +201,79 @@ func TestCloudExchange(t *testing.T) {
 	w = tunnelDo(a, info, http.MethodGet, "/v1/remote-access", out.AccessToken, "")
 	require.Equal(t, http.StatusForbidden, w.Code)
 }
+
+func TestCloudNotificationTarget(t *testing.T) {
+	a, hc, pw := startRemoteAccessAPI(t)
+	admin := loginForToken(t, hc, pw)
+	ctx := context.Background()
+
+	cloudTargets := func() []*store.NotificationTarget {
+		all, err := a.Store.NotificationTargets.List(ctx)
+		require.NoError(t, err)
+		var out []*store.NotificationTarget
+		for _, tg := range all {
+			if tg.Kind == "cloud" {
+				out = append(out, tg)
+			}
+		}
+		return out
+	}
+	notifications := func(body []byte) bool {
+		var st struct {
+			Notifications bool `json:"notifications"`
+		}
+		require.NoError(t, json.Unmarshal(body, &st))
+		return st.Notifications
+	}
+
+	// Not paired: nothing to tell.
+	a.syncCloudNotifications(ctx)
+	require.Empty(t, cloudTargets())
+
+	// Paired: the target appears, subscribed to everything.
+	require.NoError(t, a.Store.SystemSettings.Upsert(ctx, "remote_access.site_id", "site_1", ""))
+	a.syncCloudNotifications(ctx)
+	a.syncCloudNotifications(ctx)
+	targets := cloudTargets()
+	require.Len(t, targets, 1)
+	require.True(t, targets[0].Enabled)
+	require.Equal(t, "Phones and browsers", targets[0].Name)
+	subs, err := a.Store.NotificationSubscriptions.ListAllJoined(ctx)
+	require.NoError(t, err)
+	require.Len(t, subs, 1)
+	require.Equal(t, targets[0].ID, subs[0].TargetID)
+	require.Empty(t, subs[0].MinSeverity)
+
+	res, body := authedJSON(t, hc, http.MethodGet, remoteAccessURL, admin, "")
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.True(t, notifications(body))
+
+	// Off and on again from the remote access settings.
+	res, body = authedJSON(t, hc, http.MethodPost, remoteAccessURL, admin, `{"notifications":false}`)
+	require.Equal(t, http.StatusOK, res.StatusCode, "%s", body)
+	require.False(t, notifications(body))
+	require.Empty(t, cloudTargets())
+	a.syncCloudNotifications(ctx)
+	require.Empty(t, cloudTargets())
+
+	res, body = authedJSON(t, hc, http.MethodPost, remoteAccessURL, admin, `{"notifications":true}`)
+	require.Equal(t, http.StatusOK, res.StatusCode, "%s", body)
+	require.True(t, notifications(body))
+	require.Len(t, cloudTargets(), 1)
+
+	// Deleting it among the targets is turning it off: it does not come back.
+	require.NoError(t, a.Store.NotificationTargets.Delete(ctx, cloudTargets()[0].ID))
+	a.syncCloudNotifications(ctx)
+	require.Empty(t, cloudTargets())
+	res, body = authedJSON(t, hc, http.MethodGet, remoteAccessURL, admin, "")
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.False(t, notifications(body))
+
+	// Unpairing takes it away, whatever the choice was.
+	res, _ = authedJSON(t, hc, http.MethodPost, remoteAccessURL, admin, `{"notifications":true}`)
+	require.Equal(t, http.StatusOK, res.StatusCode)
+	require.Len(t, cloudTargets(), 1)
+	require.NoError(t, a.Store.SystemSettings.Upsert(ctx, "remote_access.site_id", "", ""))
+	a.syncCloudNotifications(ctx)
+	require.Empty(t, cloudTargets())
+}

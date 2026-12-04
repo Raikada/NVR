@@ -456,3 +456,20 @@ func TestAgentUpdateRequired(t *testing.T) {
 		5*time.Second, 10*time.Millisecond)
 	require.False(t, agent.Status().Connected)
 }
+
+func TestAgentSendsAlert(t *testing.T) {
+	rig := newRig(t, http.NewServeMux(), nil)
+	at := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	require.Error(t, rig.agent.SendAlert(Alert{ID: "e0"}), "an alert needs a title")
+	require.NoError(t, rig.agent.SendAlert(Alert{
+		ID: "e1", Title: "Person at the front door", Body: "Someone is waiting.", Camera: "Front door",
+		At: at, Path: "#/alerts",
+	}))
+	m := rig.hub.next("alert")
+	require.Equal(t, "e1", m.ID)
+	require.Equal(t, "Person at the front door", m.Title)
+	require.Equal(t, "Someone is waiting.", m.Body)
+	require.Equal(t, "Front door", m.Camera)
+	require.Equal(t, "2026-12-04T10:00:00Z", m.At)
+	require.Equal(t, "#/alerts", m.Path)
+}
