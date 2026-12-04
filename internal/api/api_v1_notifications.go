@@ -249,6 +249,7 @@ func (a *API) onV1NotificationTargetTest(ctx *gin.Context) {
 		a.writeError(ctx, http.StatusInternalServerError, err)
 		return
 	}
+	res.OK = res.Error == "" && res.Status >= 200 && res.Status < 300
 	a.emitMutationAudit(ctx, "notification_target.tested", "notification_target", id, map[string]string{
 		"kind": res.Kind,
 	})

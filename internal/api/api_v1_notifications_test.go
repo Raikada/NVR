@@ -133,6 +133,7 @@ func TestNotificationTargets_TestEndpointDelivers(t *testing.T) {
 	var result notifications.TestResult
 	require.NoError(t, json.NewDecoder(res.Body).Decode(&result))
 	require.Equal(t, http.StatusOK, result.Status)
+	require.True(t, result.OK, "a delivered test must say ok")
 
 	// Confirm the mock got hit.
 	select {

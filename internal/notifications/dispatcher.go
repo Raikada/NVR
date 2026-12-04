@@ -702,6 +702,7 @@ func hexToBytes(s string) ([]byte, error) {
 // TestResult captures the outcome of a SendTest delivery.
 type TestResult struct {
 	TargetID string `json:"target_id"`
+	OK       bool   `json:"ok"`             // set by the API: no error and a 2xx status
 	Status   int    `json:"status"`         // HTTP status (webhook); 0 means transport error or non-HTTP target
 	Body     string `json:"body,omitempty"` // first 256 bytes of response body (webhook)
 	Error    string `json:"error,omitempty"`
