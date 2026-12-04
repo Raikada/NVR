@@ -337,7 +337,7 @@ func (s *Service) Judge(ctx context.Context, eventID string, j Judgement) (*Even
 	if eventID == "" {
 		return nil, errors.New("judge: an event id is required")
 	}
-	if j.Task != defs.EventTaskNotification && j.Task != defs.EventTaskTriage {
+	if j.Task != defs.EventTaskNotification && j.Task != defs.EventTaskTriage && j.Task != defs.EventTaskAlert {
 		return nil, fmt.Errorf("judge: unknown task %q", j.Task)
 	}
 	if strings.TrimSpace(j.Summary) == "" {
@@ -358,6 +358,9 @@ func (s *Service) Judge(ctx context.Context, eventID string, j Judgement) (*Even
 	}
 
 	text := j.Summary
+	if j.Task == defs.EventTaskAlert {
+		text = "Raised to an alert. " + j.Summary
+	}
 	if j.Score != nil {
 		text = fmt.Sprintf("Scored %d of 100. %s", *j.Score, j.Summary)
 	}
@@ -381,8 +384,10 @@ func (s *Service) Judge(ctx context.Context, eventID string, j Judgement) (*Even
 
 	assistantJSON := ""
 	had := rowAssistant(stored)
-	alert := j.Alert || (had != nil && had.Alert)
-	if j.Task == defs.EventTaskNotification || had == nil || had.Task == defs.EventTaskTriage {
+	alert := j.Alert || j.Task == defs.EventTaskAlert || (had != nil && had.Alert)
+	// A raise never replaces what was said about the event, and a
+	// triage score replaces anything but a notification decision.
+	if had == nil || (j.Task != defs.EventTaskAlert && (j.Task == defs.EventTaskNotification || had.Task != defs.EventTaskNotification)) {
 		raw, _ := json.Marshal(defs.EventAssistant{
 			Task: j.Task, Title: j.Title, Summary: j.Summary, Urgency: j.Urgency,
 			Score: j.Score, Category: j.Category, Alert: alert, Model: j.Model, At: at,

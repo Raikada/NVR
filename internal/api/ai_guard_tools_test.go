@@ -335,9 +335,10 @@ func TestGuardToolsAreTheLastFiveTools(t *testing.T) {
 	require.Subset(t, toolNames(aiToolDefsOf(caseChatTools, aiServiceRole)), []string{"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with"})
 	// The read tools were not changed by joining the lists.
 	require.Equal(t, "list_cameras", aiTools[0].def.Name)
-	// The memory tools and then delegate stand between the tools that
-	// read and the guard tools.
-	require.Len(t, aiTools, len(aiReadTools)+len(memoryTools)+1+len(guardTools)+len(modelTools)+len(settingsTools))
+	// The memory tools, delegate and raise_alert stand between the
+	// tools that read and the guard tools.
+	require.Len(t, aiTools, len(aiReadTools)+len(memoryTools)+2+len(guardTools)+len(modelTools)+len(settingsTools))
+	require.Equal(t, "raise_alert", aiTools[len(aiReadTools)+len(memoryTools)+1].def.Name)
 	require.Len(t, aiJobTools, len(aiTools)-len(settingsTools))
 	require.Equal(t, "remember", aiTools[len(aiReadTools)].def.Name)
 	require.Equal(t, aiDelegateToolName, aiTools[len(aiReadTools)+len(memoryTools)].def.Name)

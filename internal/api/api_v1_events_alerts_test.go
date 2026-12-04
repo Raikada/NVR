@@ -12,6 +12,7 @@ import (
 
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/events"
+	"github.com/bluenviron/mediamtx/internal/store"
 )
 
 // Alerts are every event until the assistant reviews events; from then
@@ -61,4 +62,40 @@ func TestAlertsAreWhatTheAssistantFlagged(t *testing.T) {
 	env.enable(t, nil)
 	require.Equal(t, map[string]bool{flagged: true, offline: true}, listed("&alerts=true"))
 	require.Equal(t, all, listed(""), "every event is still an event")
+}
+
+// raise_alert puts any event in Alerts, whatever triage made of it.
+func TestRaiseAlertTool(t *testing.T) {
+	env := newAutoEnv(t)
+	ctx := context.Background()
+	at := env.clock.Now().UTC()
+	ev := &events.Event{CameraID: env.cam3, TypeID: "person", Source: "onvif", OccurredAt: at, ReceivedAt: at, Severity: "info", PayloadJSON: json.RawMessage(`{}`)}
+	require.NoError(t, env.svc.Insert(ctx, ev))
+	low := 15
+	_, err := env.svc.Judge(ctx, ev.ID, events.Judgement{Task: defs.EventTaskTriage, Model: "m", Summary: "A delivery.", Score: &low})
+	require.NoError(t, err)
+	env.enable(t, nil)
+
+	box := &aiToolbox{api: env.api, actorID: "instruction:chosen-model", onBehalfOf: autoOnBehalfOf}
+	res, attrs, err := alertTool.run(ctx, box, toolInput(map[string]any{"event": ev.ID, "reason": "A courier left a parcel at the garage, as you asked to be told."}))
+	require.NoError(t, err)
+	require.False(t, res.IsError)
+	require.Equal(t, "ok", attrs["result"])
+
+	rows, _, err := env.api.Store.Events.List(ctx, store.ListEventsFilter{Alerts: true, Limit: 10})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, ev.ID, rows[0].ID)
+	got, err := env.svc.Get(ctx, ev.ID)
+	require.NoError(t, err)
+	require.True(t, got.Assistant.Alert)
+	require.Equal(t, 15, *got.Assistant.Score, "the triage verdict is kept")
+	last := got.Steps[len(got.Steps)-1]
+	require.Equal(t, "Raised to an alert. A courier left a parcel at the garage, as you asked to be told.", last.Text)
+	require.Equal(t, "chosen-model", last.Model)
+
+	_, _, err = alertTool.run(ctx, box, toolInput(map[string]any{"event": "nope", "reason": "x"}))
+	require.ErrorIs(t, err, errAINoSuchEvent)
+	_, _, err = alertTool.run(ctx, box, toolInput(map[string]any{"event": ev.ID, "reason": " "}))
+	require.Error(t, err)
 }

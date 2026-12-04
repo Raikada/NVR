@@ -63,6 +63,9 @@ const (
 const (
 	EventTaskNotification = "notification"
 	EventTaskTriage       = "triage"
+	// EventTaskAlert is the assistant raising an event to an alert by
+	// its own choice (the raise_alert tool), with one line on why.
+	EventTaskAlert = "alert"
 )
 
 // EventStep is one entry of an event's trail: who said what about it, and when.

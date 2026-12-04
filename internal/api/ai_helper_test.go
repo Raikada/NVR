@@ -53,7 +53,7 @@ func TestAIToolsOrderAndHelperTools(t *testing.T) {
 		want = append(want, memoryTools[i].def.Name)
 	}
 	require.Subset(t, want, []string{"remember", "update_memory", "forget", "recall", "instruction_done"})
-	want = append(want, "delegate")
+	want = append(want, "delegate", "raise_alert")
 	for i := range guardTools {
 		want = append(want, guardTools[i].def.Name)
 	}

@@ -699,6 +699,36 @@ func TestJudge_AlertSticks(t *testing.T) {
 	}
 }
 
+// The assistant raises an event by its own choice: an event nobody
+// judged becomes an alert with the reason, a judged one keeps its
+// verdict, and a later triage score does not take the alert back.
+func TestJudge_Raise(t *testing.T) {
+	h := newOneHarness(t)
+	ctx := context.Background()
+	ev := h.report("cam-1", "person", "amcrest", "", 0)
+	got, err := h.svc.Judge(ctx, ev.ID, Judgement{Task: defs.EventTaskAlert, Model: "m", Summary: "A courier left a parcel."})
+	if err != nil || got.Assistant == nil || !got.Assistant.Alert || got.Assistant.Task != "alert" || got.Assistant.Summary != "A courier left a parcel." {
+		t.Fatalf("raised: %+v err %v", got.Assistant, err)
+	}
+	if last := got.Steps[len(got.Steps)-1]; last.Said != "alert" || last.Text != "Raised to an alert. A courier left a parcel." {
+		t.Fatalf("step: %+v", last)
+	}
+	low := 12
+	got, err = h.svc.Judge(ctx, ev.ID, Judgement{Task: defs.EventTaskTriage, Model: "m", Summary: "A delivery.", Score: &low})
+	if err != nil || !got.Assistant.Alert || got.Assistant.Task != "triage" || *got.Assistant.Score != 12 {
+		t.Fatalf("scored after: %+v err %v", got.Assistant, err)
+	}
+
+	other := h.report("cam-2", "vehicle", "amcrest", "", 0)
+	if _, err = h.svc.Judge(ctx, other.ID, Judgement{Task: defs.EventTaskNotification, Model: "m", Title: "Van", Summary: "A van stopped.", Urgency: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = h.svc.Judge(ctx, other.ID, Judgement{Task: defs.EventTaskAlert, Model: "m", Summary: "The van the owner asked about."})
+	if err != nil || !got.Assistant.Alert || got.Assistant.Task != "notification" || got.Assistant.Title != "Van" {
+		t.Fatalf("raised over a decision: %+v err %v", got.Assistant, err)
+	}
+}
+
 func TestJudge_Errors(t *testing.T) {
 	h := newOneHarness(t)
 	ctx := context.Background()

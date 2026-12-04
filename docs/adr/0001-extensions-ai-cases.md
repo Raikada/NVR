@@ -3692,6 +3692,29 @@ The threshold is one constant (`store.AlertScore`), shared by the
 query and by auto investigations. No setting, no migration: events
 judged before this change count by their stored score and urgency.
 
+### 28. The assistant can raise any event to an alert (owner, 2026-12-03)
+
+The owner: "The assistant should be able to elevate any event to an
+alert as well, for example if I have a rule telling the assistant to
+notify me when a delivery is made." Decision 27 left only triage's
+score and a notification decision as ways into Alerts, and triage
+scores a delivery low on purpose.
+
+`raise_alert` (event id, one sentence on why) marks an event as an
+alert whatever else was said about it. It is in every tool list of
+the assistant: the chat, the inbox, its jobs, investigations, and the
+turn that carries out a standing instruction, where it counts as
+carrying the instruction out (so "tell me when a delivery is made"
+is done by raising the event). The reason is a step on the event's
+trail (`said: alert`). An event nothing else judged gets
+`assistant.task: alert` with the reason as its summary; a triage or
+notification verdict already there is kept and only gains
+`alert: true`. A later triage score does not take the alert back.
+
+The tool only marks the event. It sends no push notification and
+changes no setting, so it needs no approval and the assistant may use
+it when working on its own.
+
 ## Consequences
 
 - An upgrade starts deleting the oldest footage when a volume is

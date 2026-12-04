@@ -74,7 +74,7 @@ func TestADoorbellPressStartsTheConversationBeforeItsInstructions(t *testing.T) 
 	asks := env.talk.instructionAsks()
 	require.Len(t, asks, 1, "the instruction still gets its turn: a light is not delayed by the talking")
 	require.Equal(t, []string{
-		"look_live", "move_camera", "sound_siren", "set_light", "recall", "remember", "instruction_done",
+		"look_live", "move_camera", "sound_siren", "set_light", "raise_alert", "recall", "remember", "instruction_done",
 	}, toolDefNames(asks[0].cfg.Tools), "no speak and no talk_with while the conversation speaks")
 	require.Contains(t, asks[0].text, "[instruction:"+in.ID+"]")
 	require.Contains(t, asks[0].text, "A spoken conversation with the visitor is going on at this camera, and it was given this instruction too. "+
@@ -119,7 +119,7 @@ func TestADoorbellPressStartsTheConversationBeforeItsInstructions(t *testing.T) 
 	asks = env.talk.instructionAsks()
 	require.Len(t, asks, 2)
 	require.Equal(t, []string{
-		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with", "recall", "remember", "instruction_done",
+		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with", "raise_alert", "recall", "remember", "instruction_done",
 	}, toolDefNames(asks[1].cfg.Tools))
 	require.NotContains(t, asks[1].text, "A spoken conversation")
 	require.Nil(t, env.stored(t, later.ID).Conversation)
@@ -134,7 +134,7 @@ func TestWithoutSpeaking(t *testing.T) {
 		names = append(names, tool.def.Name)
 	}
 	require.Equal(t, []string{
-		"look_live", "move_camera", "sound_siren", "set_light", "recall", "remember", "instruction_done",
+		"look_live", "move_camera", "sound_siren", "set_light", "raise_alert", "recall", "remember", "instruction_done",
 	}, names)
 	require.Len(t, all, len(names)+2, "the list it was given is left as it was")
 	// A conversation started by talk_with is something done at the

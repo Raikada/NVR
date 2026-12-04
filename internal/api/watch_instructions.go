@@ -49,6 +49,7 @@ Your tools:
 - move_camera: turn a camera that can move, or send it to a preset.
 - recall: look something up in what the recorder remembers.
 - remember: keep a note for later. Standing instructions are the owner's to add, not yours.
+- raise_alert: put the event in the owner's Alerts with one line on why. This is how you tell, notify or alert the owner when the instruction asks for that; it counts as carrying the instruction out.
 - instruction_done: say that the instruction was carried out, with one line on what you did.
 
 Check before you act. The picture with the message, when there is one, is the recorder's picture of the event; use look_live on the camera of the event when you need to see what is there now. If what you see does not show what the recorder said (nobody is there any more, or it is plainly someone or something else), do nothing and say why. The recorder recognises people by their faces. A vehicle tells you who may have arrived, never who is standing there: never greet or name a person because of a vehicle.
@@ -406,7 +407,7 @@ func withoutSpeaking(tools []aiTool) []aiTool {
 // conversation that talk_with started counts: the instruction asked
 // for someone to be spoken with, and that was done.
 var instructionActs = map[string]bool{
-	"speak": true, "talk_with": true, "sound_siren": true, "set_light": true, "move_camera": true,
+	"speak": true, "talk_with": true, "sound_siren": true, "set_light": true, "move_camera": true, "raise_alert": true,
 }
 
 // instructionTools are the tools of an instruction's turn: the guard
@@ -415,8 +416,8 @@ var instructionActs = map[string]bool{
 // has done so, with what it did. Listing a camera's presets moves
 // nothing, so it is not an act.
 func instructionTools(acted func(summary string)) []aiTool {
-	tools := make([]aiTool, 0, len(guardTools)+3)
-	for _, tool := range guardTools {
+	tools := make([]aiTool, 0, len(guardTools)+4)
+	for _, tool := range append(append([]aiTool{}, guardTools...), alertTool) {
 		if instructionActs[tool.def.Name] {
 			run := tool.run
 			tool.run = func(ctx context.Context, t *aiToolbox, in json.RawMessage) (ai.ToolResult, map[string]string, error) {

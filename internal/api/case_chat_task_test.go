@@ -56,7 +56,7 @@ func TestAITaskToolsCannotChangeAnything(t *testing.T) {
 		"list_cameras", "search_events", "search_footage", "get_event", "list_recordings", "get_contact_sheet", "get_frames", "link_to",
 		"search_audit", "audit_summary", "audit_anomalies", "verify_audit_chain",
 		"remember", "update_memory", "forget", "merge_profiles", "recall", "instruction_done",
-		"delegate",
+		"delegate", "raise_alert",
 		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with",
 		"list_models", "install_model", "remove_model",
 		"get_case", "add_clip", "add_snapshot", "add_frame_sequence", "add_event", "add_audit_excerpt", "add_note", "set_summary",

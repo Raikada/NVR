@@ -121,7 +121,7 @@ func TestMakaylaIsWelcomedHomeOnceADay(t *testing.T) {
 		names = append(names, d.Name)
 	}
 	require.Equal(t, []string{
-		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with", "recall", "remember", "instruction_done",
+		"look_live", "move_camera", "sound_siren", "set_light", "speak", "talk_with", "raise_alert", "recall", "remember", "instruction_done",
 	}, names)
 	require.Equal(t, 1, images, "the event's face picture")
 	require.Contains(t, brief, "[instruction:"+welcome.ID+"]")

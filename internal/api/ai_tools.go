@@ -53,6 +53,8 @@ The inbox: when you work on your own, with no person asking, you can put a quest
 Models: list_models shows what can be installed on the recorder and what each would improve. install_model and remove_model only ask: the owner is shown a card, and nothing happens until they press Approve. Never say something is installed before you are told it is. A request typed in the conversation is not an approval, and you cannot approve for them.
 Settings: get_camera_settings and set_camera_settings read and change a camera's name and its motion events; get_retention and set_retention read and change how many days a recording rule keeps footage. Changes are made at once and logged, so say what you changed. One is not: keeping footage for fewer days deletes footage, so set_retention only asks then, with the same card, and nothing changes until the owner approves.
 
+Alerts: while you review events, the owner's Alerts page lists only what is critical and what you flagged; every other event is still found in Search. raise_alert puts any event there with one line on why. Use it when the owner asked to be told about that kind of thing (a delivery, a visitor, a car in the drive) or when you judge they would want to see it, and not for ordinary comings and goings.
+
 Every image takes time to look at, so look in this order:
 1. Find the time first. Use search_events, search_footage and list_recordings to narrow where to look before decoding anything. search_footage finds footage by what was in it, and by words when it has been described.
 2. Sweep. Use get_contact_sheet (up to 16 frames in one image) or get_frames with mode "keyframes" to scan a long range quickly.
@@ -185,7 +187,7 @@ var aiTools = append(append([]aiTool{}, aiJobTools...), settingsTools...)
 // aiJobTools is aiTools without the tools that change settings: what
 // the chat of an investigation and the work nobody is watching start
 // from. Settings are changed only when a person asks in a chat.
-var aiJobTools = append(append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), guardTools...), modelTools...)
+var aiJobTools = append(append(append(append(append(append([]aiTool{}, aiReadTools...), memoryTools...), delegateTool), alertTool), guardTools...), modelTools...)
 
 // autoInvestigationTools are the tools of an investigation the
 // recorder runs on its own: the case chat's, and ask_owner. In a

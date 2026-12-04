@@ -3175,12 +3175,12 @@ components:
         event is never replaced by an incident's score.
       required: [task, summary, model, at]
       properties:
-        task: { type: string, enum: [notification, triage] }
+        task: { type: string, enum: [notification, triage, alert], description: '`alert` when the assistant raised the event to an alert by its own choice (its `raise_alert` tool) and nothing else had judged it; `summary` is then its reason.' }
         title: { type: string, description: 'A few words. From a notification decision.' }
         summary: { type: string, description: 'A sentence or two.' }
         urgency: { type: string, enum: [low, normal, high], description: 'From a notification decision.' }
         score: { type: integer, minimum: 0, maximum: 100, description: 'From triage.' }
-        alert: { type: boolean, description: 'The assistant decided this event deserves the owner\'s attention: triage scored it 70 or more, or a notification decision did not suppress it. Once true it stays true. Absent when false.' }
+        alert: { type: boolean, description: 'The assistant decided this event deserves the owner\'s attention: triage scored it 70 or more, a notification decision did not suppress it, or the assistant raised it itself (`raise_alert`). Once true it stays true. Absent when false.' }
         category: { type: string, description: 'From triage.' }
         model: { type: string, description: 'The model that judged it: the one chosen on the AI assistant card.' }
         at: { type: string, format: date-time }
@@ -6856,7 +6856,8 @@ paths:
             offline, tampering and audio alarms, any event whose
             severity is above `info`, and the events the assistant
             flagged (`assistant.alert`, a triage score of 70 or more,
-            or high urgency). An event the assistant looked at and let
+            or high urgency), which includes any event it raised with
+            its `raise_alert` tool. An event the assistant looked at and let
             go, and one it never looked at, is left out; both remain
             in the list without this parameter. While the assistant
             reviews nothing the parameter changes nothing.

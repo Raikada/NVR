@@ -530,6 +530,9 @@ func TestAutoInvestigatorHasNoToolThatActsOutward(t *testing.T) {
 			// Adds to the one case the turn is bound to.
 		case name == "delegate":
 			// Starts a helper that can only look.
+		case name == "raise_alert":
+			// Marks an event for the owner's Alerts page; it sends
+			// nothing and reaches nobody outside the recorder.
 		case name == "remember", name == "update_memory", name == "forget", name == "recall", name == "instruction_done":
 			// The recorder's own memory. Working on its own, the
 			// assistant may only keep and change its own notes
